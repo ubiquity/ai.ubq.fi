@@ -252,3 +252,31 @@ checks and `git diff --check` passed. The credential-free, empty-home, fresh-tem
 stopped before compilation or execution because the required SQLite 3.54.0
 prefix is absent. No dependencies were installed or confinement bypassed.
 Only this finding changed; C++ formatting, lint and type checks do not apply.
+
+## Duplicate #1607
+
+Rechecked offline on December 12, 2026, at supplied base
+`78a66a9de30f67fcb711381bf4b9df17d1979ec3`. Issue #1607 repeats the same
+incident ID, fingerprint, failing revision, count of two and null evidence
+references as #1584. Its observation window is September 20, 2026,
+06:09:32.661–06:09:48.117 UTC; it is not evidence of a December recurrence.
+
+The fingerprint lookup and independent SHA-256 check again identify the HTTP 400
+classification above. Inspection of the reported revision confirms that the
+upstream HTTP-failure path recorded `response.failed` without requiring an SSE
+terminal. Correction `16a2b39dd` is already an ancestor of this base, and the
+native path still records `http.error` separately from failed lifecycle
+settlement. Existing regressions retain HTTP 400 errors and retry headers for
+both client streaming settings and preserve genuine failed-SSE classification.
+No additional runtime change is justified by this duplicate. The original
+upstream rejection still requires the authorized private evidence described
+above; no live recovery or deployment is established.
+
+Validation: fingerprint lookup, independent hash and UTC conversion,
+corrective-commit ancestry, `python3 -B cpp/gateway/tools/links.py --check`
+and `git diff --check` passed. The focused
+`bash cpp/gateway/tools/ci-build.sh --config debug openai_compat_part11` attempt
+used an empty home, fresh temporary directory and credential-free environment;
+it stopped before compilation or test execution because the required SQLite
+3.54.0 prefix is absent. No dependencies were installed or confinement bypassed.
+C++ formatting, lint and type checks do not apply to this documentation-only edit.
