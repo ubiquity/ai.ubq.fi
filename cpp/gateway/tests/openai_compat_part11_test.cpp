@@ -226,3 +226,40 @@ ASYNC_TEST("auth: kernel attestation tokens are reusable within TTL") {
   const rt::RequestInit init{.method="POST",.headers=rt::Headers{{"X-Ubiquity-Kernel-Token",token}},.body=std::string("{}")};const rt::Request request("https://ai.ubq.fi/v1/responses",init);
   auto firstTask=uos::kernel::attestation::getKernelAttestationContext(request,bearer);const auto first=co_await std::move(firstTask);auto secondTask=uos::kernel::attestation::getKernelAttestationContext(request,bearer);const auto second=co_await std::move(secondTask);EXPECT(first);EXPECT(second);EXPECT_EQ(second,first);co_await h::settleHarness();
 }
+
+ASYNC_TEST("chat: upstream HTTP 400 is not reported as a failed Responses SSE terminal") {
+  for (const bool stream : {false, true}) {
+    h::Fixture fixture;
+    const json::object error{{"message", "Invalid fixture request."},
+                             {"type", "invalid_request_error"},
+                             {"code", "invalid_request_error"},
+                             {"param", "messages"}};
+    const rt::ResponseInit init{.status = 400, .headers = rt::Headers{{"Retry-After", "7"}}};
+    auto task = exchange(true, body(true, stream, std::string(h::DEFAULT_TEST_MODEL)),
+                         fixed(rt::Response::json(json::object{{"error", error}}, init)));
+    const auto value = co_await std::move(task);
+    EXPECT_EQ(value.response.status(), 400);
+    EXPECT_EQ(value.payload().at("error"), json::value(error));
+    EXPECT_EQ(value.response.headers().get("Retry-After"), std::optional<std::string>("7"));
+    EXPECT_EQ(value.calls.size(), std::size_t(1));
+    EXPECT(value.telemetry);
+    EXPECT(!value.telemetry->completed);
+    EXPECT_EQ(value.telemetry->streamTerminalType, std::optional<std::string>("http.error"));
+    co_await h::settleHarness();
+  }
+}
+
+ASYNC_TEST("chat: an actual failed Responses SSE terminal keeps its classification") {
+  h::Fixture fixture;
+  const auto upstream =
+      h::sseResponse({"data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\","
+                      "\"error\":{\"code\":\"server_error\",\"message\":\"Fixture failure.\"}}}\n\n"});
+  auto task = exchange(true, body(true, false, std::string(h::DEFAULT_TEST_MODEL)), fixed(upstream));
+  const auto value = co_await std::move(task);
+  EXPECT_EQ(value.response.status(), 502);
+  EXPECT_EQ(value.calls.size(), std::size_t(1));
+  EXPECT(value.telemetry);
+  EXPECT(!value.telemetry->completed);
+  EXPECT_EQ(value.telemetry->streamTerminalType, std::optional<std::string>("response.failed"));
+  co_await h::settleHarness();
+}
