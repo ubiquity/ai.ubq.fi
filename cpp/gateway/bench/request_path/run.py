@@ -46,7 +46,8 @@ def verify_namespace(parent):
 def sparse(root):
     for name in ("home", "tmp"):
         (root / name).mkdir(mode=0o700)
-    return {"PATH": PATH, "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"), "LC_ALL": "C.UTF-8", "TZ": "UTC"}
+    return {"PATH": PATH, "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"), "LC_ALL": "C.UTF-8", "TZ": "UTC",
+            "UOS_GATEWAY_TEST_ALLOW_METERED": "1"}
 
 
 def wait_port(child, log, pattern):

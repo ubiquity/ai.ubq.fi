@@ -5,6 +5,7 @@
 #include "uos/http.hpp"
 #include "uos/openai.hpp"
 #include "uos/provider/cerebras.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/utils.hpp"
 #include "uos/bounded_response_body.hpp"
 #include "uos/sentinel/upstream_capture.hpp"
@@ -46,7 +47,7 @@ std::optional<NativeHttpFailure> originalNativeHttpFailure(std::optional<rt::Req
 std::optional<openai_telemetry::UsageContext> nativeHeaderUsageContext(rt::Request req, const json::object& raw, const openai_telemetry::UsageContext* context) {
   const auto model = rt::trim(rt::getString(raw, "model").value_or(""));
   if (!context) return std::nullopt;
-  if (rt::getBool(raw, "stream") != true || !deepseek::context_admission_failure::isCodexNativeRequest(req) || provider::cerebras::cerebrasUpstreamModelFor(model)) return *context;
+  if (rt::getBool(raw, "stream") != true || !deepseek::context_admission_failure::isCodexNativeRequest(req) || provider::cerebras::cerebrasUpstreamModelFor(model) || synthetic::orchestrator::isOrchestratorModel(model)) return *context;
   rt::Headers headers{{"content-type", "text/event-stream"}, {"cache-control", "no-store"}};
   if (context->requestId && !context->requestId->empty()) headers.set("x-uos-request-id", *context->requestId);
   const auto knownHeaders = http::withCors(rt::Response(nullptr, {.headers = headers}), req).headers();

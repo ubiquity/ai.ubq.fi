@@ -28,6 +28,7 @@
 #include "uos/api_keys.hpp"
 #include "uos/auth/passkeys.hpp"
 #include "uos/debug_routing.hpp"
+#include "uos/handler/http.hpp"
 #include "uos/handler/index.hpp"
 #include "uos/rt/fs.hpp"
 #include "uos/rt/process.hpp"
@@ -857,6 +858,57 @@ ASYNC_TEST("incident index rejects invalid inputs and fails closed on corrupt st
   EXPECT(!rt::hasOwn(payload.as_object(), "data"));
 }
 
+ASYNC_TEST("incident messages expose HTTP status and stream without private classification metadata") {
+  for (const bool stream : {false, true}) {
+    const IndexIngress fixture;
+    const auto kv = fixture.installed.kv;
+    auto observation = clientObservationFor(429);
+    observation.stream = stream;
+    const SentinelIncidentIndexObservationInput input{.endpoint = "/v1/chat/completions", .method = "POST", .gitSha = "",
+      .observedAtMs = rt::dateNow(), .observation = observation,
+      .classification = SentinelIncidentIndexClassification{.provider = "private_provider", .model = "private_model", .reasoning = "private_reasoning",
+        .failure_kind = "private_failure"}};
+    auto recording = recordSentinelIncidentIndexObservation(*kv, input);
+    const auto index = co_await std::move(recording);
+    if (!stream) EXPECT_EQ(index.value.fingerprint, std::string("0bec554848db42e5a37bbfa351b296fa57869ff56bf134ac8b9c5eb5b8172ea8"));
+    auto task = uos::handler::index::handler(adminRequest(indexUrl()));
+    auto response = co_await std::move(task);
+    EXPECT_EQ(response.status(), 200);
+    const auto body = co_await response.json();
+    const auto& rows = field(body, "data").as_array();
+    ASSERT_EQ(rows.size(), std::size_t{1});
+    const auto& context = field(rows[0], "context");
+    const std::string expected = index.value.context.message + " Latest observation: status=429; stream=" + (stream ? "true." : "false.");
+    EXPECT_EQ(rt::getString(context, "message"), std::optional<std::string_view>(expected));
+    EXPECT(field(context, "location").is_null());
+    EXPECT(rt::deepEqual(field(context, "sample"), json::array{}));
+    EXPECT(!rt::hasOwn(rows[0].as_object(), "latest"));
+    const std::string text = rt::jsonStringify(body);
+    for (const auto* privateValue : {"private_provider", "private_model", "private_reasoning", "private_failure"}) EXPECT(!rt::includes(text, privateValue));
+  }
+}
+
+ASYNC_TEST("legacy incident messages remain readable without latest observation metadata") {
+  const IndexIngress fixture;
+  const auto kv = fixture.installed.kv;
+  const SentinelIncidentIndexObservationInput input{.endpoint = "/v1/responses", .method = "POST", .gitSha = "",
+    .observedAtMs = rt::dateNow(), .observation = clientObservationFor(500)};
+  auto recording = recordSentinelIncidentIndexObservation(*kv, input);
+  const auto index = co_await std::move(recording);
+  json::value legacy = json::value_from(index.value);
+  legacy.as_object().erase("latest");
+  auto writing = kv->set(index.key, rt::KvValue(legacy));
+  co_await std::move(writing);
+  auto task = uos::handler::index::handler(adminRequest(indexUrl()));
+  auto response = co_await std::move(task);
+  EXPECT_EQ(response.status(), 200);
+  const auto body = co_await response.json();
+  const auto& rows = field(body, "data").as_array();
+  ASSERT_EQ(rows.size(), std::size_t{1});
+  assertIndexRowShape(rows[0], 1);
+  EXPECT_EQ(rt::getString(field(rows[0], "context"), "message"), std::optional<std::string_view>(index.value.context.message));
+}
+
 ASYNC_TEST("index rows never carry internal KV keys or metadata into wire output") {
   const IndexIngress fixture;
   const auto kv = fixture.installed.kv;
@@ -871,6 +923,65 @@ ASYNC_TEST("index rows never carry internal KV keys or metadata into wire output
   EXPECT(!rt::includes(text, "internal_query"));
   EXPECT(!rt::includes(text, "uos_ai"));
   EXPECT(!rt::includes(text, "sentinel_replay"));
+}
+
+ASYNC_TEST("trailing-slash inference failures retain canonical incident groups and wire endpoints") {
+  const IndexIngress fixture;
+  const auto kv = fixture.installed.kv;
+  const auto observation = clientObservationFor(503);
+  const SentinelIncidentClassificationInput unknown{.endpoint = "/unrecognized", .method = "POST", .observation = observation};
+  const auto unknownFingerprint = co_await sentinelIncidentFingerprint(unknown);
+  // Issue #1470 is a POST 503 classified as "other", not a homepage GET.
+  EXPECT_EQ(unknownFingerprint, std::string("5f2b1a0c6cbf78cb35f9b91b28a0b00ffef28985278ec5cfa9b00df00f5946d0"));
+
+  const std::vector<std::string> routes{"/v1/responses", "/v1/chat/completions"};
+  const std::vector<std::string> suffixes{"", "/", "///", "/?private_query=https://evil.example", "///?private_query=/other/"};
+  double observedAtMs = 1'790'810'063'012;
+  for (const auto& route : routes) {
+    const SentinelIncidentClassificationInput canonical{.endpoint = route, .method = "POST", .observation = observation};
+    const auto fingerprint = co_await sentinelIncidentFingerprint(canonical);
+    EXPECT(fingerprint != unknownFingerprint);
+    double count = 0;
+    for (const auto& suffix : suffixes) {
+      const auto endpoint = route + suffix;
+      EXPECT_EQ(uos::handler::http::normalizePath(endpoint.substr(0, endpoint.find('?'))), route);
+      EXPECT_EQ(normalizeSentinelIncidentEndpoint(endpoint), route);
+      const SentinelIncidentIndexObservationInput input{
+          .endpoint = endpoint, .method = "POST", .gitSha = "", .observedAtMs = observedAtMs++, .observation = observation};
+      const auto recorded = co_await recordSentinelIncidentIndexObservation(*kv, input);
+      EXPECT_EQ(recorded.value.fingerprint, fingerprint);
+      count += 1;
+      EXPECT_EQ(recorded.value.count, count);
+      EXPECT_EQ(recorded.value.provenance.endpoint, route);
+      ASSERT(recorded.value.latest.has_value());
+      EXPECT_EQ(recorded.value.latest->route, route);
+    }
+  }
+  const std::vector<std::string> unknownEndpoints{"/",
+                                                  "///",
+                                                  "/v1/responses/extra/",
+                                                  "/v1/Responses/",
+                                                  "/v1/responses%2f",
+                                                  "/v1/embeddings/",
+                                                  "https://evil.example/v1/responses/",
+                                                  "//evil.example/v1/responses/"};
+  for (const auto& endpoint : unknownEndpoints) {
+    EXPECT_EQ(normalizeSentinelIncidentEndpoint(endpoint), std::string("other"));
+  }
+
+  auto response = co_await uos::handler::index::handler(adminRequest(indexUrl()));
+  EXPECT_EQ(response.status(), 200);
+  const auto body = co_await response.json();
+  const auto& rows = field(body, "data").as_array();
+  ASSERT_EQ(rows.size(), routes.size());
+  for (const auto& row : rows) {
+    const auto endpoint = rt::getString(field(row, "provenance"), "endpoint").value_or("");
+    EXPECT(endpoint == "https://ai.ubq.fi/v1/responses" || endpoint == "https://ai.ubq.fi/v1/chat/completions");
+    EXPECT_EQ(field(row, "count").as_int64(), static_cast<std::int64_t>(suffixes.size()));
+  }
+  const auto wireText = rt::jsonStringify(body);
+  EXPECT(!rt::includes(wireText, "private_query"));
+  EXPECT(!rt::includes(wireText, "evil.example"));
 }
 
 ASYNC_TEST("wire provenance is a fixed canonical allowlist: known/other classifications, hostile request, query, and index origins cannot alter the emitted URL") {
