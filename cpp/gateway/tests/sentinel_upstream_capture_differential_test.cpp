@@ -237,7 +237,7 @@ TEST("differential: parseSentinelUpstreamTrace results and messages match Bun") 
 
 TEST("differential: aggregate chunk and byte bounds match Bun") {
   json::array tooMany;
-  for (int index = 0; index < 4097; ++index) tooMany.emplace_back("YQ==");
+  for (std::int64_t index = 0; index <= SENTINEL_UPSTREAM_MAX_CHUNKS; ++index) tooMany.emplace_back("YQ==");
   json::array attempts;
   attempts.emplace_back(attemptWithChunks(std::move(tooMany)));
   EXPECT_EQ(parseOutcome(v1Trace(std::move(attempts))), "Error: Sentinel upstream trace has too many chunks");
