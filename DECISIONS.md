@@ -1,5 +1,11 @@
 # Gateway decisions
 
+## 2026-12-11 — Orchestrator availability classification stays provider-authoritative
+
+A production `codex exec` turn at 03:53 UTC showed `claude-fable-5-2:model_not_found` while Fable was present in the Claude catalog. The Claude subscription had returned a real `429` with unified 7d quota evidence; the route treated the durable exhaustion as a paid-continuation transition, the orchestrator's paid fallback was disabled, and the ordinary tail sent the Claude model id to Codex, whose `404` became a false 24-hour `model_not_found` cooldown. The same request's Gemini attempt was recorded as `rate_limit`.
+
+The orchestrator now stores `model_not_found` only from prevalidation that reads a non-empty, fresh provider catalog and definitively lacks the id; a cold, empty, stale or failed catalog read leaves the candidate eligible. A dispatch-time `404` is a short upstream cooldown. Provider error codes outrank generic status classes: `gemini_auth_rejected` is `auth` even on a `429`, and Claude quota/cooling codes are `rate_limit`. When the caller has no paid continuation, the Claude route returns its own `429` with the quota reset as `Retry-After` instead of letting another transport reinterpret the model id. Deployment and production KV writes remain separately authorized.
+
 ## 2026-12-10 — Liquid Decisions is a single key-scoped direct provider
 
 Owner direction: "im gonna just set up liquid ai api so that its only possible to use decision model. set that up the infra". The owner later pinned the model to Liquid's best available decision model, `d1.3-ultra`.
