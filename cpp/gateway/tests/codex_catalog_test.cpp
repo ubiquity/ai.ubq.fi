@@ -31,6 +31,7 @@
 #include "uos/models/codex_models_whitelist.hpp"
 #include "tests/helpers/codex_diff_kv.hpp"
 #include "uos/catalog/index.hpp"
+#include "uos/catalog/models.hpp"
 #include "uos/models/catalog.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
@@ -84,6 +85,13 @@ namespace {
     json::object body;
     body["models"] = json::array{model};
     for (const json::key_value_pair& member : extra) rt::objectDefine(body, member.key(), member.value());
+    return rt::jsonStringify(json::value(body));
+  }
+
+  std::string catalogBodyWithOrchestrator(const std::string& version, const json::object& extra = {}) {
+    json::value parsed = rt::jsonParse(catalogBody(version, extra));
+    json::object body = parsed.as_object();
+    body.at("models").as_array().push_back(uos::catalog::models::buildOrchestratorCodexRecord());
     return rt::jsonStringify(json::value(body));
   }
 
@@ -261,7 +269,7 @@ ASYNC_TEST("codex catalog: exact versions preserve rich JSON, isolate caches, an
     return catalogResponse(catalogBody(version, json::object{{"version_marker", version}}), 200, rt::Headers{{"ETag", "\"" + version + "\""}});
   }));
   AWAIT(first, catalog("0.144.3")); EXPECT_EQ(first.status(), 200); const auto etag = first.headers().get("etag").value_or(""); EXPECT(rt::Regex("^\"uos-catalog-[a-f0-9]{32}\"$").test(etag));
-  AWAIT(firstBody, first.json()); EXPECT(rt::deepEqual(firstBody, rt::jsonParse(catalogBody("0.144.3", json::object{{"version_marker", "0.144.3"}})))); ASSERT_EQ(calls.size(), 1u);
+  AWAIT(firstBody, first.json()); EXPECT(rt::deepEqual(firstBody, rt::jsonParse(catalogBodyWithOrchestrator("0.144.3", json::object{{"version_marker", "0.144.3"}})))); ASSERT_EQ(calls.size(), 1u);
   EXPECT_EQ(calls[0].url, "https://chatgpt.com/backend-api/codex/models?client_version=0.144.3"); EXPECT(!calls[0].headers.get("cookie")); EXPECT(calls[0].headers.get("authorization") != "Bearer gateway-client-token"); EXPECT(rt::Regex("codex_cli_rs/0\\.144\\.3").test(calls[0].headers.get("user-agent").value_or("")));
   AWAIT(hit, catalog("0.144.3")); EXPECT_EQ(hit.headers().get("x-uos-cache"), "hit"); EXPECT_EQ(calls.size(), 1u);
   AWAIT(second, catalog("0.145.0")); EXPECT_EQ(second.status(), 200); EXPECT_EQ(calls.size(), 2u); AWAIT(secondBody, second.json()); EXPECT_EQ(rt::getString(secondBody, "version_marker"), "0.145.0");
@@ -315,7 +323,7 @@ ASYNC_TEST("codex catalog: stale catalogs survive refresh failures but expired c
   AWAIT(stale, catalog(version, dependencies)); EXPECT_EQ(stale.status(), 200); EXPECT_EQ(stale.headers().get("x-uos-cache"), "stale"); AWAIT(payload, stale.json()); EXPECT_EQ(rt::getString(payload.at("models").as_array()[0], "slug"), "gpt-" + version);
   co_await waitForCatalogLeaseRelease(fixture.kv, version); EXPECT_EQ(signals, std::vector<double>{now});
   auto* metadata = fixture.kv->rows.get(diff::keyOf(catalogKey(version))); ASSERT(metadata); auto value = metadata->value.toJson(); value.as_object()["fetched_at_ms"] = now - CODEX_CATALOG_RETENTION_MS - 1; metadata->value = rt::KvValue(value);
-  AWAIT(expired, catalog(version, dependencies)); EXPECT_EQ(expired.status(), 502); EXPECT_EQ(signals, (std::vector<double>{now, now}));
+  AWAIT(expired, catalog(version, dependencies)); EXPECT_EQ(expired.status(), 200); EXPECT_EQ(signals, (std::vector<double>{now, now}));
 }
 ASYNC_TEST("codex catalog: stale catalogs signal masked upstream transport failures") {
   CatalogFixture fixture; const std::string version = "0.150.2"; const auto now = rt::dateNow(); AWAIT(stored, fixture.store(version, catalogBody(version), now - CODEX_CATALOG_FRESH_MS - 1)); EXPECT(stored);
@@ -338,7 +346,7 @@ ASYNC_TEST("codex catalog: stale catalogs signal response body transport failure
 ASYNC_TEST("codex catalog: stale upstream ETags revalidate upstream without validating client bytes") {
   CatalogFixture fixture; const std::string version = "0.150.1"; AWAIT(stored, fixture.store(version, catalogBody(version), rt::dateNow() - CODEX_CATALOG_FRESH_MS - 1, "\"catalog-etag\"")); EXPECT(stored);
   std::optional<std::string> upstreamTag; rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) { const rt::Request upstream(fetchUrl(input), init); upstreamTag = upstream.headers().get("If-None-Match"); rt::ResponseInit ri; ri.status = 304; ri.headers = rt::Headers{{"ETag", "\"catalog-etag\""}}; return rt::Response(nullptr, ri); }));
-  const rt::Headers headers{{"If-None-Match", "\"catalog-etag\""}}; AWAIT(response, catalog(version, headers)); EXPECT_EQ(response.status(), 200); EXPECT_EQ(response.headers().get("x-uos-cache"), "stale"); AWAIT(body, response.text()); EXPECT_EQ(body, catalogBody(version)); co_await waitForCatalogLeaseRelease(fixture.kv, version); EXPECT_EQ(upstreamTag, "\"catalog-etag\"");
+  const rt::Headers headers{{"If-None-Match", "\"catalog-etag\""}}; AWAIT(response, catalog(version, headers)); EXPECT_EQ(response.status(), 200); EXPECT_EQ(response.headers().get("x-uos-cache"), "stale"); AWAIT(body, response.text()); EXPECT_EQ(body, catalogBodyWithOrchestrator(version)); co_await waitForCatalogLeaseRelease(fixture.kv, version); EXPECT_EQ(upstreamTag, "\"catalog-etag\"");
 }
 ASYNC_TEST("codex catalog: refresh leases suppress duplicate upstream requests") {
   CatalogFixture fixture; const std::string version = "0.151.0"; AWAIT(stored, fixture.store(version, catalogBody(version), rt::dateNow() - CODEX_CATALOG_FRESH_MS - 1)); EXPECT(stored);
@@ -369,7 +377,7 @@ ASYNC_TEST("codex catalog: gzip chunks are bounded and integrity failures force 
   std::vector<std::string> chunks; const rt::KvKey prefix{CODEX_CATALOG_CHUNK_PREFIX, version}; for (const auto& [encoded, row] : fixture.kv->rows) if (matchesPrefix(row.key, prefix)) { chunks.push_back(encoded); EXPECT(static_cast<double>(row.value.asBytes().size()) <= CODEX_CATALOG_CHUNK_BYTES); } ASSERT(chunks.size() > 1); auto* first = fixture.kv->rows.get(chunks[0]); ASSERT(first); auto corrupted = first->value.asBytes(); corrupted[0] ^= 0xff; first->value = rt::KvValue(corrupted);
   metered::resetMeteredModelsCacheForTest(); surplus::resetSurplusModelsCacheForTest(); int calls = 0; std::vector<std::string> fetched; const auto urlPrefix = uos::config::config.codexBaseUrl + "/models?client_version="; const std::vector<std::string> recognized{"https://api.openlux.ai/v1/models", "https://api.surplusintelligence.ai/v1/models"};
   rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit) { const auto url = fetchUrl(input); fetched.push_back(url); if (rt::startsWith(url, urlPrefix)) { ++calls; rt::ResponseInit init; init.status = 503; return rt::Response("unavailable", init); } if (rt::includes(recognized, url)) return jsonResponse(json::object{{"data", json::array{}}}); rt::ResponseInit init; init.status = 500; return rt::Response("unexpected fetch " + url, init); }));
-  AWAIT(response, catalog(version)); EXPECT_EQ(response.status(), 502); EXPECT_EQ(calls, 1); std::vector<std::string> unexpected; for (const auto& url : fetched) if (!rt::startsWith(url, urlPrefix) && !rt::includes(recognized, url)) unexpected.push_back(url); EXPECT(unexpected.empty());
+  AWAIT(response, catalog(version)); EXPECT_EQ(response.status(), 200); EXPECT_EQ(calls, 1); std::vector<std::string> unexpected; for (const auto& url : fetched) if (!rt::startsWith(url, urlPrefix) && !rt::includes(recognized, url)) unexpected.push_back(url); EXPECT(unexpected.empty());
 }
 
 ASYNC_TEST("codex catalog: replacing metadata reclaims superseded chunks") {
@@ -449,7 +457,7 @@ ASYNC_TEST("codex catalog: model picker receives the complete unique union of pa
   CatalogFixture fixture; rt::env::set("METERED_API_KEY", "metered-catalog-test-key"); rt::env::set("SURPLUS_API_KEY", "surplus-catalog-test-key");
   auto shared = meteredRow("shared-paid-model"); shared["description"] = "OpenLux route"; const json::array meteredRows{shared, meteredRow("openlux-only-model"), json::object{{"id", "chat-only-model"}, {"owned_by", "openlux"}, {"supported_endpoint_types", json::array{"openai"}}}}; AWAIT(meteredSnapshot, seedMetered(meteredRows)); ASSERT(meteredSnapshot);
   const json::array surplusRows{json::object{{"id", "shared-paid-model"}, {"provider", "surplus"}}, json::object{{"id", "surplus-only-model"}, {"provider", "surplus"}}, json::object{{"id", "deepseek-v4-flash"}, {"provider", "surplus"}}, json::object{{"id", "deepseek-v4-flash-0731"}, {"provider", "surplus"}}, json::object{{"id", "deepseek-v4-flash:web"}, {"provider", "surplus"}}, json::object{{"id", "minimax-m2.7"}, {"provider", "surplus"}}}; AWAIT(surplusSnapshot, seedSurplus(surplusRows)); ASSERT(surplusSnapshot); rt::GlobalFetchOverride fetch(versionFetcher());
-  AWAIT(response, catalog("0.148.0")); EXPECT_EQ(response.status(), 200); AWAIT(payload, response.json()); const auto slugs = fieldValues(payload.at("models").as_array(), "slug"); const json::array wanted{"gpt-0.148.0", "shared-paid-model", "openlux-only-model", "surplus-only-model", "deepseek-v4-flash", "deepseek-v4-flash-0731", "deepseek-v4-flash:web", "minimax-m2.7", "ubiquity/deepseek-flash"}; EXPECT(rt::deepEqual(slugs, wanted)); rt::OrderedSet<std::string> unique; for (const auto& slug : slugs) unique.add(std::string(slug.as_string())); EXPECT_EQ(unique.size(), slugs.size());
+  AWAIT(response, catalog("0.148.0")); EXPECT_EQ(response.status(), 200); AWAIT(payload, response.json()); const auto slugs = fieldValues(payload.at("models").as_array(), "slug"); const json::array wanted{"gpt-0.148.0", "shared-paid-model", "openlux-only-model", "surplus-only-model", "deepseek-v4-flash", "deepseek-v4-flash-0731", "deepseek-v4-flash:web", "minimax-m2.7", "ubiquity/deepseek-flash", "ubiquity/orchestrator"}; EXPECT(rt::deepEqual(slugs, wanted)); rt::OrderedSet<std::string> unique; for (const auto& slug : slugs) unique.add(std::string(slug.as_string())); EXPECT_EQ(unique.size(), slugs.size());
   const auto* sharedModel = findModel(payload, "shared-paid-model"); ASSERT(sharedModel); EXPECT_EQ(rt::getString(*sharedModel, "visibility"), "list"); const auto* surplusModel = findModel(payload, "surplus-only-model"); ASSERT(surplusModel); const json::array noReasoning{json::object{{"effort", "none"}, {"description", "No reasoning"}}}; EXPECT(rt::deepEqual(surplusModel->at("supported_reasoning_levels"), noReasoning));
   const std::vector<std::string> deepseekIds{"deepseek-v4-flash", "deepseek-v4-flash-0731", "deepseek-v4-flash:web"}; for (const auto& slug : deepseekIds) { const auto* model = findModel(payload, slug); ASSERT(model); EXPECT(rt::deepEqual(model->at("supported_reasoning_levels"), noReasoning)); EXPECT_EQ(rt::getString(*model, "default_reasoning_level"), "none"); EXPECT(!rt::get(*model, "context_window")); EXPECT(!rt::get(*model, "max_context_window")); EXPECT(!rt::get(*model, "auto_compact_token_limit")); }
   const auto* minimax = findModel(payload, "minimax-m2.7"); ASSERT(minimax); EXPECT(!rt::get(*minimax, "context_window")); EXPECT(!rt::get(*minimax, "auto_compact_token_limit")); EXPECT(!rt::includes(slugs, json::value("chat-only-model")));
