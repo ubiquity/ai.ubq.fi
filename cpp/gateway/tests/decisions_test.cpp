@@ -34,6 +34,7 @@
 // src/decisions/handlers.cpp src/openai.cpp src/openai_schema.cpp src/inference_deadline.cpp src/upstream_wire.cpp src/handler/http.cpp src/codex/quota.cpp tests/helpers/counting_kv.cpp
 // Port of all nine cases in tests/decisions.test.ts plus resolver, timeout and source-recorded handler boundaries.
 #include "uos/decisions/handlers.hpp"
+#include "uos/api_keys.hpp"
 #include "uos/handler/http.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/health.hpp"
@@ -53,6 +54,7 @@
 #include "uos/rt/json.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/test_async.hpp"
+#include "uos/sentinel/upstream_capture.hpp"
 
 #include <optional>
 #include <string>
@@ -215,6 +217,31 @@ ASYNC_TEST("decisions maps upstream and configuration failures without dispatchi
   EXPECT_EQ(calls, 5); deps.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++calls; return rt::Response::json(json::object{{"answers", nullptr}}); });
   auto invalid = decisions::handleDecisions(request(body), nullptr, deps); const auto invalidResponse = co_await std::move(invalid);
   EXPECT_EQ(invalidResponse.status(), 502); const auto invalidPayload = co_await invalidResponse.json(); EXPECT_EQ(rt::getString(invalidPayload.at("error"), "code"), "openrouter_upstream_invalid_response"); EXPECT_EQ(calls, 6); co_await rt::sleep(1);
+}
+
+ASYNC_TEST("decisions records its upstream attempt on the Sentinel recorder") {
+  ServedCatalogue scope; co_await scope.prepare();
+  auto seen = std::make_shared<std::vector<std::string>>();
+  uos::sentinel::upstream_capture::SentinelUpstreamRecorder recorder;
+  recorder.startAttempt = [seen](std::string provider) {
+    seen->push_back(std::move(provider));
+    uos::sentinel::upstream_capture::SentinelUpstreamAttemptHandle handle;
+    handle.wrap = [seen](rt::Response response) {
+      seen->push_back(std::to_string(response.status()));
+      return response;
+    };
+    handle.recordFetchError = [seen] { seen->push_back("fetch_error"); };
+    return handle;
+  };
+  telemetry::UsageContext context{.keyId = std::nullopt, .kernelRepo = std::nullopt, .kernelOrg = std::nullopt};
+  context.sentinelUpstreamRecorder = recorder;
+  auto deps = successfulDeps();
+  deps.fetcher = rt::Fetch([](rt::RequestInfo, rt::RequestInit) { return rt::Response::json(json::object{}, rt::ResponseInit{.status = 500}); });
+  auto sending = decisions::handleDecisions(request(minimalBody()), &context, deps);
+  const auto response = co_await std::move(sending);
+  EXPECT_EQ(response.status(), 502);
+  EXPECT_EQ(*seen, (std::vector<std::string>{"openrouter", "500"}));
+  co_await rt::sleep(1);
 }
 
 ASYNC_TEST("decisions propagates downstream cancellation as a bounded 499") {
@@ -761,6 +788,19 @@ ASYNC_TEST("Decisions source dispatch: existing-state") {
 }
 
 namespace {
+  rt::Task<std::optional<uos::api_key_policy::ApiKeyProviderDispatch>> delayedAdmission(
+      std::optional<uos::api_key_policy::ApiKeyUsageReservation> reservation, std::shared_ptr<DispatchCounts> counts) {
+    ++counts->before;
+    std::optional<uos::api_key_policy::ApiKeyProviderDispatch> dispatch;
+    if (reservation) dispatch = co_await reservation->beforeProviderDispatch("openrouter");
+    if (dispatch) {
+      dispatch->markTransportStarted = [counts, mark = dispatch->markTransportStarted] { ++counts->started; mark(); };
+      dispatch->cancelBeforeTransport = [counts, cancel = dispatch->cancelBeforeTransport] { ++counts->cancelled; return cancel(); };
+    }
+    if (counts->before == 1) co_await rt::sleep(upstream::OPENROUTER_DECISIONS_TIMEOUT_MS + 1);
+    co_return dispatch;
+  }
+
   rt::Task<std::optional<uos::api_key_policy::ApiKeyProviderDispatch>> retryAdmission(
       std::string scenario, std::shared_ptr<DispatchCounts> counts, rt::AbortController caller) {
     ++counts->before;
@@ -776,6 +816,80 @@ namespace {
     dispatch.markTransportStarted = [counts] { ++counts->started; };
     dispatch.cancelBeforeTransport = [counts] { ++counts->cancelled; return rt::fulfilledTask(); };
     co_return std::optional<uos::api_key_policy::ApiKeyProviderDispatch>(dispatch);
+  }
+}
+
+ASYNC_TEST("Decisions deadline does not retry a committed and released quota reservation") {
+  namespace quota = uos::api_key_policy;
+  for (const bool quotaManaged : {true, false}) {
+    ServedCatalogue scope;
+    co_await scope.prepare();
+    const auto counts = std::make_shared<DispatchCounts>();
+    auto state = telemetry::createResponseTelemetryState();
+    telemetry::UsageContext context{.keyId = std::nullopt, .kernelRepo = std::nullopt, .kernelOrg = std::nullopt};
+    context.requestId = quotaManaged ? "decisions-released-quota" : "decisions-no-quota";
+    context.responseTelemetry = state;
+    std::optional<quota::ApiKeyUsageReservation> reservation;
+    if (quotaManaged) {
+      const std::string tokenHash = "decisions-deadline-policy";
+      const double now = rt::dateNow();
+      const uos::types::ApiKeyHashRecord record{
+        .id = "decisions-deadline",
+        .expires_at_ms = -1,
+        .revoked_at_ms = std::nullopt,
+        .usage_limit_requests = 1,
+        .usage_requests = 0,
+        .usage_reset_at_ms = now + 3'600'000,
+        .window_ms = 3'600'000,
+        .usage_quota_version = 3,
+        .paid_fallback_enabled = false,
+        .paid_fallback_limit_microcredits = 0,
+        .paid_fallback_spent_microcredits = 0,
+        .paid_fallback_reserved_microcredits = 0,
+        .paid_fallback_reservation_request_id = std::nullopt,
+      };
+      const auto policy = quota::apiKeyPolicyFromHashRecord(tokenHash, record, now);
+      ASSERT(policy);
+      scope.store->seed(uos::api_keys::apiKeyHashKey(tokenHash), rt::KvValue(json::value_from(record)));
+      const auto decision = co_await quota::reserveApiKeyUsageV3(*policy, *context.requestId, "decisions");
+      ASSERT(std::holds_alternative<quota::ApiKeyUsageReservationDecisionOk>(decision));
+      reservation = std::get<quota::ApiKeyUsageReservationDecisionOk>(decision).reservation;
+      context.keyId = policy->key_id;
+    }
+    context.beforeProviderDispatch = [reservation, counts](std::string provider) {
+      EXPECT_EQ(provider, "openrouter");
+      return delayedAdmission(reservation, counts);
+    };
+    auto deps = successfulDeps();
+    deps.fetcher = rt::Fetch([counts](rt::RequestInfo, rt::RequestInit) {
+      ++counts->fetch;
+      return rt::Response::json(decisionPayload());
+    });
+    const auto response = co_await decisions::handleDecisions(request(minimalBody()), &context, deps);
+    EXPECT_EQ(response.status(), quotaManaged ? 502 : 200);
+    EXPECT_EQ(counts->before, quotaManaged ? 1 : 2);
+    EXPECT_EQ(counts->cancelled, quotaManaged ? 1 : 0);
+    EXPECT_EQ(counts->started, 0);
+    EXPECT_EQ(counts->fetch, quotaManaged ? 0 : 1);
+    EXPECT_EQ(state->completed, !quotaManaged);
+    EXPECT_EQ(state->attemptedProviders.size(), quotaManaged ? 0U : 1U);
+    if (reservation) {
+      const auto body = co_await response.json();
+      EXPECT_EQ(rt::getString(body.at("error"), "code"), "openrouter_upstream_unreachable");
+      EXPECT_EQ(state->errorCode, "openrouter_upstream_unreachable");
+      co_await reservation->release(std::nullopt);
+      const auto* requestRow = scope.store->entries.get(uos::tests::helpers::counting_kv::encodeKey(
+        quota::apiKeyUsageV3RequestKey(reservation->policy, reservation->request_id)));
+      ASSERT(requestRow);
+      EXPECT_EQ(rt::getString(requestRow->value.toJson(), "state"), "released");
+      const auto* windowRow = scope.store->entries.get(uos::tests::helpers::counting_kv::encodeKey(
+        quota::apiKeyUsageV3WindowKey(reservation->policy)));
+      ASSERT(windowRow);
+      const auto window = windowRow->value.toJson();
+      EXPECT_EQ(rt::getNumber(window, "reserved_requests"), 0);
+      EXPECT_EQ(rt::getNumber(window, "committed_requests"), 0);
+    }
+    co_await rt::sleep(1);
   }
 }
 
