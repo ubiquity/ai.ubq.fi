@@ -149,6 +149,30 @@ TEST("A named unpaired output still requires a valid name and namespace") {
   EXPECT(!buildSurplusClaudeRequest(withBase(R"({ "input": [{ "type": "function_call_output", "name": "goal_objective", "output": [{ "type": "input_text", "text": "structured" }] }] })")));
 }
 
+TEST("Surplus Claude projects inter-agent messages as labeled user context") {
+  json::object agentMessage{
+    {"type", "agent_message"}, {"author", "/root/reviewer"}, {"recipient", "/root"}};
+  json::array parts;
+  parts.push_back(json::object{{"type", "input_text"}, {"text", "Please verify the output."}});
+  parts.push_back(json::object{{"type", "encrypted_content"}, {"encrypted_content", "forwarded plaintext"}});
+  parts.push_back(json::object{{"type", "encrypted_content"}, {"encrypted_content", "gAAAAA" + std::string(120, 'A')}});
+  agentMessage["content"] = std::move(parts);
+  json::object body = base();
+  body["input"] = json::array{std::move(agentMessage)};
+  const auto result = buildSurplusClaudeRequest(body);
+  ASSERT(result);
+  EXPECT_JSON(member(result->body, "messages"), R"([
+    {
+      "role": "user",
+      "content": [{
+        "type": "text",
+        "text": "[agent message] /root/reviewer -> /root:\nPlease verify the output.\nforwarded plaintext\n[gateway: 1 sealed agent-message part(s) were not readable and omitted]",
+        "cache_control": { "type": "ephemeral" }
+      }]
+    }
+  ])");
+}
+
 TEST("Surplus Claude flattens namespace tools and omits disabled hosted web search") {
   const auto result = buildSurplusClaudeRequest(withBase(R"({
     "input": [

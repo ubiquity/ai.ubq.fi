@@ -540,23 +540,24 @@ namespace uos::codex::auth_refresh {
       rt::rethrow(signal->reason());
     }
     const rt::AbortSignal abortSignal = *signal;
-    const auto listenerSlot = std::make_shared<rt::EventListener>();
-    const auto cleanup = rt::scopeExit([&] { abortSignal.removeEventListener("abort", *listenerSlot); });
-    const std::weak_ptr<rt::EventListener> listenerHandle = listenerSlot;
+    const auto abortion = rt::withResolvers<T>();
+    rt::EventListener onAbort;
+    const auto cleanup = rt::scopeExit([&] { abortSignal.removeEventListener("abort", onAbort); });
     const std::weak_ptr<rt::detail::AbortSignalState> weakSignal = abortSignal.state();
-    rt::Promise<T> abortion = rt::newPromise<T>([&](auto, rt::Reject reject) {
-      *listenerSlot = rt::EventListener([weakSignal, listenerHandle, reject]() {
+    try {
+      onAbort = rt::EventListener([weakSignal, reject = abortion.reject] {
         const auto state = weakSignal.lock();
         if (!state) return;
         const rt::AbortSignal active(state);
-        if (const auto listener = listenerHandle.lock()) active.removeEventListener("abort", *listener);
         reject(abortReasonAsError(active.reason()));
       });
-      abortSignal.addEventListener("abort", *listenerSlot, rt::AddEventListenerOptions{.once = true});
-      (void)promise.finally_([abortSignal, listenerSlot] { abortSignal.removeEventListener("abort", *listenerSlot); }).catch_(rt::ignoreRejection);
-    });
-    std::vector<rt::Promise<T>> racers{promise, abortion};
-    rt::Promise<T> raced = rt::race(std::move(racers));
+      abortSignal.addEventListener("abort", onAbort, rt::AddEventListenerOptions{.once = true});
+    } catch (...) {
+      abortion.reject(std::current_exception());
+    }
+    // The shared refresh can settle before its race reaction runs. Release the
+    // private abort reaction after the combined race has chosen its outcome.
+    const rt::Promise<T> raced = rt::race(promise, abortion.promise).finally_(abortion.reject);
     T value = co_await raced.wait();
     co_return value;
   }
