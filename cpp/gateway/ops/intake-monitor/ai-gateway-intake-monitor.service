@@ -1,0 +1,12 @@
+[Unit]
+Description=Seven-day native gateway intake monitor
+
+[Service]
+Type=simple
+ExecStart=/usr/bin/python3 -B %h/.local/share/ai-gateway-intake-monitor/intake_monitor.py watch --state-dir %h/.local/state/ai-gateway-intake-monitor
+UMask=0077
+Restart=on-failure
+RestartSec=60s
+
+[Install]
+WantedBy=default.target
