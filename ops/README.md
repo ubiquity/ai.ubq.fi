@@ -42,9 +42,14 @@ A live keychain session short-circuits the CLI entirely, so a renewal takes seco
 | `ADMIN_TOKEN_FILE` | unset | File containing `DENO_DEPLOY_TOKEN=` |
 | `AGY` | auto-detected | CLI binary (`*` glob under `/private/tmp/gemini-login-mac.*/agy`) |
 | `ACCOUNT_ID` | `gemini-main` | Roster account id; post a replacement with the same id to rotate |
-| `OAUTH_CLIENT_ID` / `OAUTH_CLIENT_SECRET` | pinned Antigravity client | Installed-application client |
+| `OAUTH_CLIENT_ID` | pinned Antigravity client id | Installed-application client id |
+| `OAUTH_CLIENT_SECRET` | unset | Required for `client`, `push`, and `all`; operator environment, otherwise repository-root `.env` |
 | `LOGIN_WAIT` | `300` | Seconds to wait for a session |
 | `NO_OPEN` | unset | Do not launch a browser (`NO_OPEN=1`) |
+
+Set `OAUTH_CLIENT_SECRET` in the operator environment or add an `OAUTH_CLIENT_SECRET=...` line to the untracked repository-root `.env`, using the installed-application value from the trusted Antigravity client configuration. A nonempty environment value takes precedence. The `.env` entry may be unquoted, single-quoted, or double-quoted, optionally prefixed with `export`; the file is read as data, not executed, and variable expansion is not performed. The path is relative to the script, not the working directory. Missing or empty values stop `client`, `push`, and `all` before credential writes, upload, or sign-in. Keep this value out of Git.
+
+History decision: the original installed-application value remains in shared commit `f195439533ff115c11a183c74a160bbbc177b2df`. Because installed-application secrets are not strictly confidential, shared history is left intact rather than rewritten; the current-tree default is removed and no broad scanner exception is added.
 
 ### The human step
 

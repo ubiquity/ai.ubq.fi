@@ -364,6 +364,13 @@ namespace {
     if (billing && attempts.result.prompt_cache_mode) billing->require_provider_cost = true;
     co_return Routed{.response = attempts.result.response, .provider = attempts.selectedProvider, .paidFallback = reservation, .paidFallbackBilling = rt::orNull(billing), .paidFallbackProviderRequestId = rt::orNull(requestId), .paidFallbackErrorHealth = attempts.errorHealth, .gatewayResponse = false, .fallbackReason = reason};
   }
+  Routed selectClaudeResponse(const Routed& routed, const Telemetry& telemetry) {
+    if (telemetry) {
+      telemetry->provider = routed.provider;
+      telemetry->fallbackReason.reset();
+    }
+    return routed;
+  }
 }
 rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options options) {
   const auto signal = options.fallbackSignal ? options.fallbackSignal : options.signal;
@@ -378,9 +385,28 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
     }
   }
   claude_code_route::SubscriptionOptions subscriptionOptions{.model = options.model, .signal = options.signal, .usageContext = options.usageContext};
-  auto subscriptionTask = claude_code_route::attemptClaudeCodeSubscription(body, subscriptionOptions); rt::Promise<std::optional<Routed>> subscriptionPending(std::move(subscriptionTask)); const auto subscription = co_await subscriptionPending.wait();
-  if (subscription) co_return *subscription;
-  health::LoadPaidResponsesCatalogsOptions catalogOptions{.model = options.model, .route = options.route, .signal = options.signal, .allowedPaidProviders = options.allowedPaidProviders, .deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop};
+  auto subscriptionTask = claude_code_route::attemptClaudeCodeSubscription(body, subscriptionOptions);
+  const auto subscription = co_await std::move(subscriptionTask);
+  auto allowedForCatalogs = options.allowedPaidProviders;
+  if (subscription) {
+    if (!subscription->mayContinueToPaid || !health::canAttemptPaidFallback(options.usageContext, selection))
+      co_return selectClaudeResponse(subscription->routed, telemetry);
+
+    // Check the exact metered grant before refreshing catalogs on a Claude failure.
+    auto& allowed = allowedForCatalogs.emplace();
+    for (const std::string paidProvider : {"surplus", "metered"}) {
+      const bool configured = paidProvider == "surplus"
+        ? provider::selection::isProviderEnabled("surplus", selection) && surplus::readSurplusApiKey()
+        : provider::selection::isProviderEnabled("openlux", selection) && metered::readMeteredApiKey();
+      if (!configured || (options.allowedPaidProviders && !rt::includes(*options.allowedPaidProviders, paidProvider))) continue;
+      const auto access = co_await provider::metered_access::authorize(accessKeyId, paidProvider, options.model);
+      if (access.ok) allowed.push_back(paidProvider);
+    }
+    if (allowed.empty()) co_return selectClaudeResponse(subscription->routed, telemetry);
+  }
+  health::LoadPaidResponsesCatalogsOptions catalogOptions{.model = options.model, .route = options.route, .signal = subscription ? signal : options.signal,
+    .allowedPaidProviders = allowedForCatalogs, .deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop,
+    .requireExactPaidModel = subscription.has_value()};
   auto catalogTask = health::loadPaidResponsesCatalogs(body, catalogOptions, selection); rt::Promise<health::PaidResponsesCatalogs> catalogPending(std::move(catalogTask)); auto catalogs = co_await catalogPending.wait();
   const bool paidProvidersConfigured = !catalogs.routing.paidProviders.empty();
   const std::string firstPaidProvider = paidProvidersConfigured ? catalogs.routing.paidProviders.front() : std::string("metered");
@@ -390,26 +416,38 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
     if (access.ok) allowedPaidProviders.push_back(paidProvider);
   }
   catalogs.routing.paidProviders = std::move(allowedPaidProviders);
+  if (subscription && catalogs.routing.paidProviders.empty()) co_return selectClaudeResponse(subscription->routed, telemetry);
   if (paidProvidersConfigured && catalogs.routing.paidProviders.empty() && (!catalogs.codexModelKnown || !catalogs.routing.codexEnabled)) {
     co_return Routed{.response = provider::metered_access::notAllowedResponse(firstPaidProvider, options.model), .provider = "gateway",
                      .paidFallback = std::nullopt, .gatewayResponse = true, .fallbackReason = "dynamic_paid_model"};
   }
   const auto unroutable = health::rejectUnroutablePaidModel(catalogs.codexModelKnown, catalogs.routing, catalogs.surplusCatalog, catalogs.endpointType, catalogs.requestUsesTools, options.usageContext, options.model, telemetry);
   if (unroutable) co_return *unroutable;
-  const auto direct = directPaidProviderFor(catalogs.routing);
-  const auto directPrimary = direct ? std::optional(http::openaiError(503, "Paid-provider routing did not reach the selected upstream.", "paid_provider_not_dispatched", {.type = "server_error"})) : std::nullopt;
+  const auto direct = subscription ? std::optional(catalogs.routing.paidProviders.front()) : directPaidProviderFor(catalogs.routing);
   if (telemetry) { telemetry->provider = direct.value_or("chatgpt_codex"); } if (!direct) tel::recordAttemptedProvider(options.usageContext, "chatgpt_codex");
   if (!catalogs.routing.codexEnabled && !direct) co_return health::rejectDisabledCodexProvider(options.model, telemetry, options.usageContext);
-  auto primaryTask = dispatchCodexPrimaryResponse(body, options, directPrimary); rt::Promise<rt::Response> primaryPending(std::move(primaryTask)); auto primary = co_await primaryPending.wait();
+  rt::Response primary;
+  if (subscription) primary = subscription->routed.response;
+  else {
+    const auto directPrimary = direct ? std::optional(http::openaiError(503, "Paid-provider routing did not reach the selected upstream.", "paid_provider_not_dispatched", {.type = "server_error"})) : std::nullopt;
+    auto primaryTask = dispatchCodexPrimaryResponse(body, options, directPrimary);
+    rt::Promise<rt::Response> primaryPending(std::move(primaryTask));
+    primary = co_await primaryPending.wait();
+    auto telemetryTask = recordCodexPrimaryTelemetry(primary, telemetry);
+    rt::Promise<void> telemetryPending(std::move(telemetryTask));
+    co_await telemetryPending.wait();
+  }
   const auto primaryStatus = primary.status(); const auto warnings = request_policy::responseWarnings(primary);
-  const bool authReauthenticationPrimary = primaryStatus == 401 && rt::includes(warnings, std::string(codex::index::CODEX_AUTH_REAUTH_WARNING));
-  auto telemetryTask = recordCodexPrimaryTelemetry(primary, telemetry); rt::Promise<void> telemetryPending(std::move(telemetryTask)); co_await telemetryPending.wait();
-  const auto routingError = codex::index::getCodexRoutingError(primary);
+  const bool authReauthenticationPrimary = !subscription && primaryStatus == 401 && rt::includes(warnings, std::string(codex::index::CODEX_AUTH_REAUTH_WARNING));
+  const auto routingError = subscription ? std::nullopt : codex::index::getCodexRoutingError(primary);
   const bool gatewayResponse = direct.has_value() || routingError == codex::index::CODEX_QUOTA_BLOCKED_ERROR_CODE || (routingError == codex::index::CODEX_SUBSCRIPTIONS_UNAVAILABLE_ERROR_CODE && primaryStatus != 401) || routingError == codex::index::CODEX_UPSTREAM_DEGRADED_ERROR_CODE;
   if (authReauthenticationPrimary) primary = rt::Response(rt::bodyInit(primary.body()), {.status = 503, .statusText = primary.statusText(), .headers = primary.headers()});
-  const auto reason = paidFallbackReasonFor(direct, primaryStatus, routingError); if (telemetry) telemetry->fallbackReason = reason;
-  auto rejectAdmission = [direct, primary, gatewayResponse, reason, telemetry, context = options.usageContext, model = options.model](const std::string& errorReason, const std::string& logReason) -> Routed {
-    if (direct) return health::rejectPaidAdmission(*direct, errorReason, telemetry, context, model, logReason);
+  const auto reason = subscription && primaryStatus == 429
+    ? std::optional<std::string>("primary_quota_blocked") : paidFallbackReasonFor(direct, primaryStatus, routingError);
+  if (telemetry) telemetry->fallbackReason = reason;
+  auto rejectAdmission = [&](const std::string& errorReason, const std::string& logReason) -> Routed {
+    if (subscription) return selectClaudeResponse(subscription->routed, telemetry);
+    if (direct) return health::rejectPaidAdmission(*direct, errorReason, telemetry, options.usageContext, options.model, logReason);
     return {.response = primary, .provider = "chatgpt_codex", .paidFallback = std::nullopt, .gatewayResponse = gatewayResponse, .fallbackReason = reason};
   };
   const auto* context = options.usageContext;
@@ -419,7 +457,12 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
     co_return rejectAdmission("invalid_policy", "invalid_policy");
   }
   if (signal && signal->aborted()) { upstream_wire::cancelResponseBody(primary); std::rethrow_exception(health::paidFallbackAbortReason(signal)); }
-  auto replenishTask = replenishPaidFallbackCatalogs(catalogs, options, signal); rt::Promise<health::PaidResponsesCatalogs> replenishPending(std::move(replenishTask)); catalogs = co_await replenishPending.wait();
+  // Claude catalog loading already looked up exact paid matches. Keep the providers that passed authorization.
+  if (!subscription) {
+    auto replenishTask = replenishPaidFallbackCatalogs(catalogs, options, signal);
+    rt::Promise<health::PaidResponsesCatalogs> replenishPending(std::move(replenishTask));
+    catalogs = co_await replenishPending.wait();
+  }
   if (catalogs.routing.paidProviders.empty()) co_return Routed{.response = primary, .provider = "chatgpt_codex", .paidFallback = std::nullopt, .gatewayResponse = gatewayResponse, .fallbackReason = reason};
   index::ReservePaidFallbackInput input{.keyId = *context->keyId, .requestId = context->paidFallbackRequestId.value_or(*context->requestId), .createdAtMs = *context->startedAtMs, .model = options.model, .route = options.route, .path = options.route == "responses" ? "/v1/responses" : "/v1/chat/completions", .stream = options.stream, .reasoning = options.reasoning, .allowUnrosteredModel = catalogs.routing.meteredOnly, .reason = *reason};
   std::optional<index::PaidFallbackReservationDecision> decision; rt::Reason admissionError;

@@ -380,7 +380,7 @@ namespace {
         return std::nullopt;
       };
     }
-    rt::Task<std::optional<uos::openai_telemetry::RoutedResponsesUpstream>> call(json::object body) {
+    rt::Task<std::optional<route::SubscriptionAttempt>> call(json::object body) {
       const rt::Fetch fetcher([this](rt::RequestInfo input, rt::RequestInit init) {
         EXPECT_EQ(requestUrl(input), std::string("https://api.anthropic.com/v1/messages"));
         if (init.body) {
@@ -444,8 +444,8 @@ ASYNC_TEST("the direct route proves codexBody reaches the native Messages adapte
 
   AWAIT(routed, fixture.call(codexBody()));
   ASSERT(routed.has_value());
-  EXPECT_EQ(routed->provider, "claude_code");
-  EXPECT_EQ(routed->response.status(), 200);
+  EXPECT_EQ(routed->routed.provider, "claude_code");
+  EXPECT_EQ(routed->routed.response.status(), 200);
   ASSERT_EQ(fixture.captured.size(), 1u);
   expectPreparedHistory(fixture.captured.front());
 }
