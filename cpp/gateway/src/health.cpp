@@ -74,6 +74,7 @@
 #include "uos/rt/kv_js.hpp"
 #include "uos/rt/number.hpp"
 #include "uos/rt/string.hpp"
+#include "uos/subscription/gemini.hpp"
 #include "uos/upstream_auth.hpp"
 #include "uos/utils.hpp"
 #include <algorithm>
@@ -88,6 +89,7 @@ namespace uos::health {
     namespace accounts = provider::claude_code_accounts;
     namespace credentials = provider::claude_code_credentials;
     namespace cq = provider::claude_code_quota;
+    namespace sub = subscription;
     inline constexpr double AUTH_REFRESH_WINDOW_MS = 2 * 60'000;
     inline constexpr double ACTIVE_UPSTREAM_HEALTH_TIMEOUT_MS = 3'000;
     double activeUpstreamHealthTimeoutMs = ACTIVE_UPSTREAM_HEALTH_TIMEOUT_MS;
@@ -358,8 +360,23 @@ namespace uos::health {
     auto cerebras = safeHealth(ph::getCerebrasProviderHealth()); auto claude = safeHealth(claudeHealth());
     rt::Promise<std::vector<ph::ProviderHealthView>> codex(codexHealth(context.account_ids));
     auto deepseek = safeHealth(ph::getDeepSeekProviderHealth()); auto lithos = safeHealth(ph::getLithosProviderHealth()); auto metered = safeHealth(ph::getMeteredProviderHealth()); auto openrouter = safeHealth(ph::getOpenRouterProviderHealth()); auto surplus = safeHealth(ph::getSurplusProviderHealth());
+    bool geminiConfigured = false;
+    std::vector<sub::AccountView> geminiAccounts;
+    try {
+      geminiConfigured = co_await provider::gemini::geminiSubscriptionReady();
+      if (geminiConfigured) {
+        auto opening = kv::getKv();
+        auto database = co_await opening.wait();
+        if (database)
+          geminiAccounts = co_await subscription::gemini::listGeminiSubscriptionViews(
+            database, subscription::gemini::geminiSubscriptionEnvironment(), rt::dateNow());
+      }
+    } catch (...) {
+      geminiConfigured = false;
+      geminiAccounts.clear();
+    }
     std::optional<rt::Promise<ph::ProviderHealthView>> gemini;
-    if (provider::gemini::geminiCliConfigured()) gemini.emplace(safeHealth(ph::getGeminiProviderHealth()));
+    if (geminiConfigured) gemini.emplace(safeHealth(ph::getGeminiProviderHealth()));
     const auto venice = safeHealth(ph::getVeniceProviderHealth());
     rt::Promise<std::optional<metered_quota::MeteredQuotaSnapshot>> quota(cachedQuota());
     auto pending = rt::all(cerebras, claude, codex, deepseek, lithos, metered, openrouter, surplus, quota);
@@ -376,7 +393,20 @@ namespace uos::health {
     json::object result{{"mode", "passive"}, {"generated_at_ms", rt::makeNumber(rt::dateNow())}, {"stale_after_ms", rt::makeNumber(ph::PROVIDER_HEALTH_STALE_AFTER_MS)}, {"codex", json::object{{"configured", utils::getString(rt::get(auth, "source")) != "none"}, {"source", *rt::get(auth, "source")}, {"account_count", *rt::get(auth, "account_count")}, {"state", aggregateProviderStates(codexViews)}, {"accounts", codexAccounts}}}, {"cerebras", json::object{{"configured", provider::cerebras::readCerebrasApiKey().has_value()}, {"health", json::value_from(std::get<0>(values))}}}, {"claude_code", claudeView}, {"deepseek", json::object{{"configured", deepseek::index::readDeepSeekApiKey().has_value()}, {"health", json::value_from(std::get<3>(values))}}}, {"lithos", json::object{{"configured", provider::lithos::readLithosApiKey().has_value()}, {"health", json::value_from(std::get<4>(values))}}}, {"metered", json::object{{"configured", provider::metered::readMeteredApiKey().has_value()}, {"quota_monitoring_configured", metered_quota::readMeteredAccountCredentials().has_value()}, {"health", json::value_from(std::get<5>(values))}, {"quota", meteredQuotaView}}}, {"openrouter", json::object{{"configured", provider::openrouter::readOpenRouterApiKey().has_value()}, {"health", json::value_from(std::get<6>(values))}}}, {"surplus", json::object{{"configured", provider::surplus::readSurplusApiKey().has_value()}, {"quota_monitoring_configured", false}, {"health", json::value_from(std::get<7>(values))}, {"quota", surplusQuota}}}, {"ubiquity", gatewayProviderHealthSubtree()}};
     if (gemini) {
       const auto view = co_await gemini->wait();
-      result.emplace("gemini", json::object{{"configured", true}, {"health", json::value_from(view)}, {"control", "antigravity-cli"}});
+      json::array accounts;
+      std::optional<std::string> reason;
+      for (const auto& account : geminiAccounts) {
+        json::object row{{"account_hash", account.account_hash}, {"state", std::string(sub::toStateString(account.state))},
+                         {"active", account.active}, {"disabled", account.disabled}};
+        if (account.source) row["source"] = *account.source;
+        if (account.reason && !account.reason->empty()) row["reason"] = *account.reason;
+        accounts.push_back(std::move(row));
+        if (!reason && account.reason && !account.reason->empty()) reason = account.reason;
+      }
+      json::object geminiView{{"configured", true}, {"health", json::value_from(view)}, {"control", "antigravity-subscription"},
+                              {"accounts", std::move(accounts)}};
+      if (reason) geminiView["reason"] = *reason;
+      result.emplace("gemini", std::move(geminiView));
     }
     const auto veniceView = co_await venice.wait();
     result.emplace("venice", json::object{{"configured", provider::venice::configured()}, {"health", json::value_from(veniceView)}});

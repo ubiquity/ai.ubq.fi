@@ -1,6 +1,5 @@
 // Links: src/runtime/permissions_linux.cpp
 #include "uos/runtime/permissions_linux.hpp"
-#include "uos/provider/gemini.hpp"
 #include "uos/rt/crypto.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/fs.hpp"
@@ -46,23 +45,7 @@ namespace {
 }
 #endif
 
-TEST("shared auth follower mode overrides the Gemini opt-in") {
-#if defined(__linux__) && defined(__aarch64__)
-  const Fixture fixture;
-  const rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  ASSERT(uos::provider::gemini::geminiCliConfigured());
-  const rt::env::ScopedOverride follower{{"UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER", "1"}};
-  EXPECT(!uos::provider::gemini::geminiOperatorOptIn());
-  EXPECT(!uos::provider::gemini::geminiCliConfigured());
-  const auto profiles = gatewayLinuxPermissions(fixture.package, fixture.state);
-  EXPECT(!profiles.antigravity);
-  EXPECT(!profiles.gateway.allowChildProcess);
-  EXPECT(profiles.gateway.execute.empty());
-  EXPECT_EQ(profiles.gateway.write, std::vector<std::string>{fixture.data});
-#endif
-}
-
-TEST("Gemini leaves the disabled gateway grants and ARM64 filter byte identical") {
+TEST("the retired Gemini opt-in leaves gateway grants and the ARM64 filter byte identical") {
 #if defined(__linux__) && defined(__aarch64__)
   const Fixture fixture;
   rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
@@ -77,7 +60,6 @@ TEST("Gemini leaves the disabled gateway grants and ARM64 filter byte identical"
   for (const auto& setting : settings) {
     rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", setting}};
     const auto profiles = gatewayLinuxPermissions(fixture.package, fixture.state);
-    EXPECT(!profiles.antigravity);
     EXPECT_EQ(profiles.gateway.read, read);
     EXPECT_EQ(profiles.gateway.write, write);
     EXPECT_EQ(profiles.gateway.immutable, immutable);
@@ -93,20 +75,15 @@ TEST("Gemini leaves the disabled gateway grants and ARM64 filter byte identical"
 #endif
 }
 
-TEST("the Gemini opt-in grants the credential and still denies child processes") {
+TEST("the retired Gemini opt-in grants no credential access and still denies child processes") {
 #if defined(__linux__) && defined(__aarch64__)
   const Fixture fixture;
   rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   const auto profiles = gatewayLinuxPermissions(fixture.package, fixture.state);
-  ASSERT(profiles.antigravity.has_value());
   const std::string credential = fs::canonical(fixture.credential).string();
-  const std::string directory = fs::canonical(fixture.cliState).string();
-  EXPECT_EQ(profiles.antigravity->read, (std::vector<std::string>{credential, directory}));
-  EXPECT_EQ(profiles.antigravity->write, (std::vector<std::string>{credential, directory}));
-  EXPECT(profiles.antigravity->execute.empty());
-  EXPECT(!profiles.antigravity->allowChildProcess);
+  EXPECT_EQ(profiles.gateway.write, std::vector<std::string>{fixture.data});
+  EXPECT(std::find(profiles.gateway.read.begin(), profiles.gateway.read.end(), credential) == profiles.gateway.read.end());
   EXPECT(std::find(profiles.gateway.write.begin(), profiles.gateway.write.end(), fixture.data) != profiles.gateway.write.end());
-  EXPECT(std::find(profiles.gateway.write.begin(), profiles.gateway.write.end(), credential) != profiles.gateway.write.end());
   EXPECT(profiles.gateway.execute.empty());
   EXPECT(!profiles.gateway.allowChildProcess);
 

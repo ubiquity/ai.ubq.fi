@@ -425,7 +425,7 @@ namespace {
         provider::venice::Endpoint::responses, enabled, dispatch);
       co_return co_await std::move(task);
     }
-    if (provider::gemini::isGeminiModel(requested) && provider::gemini::geminiOperatorOptIn()) {
+    if (provider::gemini::isGeminiModel(requested)) {
       auto selectionTask = provider::selection::loadProviderSelectionCached();
       const auto selection = co_await std::move(selectionTask);
       if (provider::selection::isProviderEnabled("gemini", selection)) {

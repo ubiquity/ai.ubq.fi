@@ -39,6 +39,7 @@ namespace {
     std::string home = root + "/home";
     std::string state = home + "/.gemini/antigravity-cli";
     std::string token_path = state + "/antigravity-oauth-token";
+    std::string client_path = state + "/oauth-client.json";
 
     explicit Fixture(bool with_token = false) {
       rt::fs::mkdirSync(home, {.recursive = true, .mode = 0700});
@@ -52,6 +53,11 @@ namespace {
         {"expiry", rt::Date(expiry).toISOString()}, {"expires_in", rt::makeNumber((expiry - NOW) / 1000)}};
       json::object document{{"token", std::move(token)}, {"auth_method", "consumer"}, {"id_token_email", std::move(email)}};
       rt::fs::writeFileSync(token_path, rt::jsonStringify(json::value(document)), {.flag = "w", .mode = 0600});
+    }
+
+    void writeOAuthClient(std::string id = "client.apps.googleusercontent.com", std::string secret = "client-secret-sentinel") {
+      json::object document{{"client_id", std::move(id)}, {"client_secret", std::move(secret)}};
+      rt::fs::writeFileSync(client_path, rt::jsonStringify(json::value(document)), {.flag = "w", .mode = 0600});
     }
 
     json::object readToken() const {
@@ -99,7 +105,7 @@ ASYNC_TEST("Gemini subscription reports a valid empty pool without creating a to
   EXPECT(!entry.versionstamp.has_value());
 }
 
-ASYNC_TEST("Gemini subscription bootstraps the CLI account once and preserves an empty tombstone") {
+ASYNC_TEST("Gemini subscription imports a legacy CLI account once and preserves an empty tombstone") {
   Fixture fixture(true);
   auto kv = memoryKv();
   AWAIT(views, gem::listGeminiSubscriptionViews(kv, environment(fixture), NOW));
@@ -107,6 +113,7 @@ ASYNC_TEST("Gemini subscription bootstraps the CLI account once and preserves an
   EXPECT_EQ(views[0].provider, sub::SubscriptionProvider::gemini);
   EXPECT_EQ(views[0].account_id, "cli-shared");
   EXPECT_EQ(views[0].source, std::optional<std::string>("cli-shared"));
+  EXPECT_EQ(views[0].reason, std::optional<std::string>("gemini_oauth_client_missing"));
   EXPECT(views[0].active);
   AWAIT(selection, gem::selectGeminiSubscription(kv, environment(fixture), std::nullopt, NOW));
   const auto* selected = selectedAccount(selection);
@@ -127,6 +134,52 @@ ASYNC_TEST("Gemini subscription bootstraps the CLI account once and preserves an
   AWAIT(empty_selection, gem::selectGeminiSubscription(kv, environment(fixture), std::nullopt, NOW + 4));
   EXPECT(std::holds_alternative<sub::NoAccounts>(empty_selection.outcome));
   EXPECT(empty_selection.roster_initialized);
+}
+
+ASYNC_TEST("Gemini subscription adopts a legacy account to KV and reports precise missing reasons") {
+  Fixture fixture(true);
+  auto kv = memoryKv();
+  AWAIT(first, gem::listGeminiSubscriptionViews(kv, environment(fixture), NOW));
+  ASSERT_EQ(first.size(), std::size_t(1));
+  EXPECT_EQ(first[0].source, std::optional<std::string>("cli-shared"));
+  EXPECT_EQ(first[0].reason, std::optional<std::string>("gemini_oauth_client_missing"));
+
+  fixture.writeOAuthClient();
+  AWAIT(adopted, gem::listGeminiSubscriptionViews(kv, environment(fixture), NOW + 1));
+  ASSERT_EQ(adopted.size(), std::size_t(1));
+  EXPECT_EQ(adopted[0].source, std::optional<std::string>("kv"));
+  EXPECT(!adopted[0].reason.has_value());
+  AWAIT(roster, gem::loadGeminiSubscriptionRoster(kv, environment(fixture), NOW + 2));
+  ASSERT_EQ(roster.accounts.size(), std::size_t(1));
+  EXPECT_EQ(roster.accounts[0].credential.source, "kv");
+  EXPECT_EQ(roster.accounts[0].credential.oauth_client_id, std::optional<std::string>("client.apps.googleusercontent.com"));
+  EXPECT_EQ(roster.accounts[0].credential.oauth_client_secret, std::optional<std::string>("client-secret-sentinel"));
+  EXPECT(!roster.accounts[0].credential.token_file_path.has_value());
+  EXPECT_EQ(roster.accounts[0].source_transition_reason, "cli_shared_adopted");
+
+  rt::fs::rmSync(fixture.token_path);
+  AWAIT(after_remove, gem::listGeminiSubscriptionViews(kv, environment(fixture), NOW + 3));
+  ASSERT_EQ(after_remove.size(), std::size_t(1));
+  EXPECT_EQ(after_remove[0].source, std::optional<std::string>("kv"));
+  EXPECT(!after_remove[0].reason.has_value());
+  AWAIT(selection, gem::selectGeminiSubscription(kv, environment(fixture), std::nullopt, NOW + 4));
+  ASSERT(selectedAccount(selection) != nullptr);
+  EXPECT_EQ(selectedAccount(selection)->credential.oauth_client_secret, std::optional<std::string>("client-secret-sentinel"));
+}
+
+ASYNC_TEST("Gemini subscription keeps a cli-shared account when its credential file disappears") {
+  Fixture fixture(true);
+  auto kv = memoryKv();
+  AWAIT(first, gem::listGeminiSubscriptionViews(kv, environment(fixture), NOW));
+  ASSERT_EQ(first.size(), std::size_t(1));
+  rt::fs::rmSync(fixture.token_path);
+  AWAIT(missing, gem::listGeminiSubscriptionViews(kv, environment(fixture), NOW + 1));
+  ASSERT_EQ(missing.size(), std::size_t(1));
+  EXPECT_EQ(missing[0].source, std::optional<std::string>("cli-shared"));
+  EXPECT_EQ(missing[0].reason, std::optional<std::string>("gemini_credential_file_missing"));
+  AWAIT(selection, gem::selectGeminiSubscription(kv, environment(fixture), std::nullopt, NOW + 2));
+  ASSERT(selectedAccount(selection) != nullptr);
+  EXPECT_EQ(selectedAccount(selection)->credential.access_token, "cli-access-token");
 }
 
 ASYNC_TEST("Gemini subscription supports one, two and three account sticky selection") {
@@ -257,12 +310,14 @@ ASYNC_TEST("Gemini subscription views never expose credential material") {
   EXPECT_EQ(views[0].source, std::optional<std::string>("kv"));
 }
 
-ASYNC_TEST("Gemini refresh lease is exclusive and CLI write-back rejects a mixed lineage") {
+ASYNC_TEST("Gemini refresh lease is exclusive and refresh completion persists only to KV") {
   Fixture fixture(true);
+  fixture.writeOAuthClient();
   auto kv = memoryKv();
   const auto env = environment(fixture);
   AWAIT(views, gem::listGeminiSubscriptionViews(kv, env, NOW));
   ASSERT(views.size() == 1);
+  EXPECT_EQ(views[0].source, std::optional<std::string>("kv"));
   AWAIT(selection, gem::selectGeminiSubscription(kv, env, std::nullopt, NOW + 1));
   const auto* selected = selectedAccount(selection);
   ASSERT(selected != nullptr);
@@ -272,13 +327,11 @@ ASYNC_TEST("Gemini refresh lease is exclusive and CLI write-back rejects a mixed
   AWAIT(contended, sub::claimRefreshLease(kv, lease_key, "owner-two", selected->credential_version, NOW + 3));
   EXPECT(!contended);
 
-  fixture.writeToken("other-access", "other-lineage", NOW + 7'200'000);
-  AWAIT(mixed, gem::finishGeminiSubscriptionRefresh(kv, env, selected->account_hash, selected->credential_version,
-    "refreshed-access", std::nullopt, NOW + 5'400'000, NOW + 4));
-  EXPECT(mixed.updated);
-  EXPECT(!mixed.cli_file_written);
-  EXPECT_EQ(fixture.readToken().at("access_token").get_string(), "other-access");
-  EXPECT_EQ(fixture.readToken().at("refresh_token").get_string(), "other-lineage");
+  AWAIT(finished, gem::finishGeminiSubscriptionRefresh(kv, env, selected->account_hash, selected->credential_version,
+    "refreshed-access", "rotated-refresh", NOW + 5'400'000, NOW + 4));
+  EXPECT(finished.updated);
+  EXPECT_EQ(fixture.readToken().at("access_token").get_string(), "cli-access-token");
+  EXPECT_EQ(fixture.readToken().at("refresh_token").get_string(), "cli-refresh-lineage");
 
   AWAIT(released_wrong, sub::releaseRefreshLease(kv, lease_key, "owner-two"));
   EXPECT(!released_wrong);
@@ -289,21 +342,15 @@ ASYNC_TEST("Gemini refresh lease is exclusive and CLI write-back rejects a mixed
   const auto* current = selectedAccount(after_mixed);
   ASSERT(current != nullptr);
   EXPECT_EQ(current->credential.access_token, "refreshed-access");
-  fixture.writeToken("rotated-access", "cli-refresh-lineage", NOW + 7'000'000);
-  AWAIT(older_expiry, gem::finishGeminiSubscriptionRefresh(kv, env, current->account_hash, current->credential_version,
-    "stale-expiry-access", "cli-refresh-lineage", NOW + 6'500'000, NOW + 6));
-  EXPECT(older_expiry.updated);
-  EXPECT(!older_expiry.cli_file_written);
-  EXPECT_EQ(fixture.readToken().at("access_token").get_string(), "rotated-access");
-  AWAIT(after_older_expiry, gem::selectGeminiSubscription(kv, env, std::nullopt, NOW + 7));
-  const auto* current_again = selectedAccount(after_older_expiry);
-  ASSERT(current_again != nullptr);
-  fixture.writeToken("rotated-access", "cli-refresh-lineage", NOW + 3'600'000);
-  AWAIT(written, gem::finishGeminiSubscriptionRefresh(kv, env, current_again->account_hash, current_again->credential_version,
-    "lineage-safe-access", "cli-refresh-lineage", NOW + 6'000'000, NOW + 8));
-  EXPECT(written.updated);
-  EXPECT(written.cli_file_written);
-  EXPECT_EQ(fixture.readToken().at("access_token").get_string(), "lineage-safe-access");
-  EXPECT_EQ(fixture.readToken().at("refresh_token").get_string(), "cli-refresh-lineage");
-  EXPECT(rt::Date::parse(fixture.readToken().at("expiry").get_string()) > NOW + 5'900'000);
+  EXPECT_EQ(current->credential.refresh_token, "rotated-refresh");
+  AWAIT(roster, gem::loadGeminiSubscriptionRoster(kv, env, NOW + 6));
+  ASSERT_EQ(roster.accounts.size(), std::size_t(1));
+  EXPECT_EQ(roster.accounts[0].credential.access_token, "refreshed-access");
+  EXPECT_EQ(roster.accounts[0].credential.refresh_token, "rotated-refresh");
+  EXPECT(!roster.accounts[0].credential.token_file_path.has_value());
+
+  AWAIT(stale, gem::finishGeminiSubscriptionRefresh(kv, env, selected->account_hash, selected->credential_version,
+    "stale-access", std::nullopt, NOW + 6'000'000, NOW + 7));
+  EXPECT(!stale.updated);
+  EXPECT_EQ(fixture.readToken().at("access_token").get_string(), "cli-access-token");
 }

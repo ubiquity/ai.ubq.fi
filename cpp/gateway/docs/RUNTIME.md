@@ -156,7 +156,7 @@ the process flags and the environment read by the native build and test tooling.
 | `UOS_GATEWAY_ALLOW_NO_LANDLOCK` | Unset | Exact value `1` permits startup with verified service-manager confinement and seccomp TSYNC only when the Landlock ABI query returns `ENOSYS` or `EOPNOTSUPP`. |
 | `UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER` | Unset | Exact value `1` serves Codex with the local KV auth pool, disables credential refresh, admin writes to the auth pool, the Codex app-server connection and Antigravity. |
 | `UOS_GATEWAY_UPSTREAM_AUTH_LEADER_STATE` | Unset | Canonical absolute path to a separate same-host leader state root. Requires `UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER=1`. The follower can adopt validated Codex logins from the live leader database. [Read access and health fields](#live-codex-login-for-followers) |
-| `UOS_GATEWAY_ENABLE_ANTIGRAVITY` | Unset | Exact value `1` opts in to the owner-installed Antigravity CLI integration and its child-process profile when the CLI passes validation. |
+| `UOS_GATEWAY_ENABLE_ANTIGRAVITY` | Retired | No effect. Gemini availability follows the KV subscription pool; this former opt-in is ignored. |
 | `UOS_GATEWAY_ACTIVE_BUILD` | Set by `build.py` (compiler wrapper falls back to its working directory) | Locates the active profile owner and generated test registry. |
 | `UOS_GATEWAY_BUILD_DIR` | Set by the native build owner | Selects the CMake presets' build directory. |
 | `UOS_GATEWAY_BUILD_EVIDENCE` | Required and set by the build owner | Locates native build receipts and instruction snapshots. CMake refuses direct configuration without it. |
@@ -193,18 +193,36 @@ A clean checkpointed database can be read after the leader closes and removes bo
 
 On a configured follower, `GET /health` adds `upstream_auth.leader_state`, `leader_last_success_age_ms` and `leader_last_read_outcome`. The age measures time since the last completed `ok` or `unchanged` check and is `null` before the first success. `ok` means the follower saved a validated replacement. `unchanged` means the checked pool offered no newer matching credential. Other outcomes are `busy`, `unreadable` and `invalid`. The existing `earliest_access_token_expires_in_ms` is the time to the earliest known local expiry, `0` for an expired token or `null` when expiry is unavailable. [Same-host setup and cutover](CUTOVER.md#running-side-by-side-on-one-host)
 
-### Enable the Gemini subscription
+### Gemini subscription
 
-1. Sign in once with the official Antigravity CLI on the gateway host as the gateway OS user, so that `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` exists with mode `0600` inside an owner-private `0700` directory. The CLI binary is only needed for the initial sign-in and for account or plan changes; inference and quota use direct HTTPS. [Official CLI documentation](https://antigravity.google/docs/cli/)
-2. Set `UOS_GATEWAY_ENABLE_ANTIGRAVITY=1` in the approved launch environment and restart. `gemini-4-neon` (low/medium/high/xhigh) and `gemini-3.8-flash` (low/medium/high) become available on Responses and Chat Completions once the credential passes validation. The client sends the usual reasoning effort (`reasoning.effort` or `reasoning_effort`); the adapter selects the matching upstream tier and `thinkingLevel`. Legacy tier ids remain resolvable but are no longer advertised.
+The Gemini provider is normal gateway behaviour. `gemini-4-neon` (low/medium/high/xhigh) and `gemini-3.8-flash` (low/medium/high) are advertised on Responses and Chat Completions whenever the durable subscription pool has at least one enabled Gemini account. There is no opt-in flag. `UOS_GATEWAY_ENABLE_ANTIGRAVITY` is retired: setting it to any value, including `1`, changes nothing. The client sends the usual reasoning effort (`reasoning.effort` or `reasoning_effort`); the adapter selects the matching upstream tier and `thinkingLevel`. Legacy tier ids remain resolvable but are not advertised.
 
-The adapter posts a native Gemini request to `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` with the CLI's user agent and browser-install OAuth client. Responses are SSE; text, `thoughtSignature` markers and native `functionCall` parts are read from the stream, and declared OpenAI tools become `functionDeclarations`. Replayed calls send the recorded signature, or `skip_thought_signature_validator` when a client did not preserve one. No child process runs, so the seccomp process exception and the extra child Landlock ruleset are gone: the gateway only gains read/write access to the token file so it can renew the access token inside the two-minute margin and write it back.
+Follower mode still excludes Gemini. A follower serves the leader's Codex pool and deliberately disables credential refresh and admin writes; the Gemini active subscription is a separate gateway-owned durable lease. A follower therefore reports the provider as unavailable instead of racing a leader for the same account.
 
-The gateway owns the refresh. It posts the stored refresh token to `https://oauth2.googleapis.com/token` with the operator-supplied installed-application client from `UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID`/`_SECRET` or the owner-private `$HOME/.gemini/antigravity-cli/oauth-client.json` (`{"client_id","client_secret"}`). It updates `access_token`, `expiry` and `expires_in` in the shared document and retries once on a 401. These credentials are never committed. A rejected refresh reports `gemini_auth_rejected` and requires a new CLI sign-in. Keep the CLI state owner-private and out of gateway state; the existing installed binary and its default `PATH` entry remain harmless.
+Add or replace an account with the existing authenticated admin mutation. The page is Providers → Google Antigravity (Gemini) → Add account; it accepts a pasted credential document. The same payload can be sent to `POST /admin/subscriptions/gemini/accounts`:
+
+```json
+{
+  "account_id": "gemini-main",
+  "access_token": "...",
+  "refresh_token": "...",
+  "oauth_client_id": "....apps.googleusercontent.com",
+  "oauth_client_secret": "...",
+  "expiry_ms": 0,
+  "email": "optional@example.com",
+  "label": "Optional label"
+}
+```
+
+`account_id` is derived from `email` or `label` when omitted. A client id and secret must be supplied together; both are optional when `UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID`/`_SECRET` is the installed-application fallback. The stored credential lives only in the durable KV roster at `uos_ai/subscription_pool/v1/gemini/roster`. The access token, refresh token and client secret are never returned by account views, health or admin responses. Rotate by posting a replacement with the same `account_id`, or use the account's explicit Refresh action after updating the stored credential. Remove with `DELETE /admin/subscriptions/gemini/accounts/<account_id-or-hash>` or the account's Remove button. Disable, enable and activate use the same account routes as the other subscription providers.
+
+The gateway owns the refresh. It posts the stored refresh token to `https://oauth2.googleapis.com/token` and persists the rotated access token, expiry and any rotated refresh token to the KV roster for every account source under the existing per-account lease and compare-and-set discipline. It retries once on a 401. A rejected refresh reports `gemini_auth_rejected`; replace the account through the admin mutation. A `kv` account never reads or writes anything under `$HOME/.gemini`.
+
+An existing roster account with `source: "cli-shared"` is adopted once when its token file and an OAuth client are readable and valid. The client may already be stored on the account, come from the environment, or come from the owner-private `$HOME/.gemini/antigravity-cli/oauth-client.json`. Adoption stores the refresh token, client id and client secret in the roster, changes the source to `kv`, records `cli_shared_adopted`, and stops reading or writing the legacy files. If the file or client is missing, the account and its models remain visible and health/admin report `gemini_credential_file_missing` or `gemini_oauth_client_missing`. A valid legacy token file can still be imported once when the roster key is absent, but that path is migration-only and immediately adopts when a client is available. The hardened unit masks the home directory, so production migration normally uses the admin mutation.
+
+The adapter posts a native Gemini request to `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` with the CLI's user agent. Responses are SSE; text, `thoughtSignature` markers and native `functionCall` parts are read from the stream, and declared OpenAI tools become `functionDeclarations`. Replayed calls send the recorded signature, or `skip_thought_signature_validator` when a client did not preserve one. No child process runs. [Official CLI documentation](https://antigravity.google/docs/cli/) remains only background for the wire shape.
 
 Admin Analytics shows the measured subscription buckets from `v1internal:retrieveUserQuotaSummary` and exposes an explicit refresh. Quota also refreshes after each served turn.
-
-Follower mode takes precedence over the Gemini opt-in. The startup log identifies the switch.
 
 ## Cutover requirements
 

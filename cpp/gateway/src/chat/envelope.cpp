@@ -238,7 +238,7 @@ namespace {
         provider::venice::Endpoint::chatCompletions, enabled, context);
       co_return co_await std::move(task);
     }
-    if (provider::gemini::isGeminiModel(model.model) && provider::gemini::geminiOperatorOptIn() && sel::isProviderEnabled("gemini", envelope.selection)) {
+    if (provider::gemini::isGeminiModel(model.model) && sel::isProviderEnabled("gemini", envelope.selection)) {
       auto task = provider::gemini::handleGeminiChatCompletions(req, envelope.rawRecord, model.modelRaw, context);
       rt::Promise<rt::Response> pending(std::move(task));
       auto response = co_await pending.wait();

@@ -490,7 +490,7 @@ namespace uos::input_normalization {
   }
   json::array withConfiguredGeminiModels(const json::array& models, bool enabled) {
     json::array configured;
-    if (enabled && provider::gemini::geminiCliConfigured()) {
+    if (enabled && provider::gemini::geminiSubscriptionConfigured()) {
       for (const auto& definition : provider::gemini::GEMINI_MODELS) {
         configured.push_back(json::object{{"id", definition.id}, {"object", "model"}, {"created", 0}, {"owned_by", "google"}});
       }
@@ -498,7 +498,7 @@ namespace uos::input_normalization {
     return replaceConfigured(models, configured);
   }
   json::array withConfiguredGeminiCapabilities(const json::array& data, bool enabled) {
-    if (!enabled || !provider::gemini::geminiCliConfigured()) return data;
+    if (!enabled || !provider::gemini::geminiSubscriptionConfigured()) return data;
     json::array rows;
     for (const auto& definition : provider::gemini::GEMINI_MODELS) {
       json::array levels;

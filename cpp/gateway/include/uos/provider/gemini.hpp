@@ -3,15 +3,13 @@
 // that the official CLI uses: `POST /v1internal:streamGenerateContent` on
 // daily-cloudcode-pa.googleapis.com with a Gemini-native request and SSE
 // responses. No child process runs. The gateway owns the OAuth access-token
-// refresh and writes the shared token file back so the CLI stays signed in.
+// refresh and persists it to the KV subscription roster.
 
 #include "uos/api_key_policy.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/env.hpp"
-#include "uos/rt/fs.hpp"
 #include "uos/rt/prelude.hpp"
-#include "uos/rt/process.hpp"
 #include "uos/upstream_auth.hpp"
 
 #include <array>
@@ -51,14 +49,14 @@ namespace uos::provider::gemini {
     {"gemini-3.8-flash", "Gemini 3.8 Flash", 1'048'576, 65'536, "medium", GEMINI_FLASH_LEVELS},
   }};
   inline constexpr std::string_view GEMINI_PROVIDER_ID = "gemini";
-  inline constexpr std::string_view GEMINI_OPT_IN_ENV = "UOS_GATEWAY_ENABLE_ANTIGRAVITY";
   inline constexpr std::string_view GEMINI_UPSTREAM_ORIGIN = "https://daily-cloudcode-pa.googleapis.com";
   inline constexpr std::string_view GEMINI_CLOUD_PROJECT = "aicode-consumers";
   inline constexpr std::string_view GEMINI_USER_AGENT =
     "antigravity/cli/1.5.20 (aidev_client; os_type=linux; arch=arm64; cl=1031873201; auth_method=consumer)";
-  // The refresh client is operator-supplied and never committed:
-  // UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID/_SECRET, or a private
-  // $HOME/.gemini/antigravity-cli/oauth-client.json {"client_id","client_secret"}.
+  // The refresh client is stored with the gateway-owned KV account. The
+  // operator environment fallback is UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID/_SECRET.
+  // A legacy $HOME/.gemini/antigravity-cli/oauth-client.json is read only once
+  // while adopting a "cli-shared" account.
   struct GeminiOAuthClient {
     std::string id;
     std::string secret;
@@ -97,55 +95,23 @@ namespace uos::provider::gemini {
   /** Legacy alias retained for routing: resolves with the family default level. */
   std::optional<std::string> geminiUpstreamModelFor(std::string_view model);
   bool isGeminiModel(std::string_view model);
-  inline bool geminiOperatorOptIn() { return !upstream_auth::followerMode() && rt::env::get(GEMINI_OPT_IN_ENV) == "1"; }
-
-  // The CLI state directory that holds the shared OAuth token.
-  inline std::optional<std::string> geminiStateDirectory() {
-    const auto home = rt::env::get("HOME");
-    if (!home || home->empty()) return std::nullopt;
-    return rt::path::join(*home, ".gemini/antigravity-cli");
-  }
-  // Owner-private, parsed credential metadata. Never exposes the token values.
-  struct GeminiCredentials {
-    std::string path;
-    std::string access_token;
-    std::string refresh_token;
-    double expires_at_ms = 0;
-    json::object document;
-  };
-  std::optional<GeminiCredentials> geminiReadCredentials();
-
-  /** The owner-private legacy CLI token file, without consulting the KV roster. */
-  inline bool geminiLegacyCliConfigured() {
-    try {
-      if (!geminiOperatorOptIn()) return false;
-      const auto directory = geminiStateDirectory();
-      if (!directory) return false;
-      const auto info = rt::fs::lstatSync(*directory);
-      if (!info.isDirectory() || info.isSymbolicLink() || info.uid != rt::process::getuid() || (info.mode & 077) != 0) return false;
-      const auto credentials = rt::fs::lstatSync(rt::path::join(*directory, "antigravity-oauth-token"));
-      return credentials.isFile() && !credentials.isSymbolicLink() && credentials.uid == rt::process::getuid() &&
-        (credentials.mode & 077) == 0;
-    } catch (...) {
-      return false;
-    }
-  }
 
   /**
    * A process-local readiness hint refreshed by `geminiSubscriptionReady`.
-   * `geminiCliConfigured` remains synchronous for permission and legacy callers;
+   * `geminiSubscriptionConfigured` remains synchronous for catalog and health callers;
    * the KV-backed catalog path refreshes this hint before it is consulted.
    */
   inline std::atomic<bool>& geminiSubscriptionAvailabilityHint() {
     static std::atomic<bool> configured{false};
     return configured;
   }
-  inline bool geminiCliConfigured() {
-    return geminiOperatorOptIn() && (geminiSubscriptionAvailabilityHint().load(std::memory_order_relaxed) || geminiLegacyCliConfigured());
+  /** True after `geminiSubscriptionReady` observed at least one enabled KV account. */
+  inline bool geminiSubscriptionConfigured() {
+    return !upstream_auth::followerMode() && geminiSubscriptionAvailabilityHint().load(std::memory_order_relaxed);
   }
   void setGeminiSubscriptionAvailabilityForTest(bool configured);
 
-  /** Operator opt-in and either one enabled KV account or the legacy CLI token. */
+  /** Load the KV roster and report whether at least one enabled Gemini account exists. */
   rt::Task<bool> geminiSubscriptionReady();
 
   struct GeminiTurnOptions {

@@ -1156,22 +1156,22 @@ const renderGeminiQuota = (snapshot) => {
   if (buckets.length === 0) {
     const message =
       {
-        missing: "No local Antigravity CLI snapshot",
-        signed_out: "Antigravity CLI reports no signed-in account",
-        invalid_event: "Latest Antigravity CLI event was invalid",
-        observed: "Antigravity CLI reported no quota buckets",
-      }[snapshot?.status] ?? "Local Antigravity CLI snapshot unavailable";
+        missing: "No local Gemini subscription snapshot",
+        signed_out: "Gemini subscription has no usable account",
+        invalid_event: "Latest Gemini subscription observation was invalid",
+        observed: "Gemini subscription reported no quota buckets",
+      }[snapshot?.status] ?? "Local Gemini subscription snapshot unavailable";
     if (geminiQuotaCard.hidden) {
       if (snapshot !== null) geminiQuotaStatus.textContent = `Gemini subscription · ${message}${age}`;
     } else {
       setBadge(geminiQuotaBadge, "unknown", message);
-      geminiQuotaDetails.textContent = `Antigravity CLI · ${message}${age}`;
+      geminiQuotaDetails.textContent = `Antigravity subscription · ${message}${age}`;
     }
     return;
   }
   const stale = snapshot.age_ms >= 300_000;
   setBadge(geminiQuotaBadge, stale ? "unknown" : "ok", stale ? "Stale observation" : "Local observation");
-  geminiQuotaDetails.textContent = `Antigravity CLI · ${snapshot.plan_tier ?? "Plan not reported"}${age} (${formatCapacityTimestamp(snapshot.observed_at_ms)})`;
+  geminiQuotaDetails.textContent = `Antigravity subscription · ${snapshot.plan_tier ?? "Plan not reported"}${age} (${formatCapacityTimestamp(snapshot.observed_at_ms)})`;
   geminiQuotaBuckets.append(...buckets.map((bucket) => renderGeminiQuotaBucket(bucket, snapshot)));
 };
 
@@ -4053,13 +4053,30 @@ const subscriptionAddForm = (providerId) => {
       field("Workspace id (optional)", textInput("workspace_id", { placeholder: "wrkspc_..." }))
     );
   } else if (providerId === "gemini") {
+    const credentialDocument = document.createElement("textarea");
+    credentialDocument.name = "credential_json";
+    credentialDocument.rows = 4;
+    credentialDocument.autocomplete = "off";
+    credentialDocument.spellcheck = false;
+    credentialDocument.placeholder =
+      '{"account_id":"gemini-main","access_token":"...","refresh_token":"...","oauth_client_id":"...","oauth_client_secret":"...","expiry_ms":0,"label":"Gemini"}';
     grid.append(
+      field(
+        "Credential document (JSON)",
+        credentialDocument,
+        "Paste one credential document. It is parsed in the browser and sent directly to the gateway; JSON takes precedence over the fields below."
+      ),
       field(
         "Access token",
         textInput("access_token", { type: "password" }),
-        "The Antigravity access token is stored server-side and never returned in account views."
+        "The gateway-owned access token is stored server-side and never returned in account views."
       ),
       field("Refresh token (optional)", textInput("refresh_token", { type: "password" })),
+      field(
+        "OAuth client id (optional)",
+        textInput("oauth_client_id", { placeholder: "client.apps.googleusercontent.com" })
+      ),
+      field("OAuth client secret (optional)", textInput("oauth_client_secret", { type: "password" })),
       field("Expiry (optional)", textInput("expiry_ms", { placeholder: "Unix milliseconds" })),
       field("Local label (optional)", textInput("label", { placeholder: "Antigravity account" }))
     );
@@ -4627,6 +4644,22 @@ subscriptionManagement.addEventListener("submit", (event) => {
     if (field("workspace_id")) body.workspace_id = field("workspace_id");
     busyKey = "claude_code:add";
   } else if (providerId === "gemini") {
+    const credentialDocument = field("credential_json");
+    if (credentialDocument) {
+      let credential;
+      try {
+        credential = JSON.parse(credentialDocument);
+      } catch {
+        toast.error("Invalid Gemini credential document", { description: "Paste one complete JSON object." });
+        return;
+      }
+      if (!credential || typeof credential !== "object" || Array.isArray(credential)) {
+        toast.error("Invalid Gemini credential document", { description: "The credential payload must be a JSON object." });
+        return;
+      }
+      body = credential;
+      busyKey = "gemini:add";
+    } else {
     const accessToken = field("access_token");
     if (!accessToken) {
       toast.error("Access token required", { description: "Paste an Antigravity access token." });
@@ -4634,6 +4667,8 @@ subscriptionManagement.addEventListener("submit", (event) => {
     }
     body = { access_token: accessToken };
     if (field("refresh_token")) body.refresh_token = field("refresh_token");
+    if (field("oauth_client_id")) body.oauth_client_id = field("oauth_client_id");
+    if (field("oauth_client_secret")) body.oauth_client_secret = field("oauth_client_secret");
     if (field("label")) body.label = field("label");
     if (field("expiry_ms")) {
       const expiry = Number(field("expiry_ms"));
@@ -4644,6 +4679,7 @@ subscriptionManagement.addEventListener("submit", (event) => {
       body.expiry_ms = expiry;
     }
     busyKey = "gemini:add";
+    }
   } else {
     return;
   }
@@ -11003,10 +11039,9 @@ const buildProviderOption = (entry) => {
 
   const excluded = entry.setup_status === "configured" && !isProviderChecked(id, providersSavedSelection);
   const facts = [];
-  if (entry.setup_status === "disabled") facts.push("Gateway integration off");
-  else if (entry.setup_status === "follower") facts.push("Gateway integration off on this follower");
-  else if (entry.setup_status === "cli_unconfigured") facts.push("Antigravity CLI not configured");
-  else if (entry.setup_status === "configured") facts.push("CLI configured");
+  if (entry.setup_status === "follower") facts.push("Gateway integration off on this follower");
+  else if (entry.setup_status === "unconfigured") facts.push(entry.reason || "No Gemini subscription account configured");
+  else if (entry.setup_status === "configured") facts.push("Antigravity subscription configured");
   if (showCatalog && !excluded) {
     facts.push(`${formatNumber(Number(entry.model_count ?? 0))} catalog models`, ...(entry.endpoints ?? []));
     if (entry.status && entry.status !== "available") facts.push("Catalog unavailable");

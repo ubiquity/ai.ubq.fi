@@ -218,6 +218,8 @@ namespace {
       .expiry_ms = NOW + 3'600'000,
       .email = std::string(),
       .label = std::move(label),
+      .oauth_client_id = "gemini-client-id-" + accountId,
+      .oauth_client_secret = "gemini-client-secret-" + accountId,
     };
     return gem::upsertGeminiSubscription(std::move(kv), gem::geminiSubscriptionEnvironment(), std::move(input), NOW);
   }
@@ -348,7 +350,7 @@ ASYNC_TEST("subscription admin GET projects one and two Gemini accounts without 
   ASSERT(state != nullptr);
   EXPECT_EQ(rt::getString(*state, "active_account_hash"), rt::getString((*accounts)[0], "account_hash"));
   EXPECT_EQ(rt::getNumber(*state, "generation"), std::optional<double>(1));
-  expectNoSecrets(body, {"gemini-access-secret-", "gemini-refresh-secret-"});
+  expectNoSecrets(body, {"gemini-access-secret-", "gemini-refresh-secret-", "gemini-client-secret-"});
 }
 
 ASYNC_TEST("Codex subscription admin add, activate, disable and delete preserve sticky selection") {
@@ -510,7 +512,10 @@ ASYNC_TEST("Claude Code and Gemini subscription admin add routes hot-swap accoun
 
   AWAIT(geminiFirstResponse, admin::handleAdminSubscriptionsAdd(
                                jsonRequest("POST", "/admin/subscriptions/gemini/accounts",
-                                           json::object{{"access_token", "gemini-admin-access-one"}, {"refresh_token", "gemini-admin-refresh-one"}}),
+                                           json::object{{"account_id", "gemini-admin-one"},
+                                                        {"access_token", "gemini-admin-access-one"}, {"refresh_token", "gemini-admin-refresh-one"},
+                                                        {"oauth_client_id", "gemini-admin-client-id-one"},
+                                                        {"oauth_client_secret", "gemini-admin-client-secret-one"}}),
                                "gemini"));
   EXPECT_EQ(geminiFirstResponse.status(), 200);
   AWAIT(geminiFirstBody, geminiFirstResponse.json());
@@ -518,6 +523,16 @@ ASYNC_TEST("Claude Code and Gemini subscription admin add routes hot-swap accoun
   const json::value& geminiFirstAccount = *rt::get(geminiFirstBody, "account");
   EXPECT_EQ(rt::getString(geminiFirstAccount, "provider"), std::optional<std::string_view>("gemini"));
   EXPECT_EQ(rt::getString(geminiFirstAccount, "state"), std::optional<std::string_view>("active"));
+  AWAIT(geminiRoster, gem::loadGeminiSubscriptionRoster(fixture.kv, gem::geminiSubscriptionEnvironment(), NOW));
+  ASSERT_EQ(geminiRoster.accounts.size(), std::size_t(1));
+  EXPECT_EQ(geminiRoster.accounts[0].credential.oauth_client_id, std::optional<std::string>("gemini-admin-client-id-one"));
+  EXPECT_EQ(geminiRoster.accounts[0].credential.oauth_client_secret, std::optional<std::string>("gemini-admin-client-secret-one"));
+  AWAIT(partialClient, admin::handleAdminSubscriptionsAdd(
+                         jsonRequest("POST", "/admin/subscriptions/gemini/accounts",
+                                     json::object{{"account_id", "gemini-partial"}, {"access_token", "gemini-partial-access"},
+                                                  {"oauth_client_id", "gemini-partial-client"}}),
+                         "gemini"));
+  EXPECT_EQ(partialClient.status(), 400);
 
   AWAIT(geminiSecondResponse, admin::handleAdminSubscriptionsAdd(
                                 jsonRequest("POST", "/admin/subscriptions/gemini/accounts",
@@ -528,7 +543,7 @@ ASYNC_TEST("Claude Code and Gemini subscription admin add routes hot-swap accoun
   AWAIT(geminiSecondBody, geminiSecondResponse.json());
   EXPECT_EQ(rt::getNumber(geminiSecondBody, "account_count"), std::optional<double>(2));
   expectAccount(*rt::get(geminiSecondBody, "account"), "gemini", "gemini-two@example.com", "Gemini Admin Two", "standby", false, true);
-  expectNoSecrets(geminiFirstBody, {"gemini-admin-access-one", "gemini-admin-refresh-one"});
+  expectNoSecrets(geminiFirstBody, {"gemini-admin-access-one", "gemini-admin-refresh-one", "gemini-admin-client-secret-one"});
 }
 
 ASYNC_TEST("provider selection GET prunes stale provider subscription ids and lists every provider") {

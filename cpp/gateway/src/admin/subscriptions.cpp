@@ -371,6 +371,7 @@ namespace uos::admin::subscriptions {
           break;
       }
       if (!removed) co_return failure(404, "unknown_account");
+      if (*provider == sub::SubscriptionProvider::gemini) (void)co_await provider::gemini::geminiSubscriptionReady();
       const std::vector<ProviderState> states = co_await reloadStates(database, now);
       const std::vector<std::string> staleSelectionIds = co_await pruneSelection(database, selectionBefore, states);
       const auto updated = std::find_if(states.begin(), states.end(), [provider](const ProviderState& state) { return state.provider == *provider; });
@@ -407,6 +408,7 @@ namespace uos::admin::subscriptions {
           break;
       }
       if (!activated) co_return failure(409, "account_activation_failed");
+      if (*provider == sub::SubscriptionProvider::gemini) (void)co_await provider::gemini::geminiSubscriptionReady();
       const ProviderState state = co_await loadProviderState(database, *provider, now);
       const sub::AccountView* account = findView(state.accounts, target->account_id);
       if (!account) co_return failure(404, "unknown_account");
@@ -448,6 +450,7 @@ namespace uos::admin::subscriptions {
         }
         if (!changed) co_return failure(409, "account_state_changed");
       }
+      if (*provider == sub::SubscriptionProvider::gemini) (void)co_await provider::gemini::geminiSubscriptionReady();
       const ProviderState state = co_await loadProviderState(database, *provider, now);
       const sub::AccountView* account = findView(state.accounts, target->account_id);
       if (!account) co_return failure(404, "unknown_account");
@@ -489,6 +492,7 @@ namespace uos::admin::subscriptions {
           break;
         }
       }
+      (void)co_await provider::gemini::geminiSubscriptionReady();
       co_return http::json(200, json::object{{"ok", true}, {"refreshed", refreshed}}, noStore());
     } catch (const ::uos::codex::auth::CodexError& error) {
       co_return failure(error.status, error.code);
