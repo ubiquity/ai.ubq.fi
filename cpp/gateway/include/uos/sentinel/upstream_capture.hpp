@@ -34,12 +34,13 @@ namespace uos::sentinel::upstream_capture {
   /**
    * Long local streams (a 35-second reasoning generation, an interrupted
    * Codex turn) routinely exceeded the original 128 KiB/256-chunk ceiling, so a
-   * capture could be exported but not replayed. These bounds keep capture
-   * finite while covering ordinary long local requests; exceeding either sets
-   * the matching permanent truncation flag and can never be reported as full
-   * replay coverage.
+   * capture could be exported but not replayed. Later multi-provider fallback
+   * streams also exhausted 4,096 small chunks well below the byte cap. These
+   * bounds keep capture finite while covering ordinary long local requests;
+   * exceeding either sets the matching permanent truncation flag and can never
+   * be reported as full replay coverage.
    */
-  inline constexpr std::int64_t SENTINEL_UPSTREAM_MAX_CHUNKS = 4'096;
+  inline constexpr std::int64_t SENTINEL_UPSTREAM_MAX_CHUNKS = 16'384;
   inline constexpr std::int64_t SENTINEL_UPSTREAM_MAX_BYTES = 4 * 1'024 * 1'024;
   /** A trace may not claim more than seven days of elapsed timing. */
   inline constexpr std::int64_t SENTINEL_UPSTREAM_MAX_TIMING_MS = 7LL * 24 * 60 * 60 * 1'000;
