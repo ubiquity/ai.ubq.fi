@@ -1,0 +1,171 @@
+#!/usr/bin/env python3
+"""Unit tests for the Antigravity sign-in helpers.
+
+Covers the two pieces that are easy to break and hard to notice: recovering the
+auth URL from the wrapping TUI stream, and the shell script's credential and
+token-file handling. The pty harness itself needs a live CLI and is exercised by
+a real sign-in, not here.
+"""
+
+import base64
+import importlib.util
+import json
+import os
+from pathlib import Path
+import re
+import shutil
+import stat
+import subprocess
+import tempfile
+import time
+import unittest
+
+
+HERE = Path(__file__).resolve().parent
+PY_HELPER = HERE / "agy-login-pty.py"
+SH = HERE / "gemini-antigravity-auth.sh"
+
+
+def load_helper():
+    spec = importlib.util.spec_from_file_location("agy_login_pty", PY_HELPER)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class ExtractUrlTest(unittest.TestCase):
+    """The CLI hard-wraps the URL across rows; whitespace is layout, not data."""
+
+    def setUp(self):
+        self.helper = load_helper()
+
+    def flatten(self, raw: bytes) -> bytes:
+        flat = self.helper.ANSI.sub(b" ", raw).replace(b"\r", b" ").replace(b"\n", b" ")
+        return re.sub(rb" {2,}", b" ", flat)
+
+    URL = (b"https://accounts.google.com/o/oauth2/auth?access_type=offline&"
+           b"client_id=1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com&"
+           b"code_challenge=GllfsJ3iMSg50BuVaaFWOzDE-rrA9Vbx2P9AN5VS3w4&"
+           b"code_challenge_method=S256&prompt=consent&"
+           b"redirect_uri=https%3A%2F%2Fantigravity.google%2Foauth-callback&"
+           b"response_type=code&scope=openid&state=Pg43pLn2Lx5FncD_cndBwQ")
+
+    def test_unwrapped_url_round_trips(self):
+        self.assertEqual(self.helper.extract(self.flatten(self.URL)), self.URL)
+
+    def test_wrapped_rows_rejoin(self):
+        wrapped = b"\r\n".join(self.URL[i:i + 70] for i in range(0, len(self.URL), 70))
+        self.assertEqual(self.helper.extract(self.flatten(wrapped)), self.URL)
+
+    def test_trailing_tui_furniture_is_trimmed(self):
+        raw = self.URL + b"\r\n\r\n  (1-20 of 24 lines)\r\n  shift+up/down Navigate\r\n"
+        self.assertEqual(self.helper.extract(self.flatten(raw)), self.URL)
+
+    def test_ansi_colour_inside_url_is_ignored(self):
+        raw = self.URL.replace(b"prompt=consent", b"\x1b[1mprompt\x1b[0m=consent")
+        self.assertEqual(self.helper.extract(self.flatten(raw)), self.URL)
+
+    def test_absent_url_returns_none(self):
+        self.assertIsNone(self.helper.extract(b"Welcome to the Antigravity CLI"))
+
+
+class ShellTest(unittest.TestCase):
+    """Exercise real functions from the script in an isolated HOME."""
+
+    def setUp(self):
+        self.dir = Path(tempfile.mkdtemp(prefix="agy-auth test "))
+        self.addCleanup(shutil.rmtree, self.dir)
+        self.home = self.dir / "home"
+        (self.home / ".config/deno-deploy/tokens").mkdir(parents=True, mode=0o700)
+        self.token = self.home / ".gemini/antigravity-cli/antigravity-oauth-token"
+        self.token.parent.mkdir(parents=True, mode=0o700)
+        token = self.dir / "deno"
+        token.write_text("DENO_DEPLOY_TOKEN=ddo_test\n")
+
+    def run_bash(self, snippet: str, **env) -> subprocess.CompletedProcess:
+        script = (f'set -euo pipefail\nsource "{SH}" __source_only__\n{snippet}\n')
+        merged = {**os.environ, "HOME": str(self.home), "PATH": os.environ["PATH"],
+                  "REAL_HOME": str(self.home),
+                  "ADMIN_TOKEN_FILE": str(self.dir / "deno")}
+        merged.update(env)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=merged)
+
+    def write_token(self, expiry):
+        self.token.write_text(json.dumps({"token": {"access_token": "a", "expiry": expiry}}))
+        self.token.chmod(0o600)
+
+    def test_admin_token_comes_from_file(self):
+        out = self.run_bash("admin_token")
+        self.assertEqual(out.stdout, "ddo_test")
+
+    def test_admin_token_from_environment_wins(self):
+        out = self.run_bash("admin_token", ADMIN_TOKEN="ddo_env")
+        self.assertEqual(out.stdout, "ddo_env")
+
+    def test_expiry_parses_rfc3339(self):
+        self.write_token("2026-12-10T18:11:28.45435-05:00")
+        out = self.run_bash("token_expiry_ms", TOKEN_FILE=str(self.token))
+        self.assertEqual(out.stdout.strip(), "1796944288454")
+
+    def test_expiry_accepts_numeric_seconds(self):
+        self.write_token(1796951108)
+        out = self.run_bash("token_expiry_ms", TOKEN_FILE=str(self.token))
+        self.assertEqual(out.stdout.strip(), "1796951108000")
+
+    def test_expiry_accepts_numeric_millis(self):
+        self.write_token(1796951108000)
+        out = self.run_bash("token_expiry_ms", TOKEN_FILE=str(self.token))
+        self.assertEqual(out.stdout.strip(), "1796951108000")
+
+    def test_missing_expiry_is_zero_not_a_crash(self):
+        self.write_token(None)
+        out = self.run_bash("token_expiry_ms", TOKEN_FILE=str(self.token))
+        self.assertEqual(out.stdout.strip(), "0")
+
+    def test_valid_secs_is_negative_when_expired(self):
+        self.write_token("2020-01-01T00:00:00Z")
+        out = self.run_bash("token_valid_secs", TOKEN_FILE=str(self.token))
+        self.assertLess(int(out.stdout.strip()), 0)
+
+    def test_code_argument_strips_a_callback_url(self):
+        out = self.run_bash("phase_code 'https://antigravity.google/oauth-callback?state=x&code=4%2Fabc&scope=y'",
+                            TOKEN_FILE=str(self.token))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual((self.token.parent / "antigravity-oauth-token.code").read_text().strip(), "4%2Fabc")
+
+    def test_code_argument_accepts_a_bare_code(self):
+        out = self.run_bash("phase_code '4/0Abc'", TOKEN_FILE=str(self.token))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual((self.token.parent / "antigravity-oauth-token.code").read_text().strip(), "4/0Abc")
+
+    def test_code_argument_without_code_fails(self):
+        out = self.run_bash("phase_code 'https://x/y'", TOKEN_FILE=str(self.token))
+        self.assertNotEqual(out.returncode, 0)
+
+
+class KeychainTest(unittest.TestCase):
+    """The keychain document is base64 JSON with a go-keyring prefix."""
+
+    def test_import_decodes_and_restricts_mode(self):
+        with tempfile.TemporaryDirectory() as scratch:
+            path = Path(scratch)
+            home = path / "home"
+            cli = home / ".gemini/antigravity-cli"
+            cli.mkdir(parents=True)
+            blob = base64.b64encode(json.dumps({"token": {"access_token": "a"}}).encode()).decode()
+            fake = path / "bin"
+            fake.mkdir()
+            (fake / "security").write_text(f"#!/bin/sh\necho 'go-keyring-base64:{blob}'\n")
+            (fake / "security").chmod(0o755)
+            env = {**os.environ, "HOME": str(home), "REAL_HOME": str(home),
+                   "PATH": f"{fake}:{os.environ['PATH']}"}
+            script = f'set -euo pipefail\nsource "{SH}" __source_only__\nimport_from_keychain'
+            out = subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=env)
+            self.assertEqual(out.returncode, 0, out.stderr)
+            token = cli / "antigravity-oauth-token"
+            self.assertEqual(json.loads(token.read_text())["token"]["access_token"], "a")
+            self.assertEqual(stat.S_IMODE(token.stat().st_mode), 0o600)
+
+
+if __name__ == "__main__":
+    unittest.main()
