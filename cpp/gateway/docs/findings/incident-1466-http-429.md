@@ -1,0 +1,45 @@
+# Issue #1466: offline HTTP-error triage
+
+The supplied incident fingerprint is sufficient to establish an HTTP **429**, not
+an unspecified transport error. It does **not** establish why the request was
+rate-limited or that the gateway's current routing is defective.
+
+Reproduce without network access, credentials, a running gateway or a state DB:
+
+```sh
+python3 -B cpp/gateway/tools/sentinel-fingerprint.py \
+  0bec554848db42e5a37bbfa351b296fa57869ff56bf134ac8b9c5eb5b8172ea8
+python3 -B cpp/gateway/tools/test_sentinel_fingerprint.py
+```
+
+The inspector enumerates only the finite, public v1 classification domain defined
+by `sentinelIncidentClassification` in
+[`src/sentinel/incident_outbox.cpp`](../../src/sentinel/incident_outbox.cpp).
+The compact JSON below hashes to the incident fingerprint exactly:
+
+```json
+{"endpoint":"/v1/chat/completions","method":"POST","status":429,"stream":false,"completed":false,"framing_valid":true,"terminal":"http_error"}
+```
+
+The same classification serialization exists at the reported failing revision,
+`875869fd8e2eb42670932b1f72e38c2a945679da`, in `src/sentinel/incident-outbox.ts`.
+The issue reports 101 observations between **September 24, 2026, 07:34:32.118 UTC**
+and **October 22, 2026, 17:08:33.824 UTC**. Those are historical observations, not
+verification of the endpoint at the investigation's base revision,
+`be0ac6d3c8bc81a4b1dae58885804c02d539390d`.
+
+## Evidence boundary and next step
+
+The referenced Sentinel artifact is not present in this checkout. The fingerprint
+contains no provider, model, error code/body, retry headers or account identity.
+It cannot distinguish upstream throttling, authoritative subscription exhaustion,
+paid capacity exhaustion or a gateway quota denial. The inspector deliberately
+reports only the canonical fields, and fails if a digest has no v1 match; an
+evidence digest is not an incident fingerprint.
+
+Obtain the referenced artifact through the Sentinel owner and inspect the captured
+response status, sanitized error code/body, provider and retry/reset headers before
+choosing a runtime correction. Preserve existing active-account and paid-tier
+rules: a generic 429 alone must not authorize subscription rotation, reset
+spending or paid-tier advancement. No provider calls, credential mutations or
+routing/quota changes were made on the strength of this fingerprint alone.
