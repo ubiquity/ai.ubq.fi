@@ -7,6 +7,7 @@
 #include "uos/provider/selection.hpp"
 #include "uos/provider/metered.hpp"
 #include "uos/provider/surplus.hpp"
+#include "uos/provider/metered_access.hpp"
 #include "uos/debug_routing.hpp"
 #include "uos/http.hpp"
 #include "uos/inference_deadline.hpp"
@@ -368,15 +369,31 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
   const auto signal = options.fallbackSignal ? options.fallbackSignal : options.signal;
   const auto telemetry = options.usageContext ? options.usageContext->responseTelemetry : nullptr;
   const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
+  const std::string accessKeyId = options.usageContext && options.usageContext->keyId ? *options.usageContext->keyId : std::string();
   if (request_policy::isTemporaryFreeSurplusModel(options.model) && provider::selection::isProviderEnabled("surplus", selection)) {
-    health::TemporaryFreeSurplusRoutedResponsesOptions freeOptions{.model = options.model, .usageContext = options.usageContext, .signal = options.signal};
-    auto task = health::fetchTemporaryFreeSurplusRoutedResponses(body, freeOptions); auto awaitedResult2 = co_await std::move(task); co_return awaitedResult2;
+    auto freeAccess = co_await provider::metered_access::authorize(accessKeyId, "surplus", options.model);
+    if (freeAccess.ok) {
+      health::TemporaryFreeSurplusRoutedResponsesOptions freeOptions{.model = options.model, .usageContext = options.usageContext, .signal = options.signal};
+      auto task = health::fetchTemporaryFreeSurplusRoutedResponses(body, freeOptions); auto awaitedResult2 = co_await std::move(task); co_return awaitedResult2;
+    }
   }
   claude_code_route::SubscriptionOptions subscriptionOptions{.model = options.model, .signal = options.signal, .usageContext = options.usageContext};
   auto subscriptionTask = claude_code_route::attemptClaudeCodeSubscription(body, subscriptionOptions); rt::Promise<std::optional<Routed>> subscriptionPending(std::move(subscriptionTask)); const auto subscription = co_await subscriptionPending.wait();
   if (subscription) co_return *subscription;
   health::LoadPaidResponsesCatalogsOptions catalogOptions{.model = options.model, .route = options.route, .signal = options.signal, .allowedPaidProviders = options.allowedPaidProviders, .deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop};
   auto catalogTask = health::loadPaidResponsesCatalogs(body, catalogOptions, selection); rt::Promise<health::PaidResponsesCatalogs> catalogPending(std::move(catalogTask)); auto catalogs = co_await catalogPending.wait();
+  const bool paidProvidersConfigured = !catalogs.routing.paidProviders.empty();
+  const std::string firstPaidProvider = paidProvidersConfigured ? catalogs.routing.paidProviders.front() : std::string("metered");
+  std::vector<std::string> allowedPaidProviders;
+  for (const auto& paidProvider : catalogs.routing.paidProviders) {
+    auto access = co_await provider::metered_access::authorize(accessKeyId, paidProvider, options.model);
+    if (access.ok) allowedPaidProviders.push_back(paidProvider);
+  }
+  catalogs.routing.paidProviders = std::move(allowedPaidProviders);
+  if (paidProvidersConfigured && catalogs.routing.paidProviders.empty() && (!catalogs.codexModelKnown || !catalogs.routing.codexEnabled)) {
+    co_return Routed{.response = provider::metered_access::notAllowedResponse(firstPaidProvider, options.model), .provider = "gateway",
+                     .paidFallback = std::nullopt, .gatewayResponse = true, .fallbackReason = "dynamic_paid_model"};
+  }
   const auto unroutable = health::rejectUnroutablePaidModel(catalogs.codexModelKnown, catalogs.routing, catalogs.surplusCatalog, catalogs.endpointType, catalogs.requestUsesTools, options.usageContext, options.model, telemetry);
   if (unroutable) co_return *unroutable;
   const auto direct = directPaidProviderFor(catalogs.routing);

@@ -120,3 +120,20 @@ TEST("orchestrator: catalog advertises the normal Codex levels and minimum windo
   EXPECT(orchestrator::isAdvertisedEffort("ultra"));
   EXPECT_EQ(orchestrator::normalizeEffort("ultra"), "max");
 }
+
+TEST("orchestrator: provider codes outrank generic HTTP status classes") {
+  using orchestrator::FailureClass;
+  EXPECT(orchestrator::failureClassForStatus(429, "gemini_auth_rejected") == FailureClass::auth);
+  EXPECT(orchestrator::failureClassForStatus(401, "gemini_auth_rejected") == FailureClass::auth);
+  EXPECT(orchestrator::failureClassForStatus(429, "gemini_rate_limited") == FailureClass::rate_limit);
+  EXPECT(orchestrator::failureClassForStatus(429, "claude_code_quota_exhausted") == FailureClass::rate_limit);
+  EXPECT(orchestrator::failureClassForStatus(429, "claude_code_cooling_down") == FailureClass::rate_limit);
+  EXPECT(orchestrator::failureClassForStatus(404, "model_not_found") == FailureClass::upstream);
+  EXPECT(orchestrator::failureClassForStatus(400, "claude_code_request_invalid") == FailureClass::translation);
+  EXPECT(orchestrator::failureClassForStatus(400, "gemini_upstream_error") == FailureClass::upstream);
+  EXPECT(orchestrator::failureClassForStatus(400, "invalid_request_error") == FailureClass::client);
+  EXPECT_EQ(orchestrator::failureClassName(FailureClass::model_not_found), std::string("model_not_found"));
+  EXPECT_EQ(orchestrator::failureClassName(FailureClass::rate_limit), std::string("rate_limit"));
+  const rt::Headers headers{{"retry-after", "3600"}};
+  EXPECT_EQ(orchestrator::retryAfterMs(headers, 1'000.0), std::optional<double>(3'600'000.0));
+}

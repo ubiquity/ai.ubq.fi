@@ -12,6 +12,7 @@
 #include "uos/provider/openrouter_request_controls.hpp"
 #include "uos/provider/venice.hpp"
 #include "uos/provider/venice_handlers.hpp"
+#include "uos/provider/metered_access.hpp"
 #include "uos/deepseek/context_admission_failure.hpp"
 #include "uos/deepseek/handlers.hpp"
 #include "uos/deepseek/waterfall_handler.hpp"
@@ -34,7 +35,7 @@
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/subscription/gemini.hpp"
-#include "uos/provider/claude_code_quota.hpp"
+#include "uos/provider/claude_code_access.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/models/codex_models_availability.hpp"
@@ -58,6 +59,12 @@ namespace {
   using State = std::shared_ptr<reqs::ResponsesHandlerState>;
   using Delivery = std::shared_ptr<reqs::ResponsesDeliveryState>;
   const tel::UsageContext* contextFor(const State& state) { return state->usageContext ? &*state->usageContext : nullptr; }
+  rt::Task<std::optional<rt::Response>> meteredDenial(const tel::UsageContext* context, std::string_view providerName, std::string_view model) {
+    const std::string keyId = context && context->keyId ? *context->keyId : std::string();
+    auto decision = co_await provider::metered_access::authorize(keyId, providerName, model);
+    if (!decision.ok) co_return std::optional<rt::Response>(std::move(decision.response));
+    co_return std::nullopt;
+  }
   const tel::UsageContext* contextFor(const Delivery& delivery) { return delivery->usageContext ? &*delivery->usageContext : nullptr; }
   std::shared_ptr<tel::ResponseTelemetryState> telemetryFor(const State& state) { const auto* context = contextFor(state); return context ? context->responseTelemetry : nullptr; }
   std::shared_ptr<tel::ResponseTelemetryState> telemetryFor(const Delivery& delivery) { const auto* context = contextFor(delivery); return context ? context->responseTelemetry : nullptr; }
@@ -445,6 +452,7 @@ namespace {
       auto selecting = provider::selection::loadProviderSelectionCached();
       const auto selection = co_await std::move(selecting);
       const bool enabled = provider::selection::isProviderEnabled(provider::venice::PROVIDER_ID, selection);
+      if (enabled) { if (auto denial = co_await meteredDenial(dispatch, provider::venice::PROVIDER_ID, requested)) co_return std::move(*denial); }
       auto task = provider::venice::handleTextRequest(req, std::move(rawRecord), requested,
         provider::venice::Endpoint::responses, enabled, dispatch);
       co_return co_await std::move(task);
@@ -461,21 +469,21 @@ namespace {
     if (!requested.empty() && deepseek::waterfall::isDeepSeekWaterfallModel(requested)) { auto task = deepseek::waterfall_handler::handleDeepSeekWaterfallResponses(req, rawRecord, rawRecord, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult6 = co_await pending.wait(); co_return awaitedResult6; }
     if (!requested.empty() && deepseek::index::deepSeekUpstreamModelFor(requested)) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
-      if (provider::selection::isProviderEnabled("deepseek", selection)) { auto task = deepseek::handlers::handleDeepSeekResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult7 = co_await pending.wait(); co_return awaitedResult7; }
+      if (provider::selection::isProviderEnabled("deepseek", selection)) { if (auto denial = co_await meteredDenial(dispatch, "deepseek", requested)) co_return std::move(*denial); auto task = deepseek::handlers::handleDeepSeekResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult7 = co_await pending.wait(); co_return awaitedResult7; }
     }
     if (!requested.empty() && provider::lithos::lithosUpstreamModelFor(requested)) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
-      if (provider::selection::isProviderEnabled("lithos", selection)) { auto task = provider::lithos_handlers::handleLithosResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult8 = co_await pending.wait(); co_return awaitedResult8; }
+      if (provider::selection::isProviderEnabled("lithos", selection)) { if (auto denial = co_await meteredDenial(dispatch, "lithos", requested)) co_return std::move(*denial); auto task = provider::lithos_handlers::handleLithosResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult8 = co_await pending.wait(); co_return awaitedResult8; }
     }
     if (!requested.empty() && provider::cerebras::cerebrasUpstreamModelFor(requested)) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
-      if (provider::selection::isProviderEnabled("cerebras", selection)) { auto task = provider::cerebras_responses::handleCerebrasResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult9 = co_await pending.wait(); co_return awaitedResult9; }
+      if (provider::selection::isProviderEnabled("cerebras", selection)) { if (auto denial = co_await meteredDenial(dispatch, "cerebras", requested)) co_return std::move(*denial); auto task = provider::cerebras_responses::handleCerebrasResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult9 = co_await pending.wait(); co_return awaitedResult9; }
     }
     if (!requested.empty()) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
       if (provider::selection::isProviderEnabled("openrouter", selection)) {
         auto resolveTask = provider::openrouter::resolveOpenRouterUpstreamModel(requested); rt::Promise<std::optional<std::string>> resolvePending(std::move(resolveTask)); const auto model = co_await resolvePending.wait();
-        if (model && !model->empty()) { auto task = provider::openrouter_handlers::handleOpenRouterResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult10 = co_await pending.wait(); co_return awaitedResult10; }
+        if (model && !model->empty()) { if (auto denial = co_await meteredDenial(dispatch, "openrouter", requested)) co_return std::move(*denial); auto task = provider::openrouter_handlers::handleOpenRouterResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult10 = co_await pending.wait(); co_return awaitedResult10; }
       }
     }
     const ResponsesTailOptions options;
@@ -673,7 +681,7 @@ rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
   }
 }
 
-rt::Task<void> storeCooldown(const ModelCooldown& cooldown) {
+rt::Task<void> storeCooldown(ModelCooldown cooldown) {
   if (!candidate(cooldown.model) || cooldown.until_ms <= 0) co_return;
   try {
     auto kvPromise = kv::getKv();
@@ -707,12 +715,18 @@ rt::Task<void> storeCooldown(const ModelCooldown& cooldown) {
   }
 }
 
-rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready) {
+rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready,
+                                                 const openai_telemetry::UsageContext* usageContext) {
   const auto has = [&plan](std::string_view provider) {
     return std::any_of(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; });
   };
   const auto erase = [&plan](std::string_view provider) {
     plan.erase(std::remove_if(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; }), plan.end());
+  };
+  const auto now_ms = rt::dateNow();
+  const auto record_missing = [&](const CandidateDefinition& candidate) {
+    return storeCooldown(ModelCooldown{std::string(candidate.id), failureClassName(FailureClass::model_not_found),
+                                       now_ms + cooldownDurationMs(FailureClass::model_not_found), std::nullopt});
   };
 
   if (has("codex")) {
@@ -732,7 +746,8 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
       // The ordinary tail validates a Codex model against this same full
       // snapshot before it opens any upstream request. Match that rule here so
       // an id the catalog no longer publishes is skipped instead of spending a
-      // dispatch on a local 404 and persisting a 24h model_not_found cooldown.
+      // dispatch on a local 404. Only a non-empty, readable catalog can prove
+      // absence; a cold or failed read leaves the candidate for dispatch.
       std::optional<models::codex_models::CodexModelsSnapshot> catalog;
       try {
         catalog = co_await models::codex_models_fetch::loadCodexModelsSnapshot();
@@ -758,6 +773,7 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
         const auto* value = *it;
         if (value->provider == "codex") {
           if (!listedInCatalog(value->id) && !request_policy::isAdditionalTrustedCodexModel(std::string(value->id))) {
+            co_await record_missing(*value);
             it = plan.erase(it);
             continue;
           }
@@ -773,21 +789,47 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
   }
 
   if (has("claude_code")) {
-    std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> catalog;
+    bool claude_configured = true;
     try {
-      catalog = co_await provider::claude_code_models::fetchClaudeCodeModels();
-    } catch (...) {
-    }
-    if (catalog && !catalog->stale.value_or(false)) {
-      const auto contains = [&catalog](std::string_view id) {
-        return std::any_of(catalog->models.begin(), catalog->models.end(), [id](const auto& model) { return model.id == id; });
-      };
-      for (auto it = plan.begin(); it != plan.end();) {
-        if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
-          it = plan.erase(it);
-          continue;
+      auto kvPromise = kv::getKv();
+      std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+      if (!kv) {
+        claude_configured = false;
+      } else {
+        const auto store = co_await provider::claude_code_accounts::loadClaudeCodeAccountStore(kv);
+        claude_configured = std::any_of(store.accounts.begin(), store.accounts.end(), [](const auto& account) { return !account.disabled; });
+        if (claude_configured && usageContext && usageContext->keyId && !usageContext->keyId->empty()) {
+          const auto policy = co_await provider::claude_code_access::loadClaudeCodeAccessPolicy(kv);
+          claude_configured = std::find(policy.allowed_key_ids.begin(), policy.allowed_key_ids.end(), *usageContext->keyId) !=
+                              policy.allowed_key_ids.end();
         }
-        ++it;
+      }
+    } catch (...) {
+      claude_configured = false;
+    }
+    if (!claude_configured) {
+      erase("claude_code");
+    } else {
+      std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> catalog;
+      try {
+        catalog = co_await provider::claude_code_models::fetchClaudeCodeModels();
+      } catch (...) {
+      }
+      // A successful but empty catalog is not evidence that the account lacks
+      // every Claude model. Absence is only definitive for a non-empty, fresh
+      // snapshot; a failed or stale read falls through to dispatch.
+      if (catalog && !catalog->stale.value_or(false) && !catalog->models.empty()) {
+        const auto contains = [&catalog](std::string_view id) {
+          return std::any_of(catalog->models.begin(), catalog->models.end(), [id](const auto& model) { return model.id == id; });
+        };
+        for (auto it = plan.begin(); it != plan.end();) {
+          if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
+            co_await record_missing(**it);
+            it = plan.erase(it);
+            continue;
+          }
+          ++it;
+        }
       }
     }
   }
@@ -879,7 +921,7 @@ namespace {
   }
 
   rt::Task<std::string> responseErrorCode(const rt::Response& response) {
-    if (response.status() != 400) co_return std::string{};
+    if (response.status() < 400) co_return std::string{};
     try {
       auto clone = response.clone();
       const auto text = co_await clone.text();
@@ -1038,7 +1080,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     if (value->provider == "gemini" && !gemini_ready) continue;
     plan.push_back(value);
   }
-  co_await filterUnavailableCandidates(plan, gemini_ready);
+  co_await filterUnavailableCandidates(plan, gemini_ready, usageContext);
   if (plan.empty()) co_return unavailableResponse();
 
   const auto key = conversationKey(req, rawRecord);
@@ -1049,12 +1091,6 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   }
 
   auto cooldowns = co_await loadCooldowns();
-  std::optional<provider::claude_code_quota::ClaudeCodeQuotaState> claude_quota;
-  if (provider::selection::isProviderEnabled("claude_code", selection)) {
-    auto kvPromise = kv::getKv();
-    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
-    if (kv) claude_quota = co_await provider::claude_code_quota::loadClaudeCodeQuotaState(kv);
-  }
 
   std::vector<std::string> attempts;
   std::optional<std::string> fallback_reason;
@@ -1064,12 +1100,6 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
 
   for (const auto* candidate_value : plan) {
     if (req.signal().aborted()) break;
-    if (candidate_value->provider == "claude_code" && claude_quota &&
-        (provider::claude_code_quota::claudeCodeQuotaBlocked(claude_quota) || provider::claude_code_quota::claudeCodeQuotaCoolingDown(claude_quota))) {
-      const double until = std::max(claude_quota->blocked_until_ms.value_or(0), claude_quota->cooldown_until_ms.value_or(0));
-      if (until > earliest_retry_ms) earliest_retry_ms = until;
-      continue;
-    }
     bool suppressed = false;
     std::optional<std::string> active_generation;
     for (const auto& cooldown : cooldowns) {
