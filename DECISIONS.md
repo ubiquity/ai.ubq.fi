@@ -1,5 +1,8 @@
 # Gateway decisions
 
+## 2026-12-10 — Model discovery precedes inference credentials
+The admin model catalog may retrieve and display a provider's public model list before that provider has an inference credential. A source with discovered models and no credential remains selectable, reports `configured: false`, and keeps inference disabled until the launcher provides the key. `POST /admin/models/refresh` force-refreshes every populated provider source, including direct Venice discovery, and the admin derives credential warnings from source state instead of hard-coding a provider name.
+
 ## 2026-12-07 — Gemini subscription is normal gateway behaviour
 
 The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.
@@ -29,3 +32,7 @@ Codex, Claude Code and Gemini/Antigravity use one `uos::subscription` vocabulary
 ## 2026-12-07 — macOS packages must be able to serve
 
 The Apple Silicon package is a serviceable gateway, not only an offline version command. Its packed binary exposes the owner-local `--mac-service <absolute-state-root> <absolute-package-root>` entrypoint, which serves the ordinary C++ application on `0.0.0.0:7999` with the normal KV, provider, WebSocket and shutdown paths, and deliberately skips the sealed Linux package and Landlock/seccomp bootstrap that Darwin cannot run. It stays an owner-local development service under the login LaunchAgent with a private state root, and it does not carry the Linux confinement receipt. Mainline previously lacked this entrypoint while the release workflow kept publishing macOS artifacts, so release `8f1413e` was version-only and its installation crash-looped the `com.ubiquity.ai.local` LaunchAgent 35 times with `expected exactly --runtime-manifest <absolute-path>` while `--version` kept passing. Provenance is therefore not servability: `packaging/macos/build.py` now probes the built binary through `--mac-service` with deliberately invalid paths and fails the package unless the native macOS service parser refuses them, and `docs/RELEASES.md` records the same check before an operator selects a release. A package that cannot serve must not be published or selected.
+
+## 2026-12-08 — Retain complete bounded upstream traces
+
+A Sentinel upstream trace retains up to 16,384 chunks within the existing 4 MiB byte cap, so streams with many small SSE chunks remain complete and replayable without increasing the encrypted capture size bound. OpenRouter decision dispatches record the same bounded upstream attempt metadata as text dispatches.
