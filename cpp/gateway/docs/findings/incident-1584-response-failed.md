@@ -160,3 +160,35 @@ and fresh temporary directory, stopped before compilation or test execution:
 the required SQLite 3.54.0 prefix is absent. No dependencies were installed and
 no confinement was bypassed. This change only records the #1597 disposition;
 C++ formatting, lint and type checks do not apply.
+
+## Duplicate #1599
+
+Reverified offline on December 12, 2026, at supplied base
+`730af7f1c386345ccf83e04b09ae8f012c8c4f8f`. Issue #1599 repeats the same
+incident ID, fingerprint, failing revision, count of two and null evidence
+references. The unconstrained v1 lookup returns exactly one classification:
+the HTTP 400 classification above. Independent SHA-256 and UTC timestamp checks
+confirm observations on September 20, 2026, from 06:09:32.661 through
+06:09:48.117 UTC, not a new observation on the investigation date. The observed
+non-streaming response does not establish the client's requested streaming mode.
+
+The historical TypeScript HTTP-failure handler records `response.failed`
+without requiring a failed SSE terminal. Corrective commit
+`16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` is an ancestor of this base;
+the native handler records `http.error` while preserving failed accounting
+settlement. The existing HTTP-400 and genuine-failed-SSE regressions remain
+unchanged. This duplicate supplies no evidence of a post-fix recurrence or a
+specific provider/request defect, so no further runtime change is justified.
+The original refusal still requires the authorized owner's private evidence
+described above. Checkout ancestry does not verify the deployed release or live
+recovery. No production request, credential mutation or policy change was made.
+
+Validation: fingerprint lookup, independent digest/timestamp checks,
+corrective-commit ancestry, `python3 -B cpp/gateway/tools/links.py --check`
+and `git diff --check` passed. The focused
+`bash cpp/gateway/tools/ci-build.sh --config debug openai_compat_part11`
+attempt, with a credential-free environment, empty home and fresh temporary
+directory, stopped before compilation or test execution because the required
+SQLite 3.54.0 prefix is absent. No dependencies were installed or confinement
+bypassed. This follow-up is documentation-only; C++ formatting, lint and type
+checks do not apply.
