@@ -1,4 +1,4 @@
-# Incidents #1584, #1591, #1593, #1597 and #1599: historical HTTP 400 classification
+# Incident #1584 and duplicate reports: historical HTTP 400 classification
 
 Investigated offline on December 12, 2026, at base
 `9ee7235d31292a89202355375ac055682322b9dd`.
@@ -192,3 +192,32 @@ directory, stopped before compilation or test execution because the required
 SQLite 3.54.0 prefix is absent. No dependencies were installed or confinement
 bypassed. This follow-up is documentation-only; C++ formatting, lint and type
 checks do not apply.
+
+## Duplicate #1602
+
+Reverified offline on December 12, 2026, at supplied base
+`414eee4ab1f2502c9ce8dba5fedcac9c7458098b`. Issue #1602 repeats the same
+incident ID, fingerprint, failing revision, count of two, observation window and
+null evidence references as #1584 and #1599. The unconstrained fingerprint
+lookup again returns exactly one v1 classification: the HTTP 400 classification
+above. Independent SHA-256 and UTC conversions confirm the September 20, 2026,
+06:09:32.661–06:09:48.117 UTC observations, not a new December 12 failure.
+
+The historical TypeScript handler records `response.failed` for an upstream
+HTTP error without observing an SSE terminal. Corrective commit
+`16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` is already an ancestor of this base;
+the current native handler records `http.error` and preserves failed accounting
+settlement. The existing regressions cover HTTP 400 for both requested streaming
+modes, preserved error details and retry headers, and a genuine failed SSE
+terminal. No new runtime change is justified by this duplicate. The original
+HTTP refusal and any deployed-release verification still require the authorized
+owner's evidence described above; no live recovery is claimed.
+
+Validation: fingerprint lookup, independent digest/timestamp checks, historical
+and current handler inspection, corrective-commit ancestry, registration/link
+check and whitespace check passed. The credential-free, empty-home, fresh-temp
+`bash cpp/gateway/tools/ci-build.sh --config debug openai_compat_part11`
+attempt stopped before compilation or execution because the required SQLite
+3.54.0 prefix is absent. No dependencies were installed or isolation bypassed.
+This follow-up is documentation-only; C++ formatting, lint and type checks do not
+apply. No production, credential or provider-policy mutation was attempted.
