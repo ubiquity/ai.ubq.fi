@@ -85,7 +85,7 @@ def fetch_catalog(port, version, expected_cache, *, lithos=False):
                 f"Expected {expected_cache} versioned catalog, received HTTP {response.status} with cache state "
                 f"{response.getheader('x-uos-cache')}")
     rows = json.loads(data)["models"]
-    require((len(rows) == 15 if not lithos else len(rows) > 15) and rows[0]["slug"] == MODEL,
+    require((len(rows) == 16 if not lithos else len(rows) > 16) and rows[0]["slug"] == MODEL,
             "Expected the exact-version models and any configured Lithos additions")
     if lithos:
         require(any(row["slug"] == live_growth.FLASH for row in rows[15:]), "Catalog omitted the public Flash model")
