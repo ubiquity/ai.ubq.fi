@@ -558,8 +558,16 @@ namespace uos::handler::terminal_route {
   rt::Task<rt::Response> handleTerminalRoute(rt::Request req, std::string path, std::optional<http::RequestDeliveryInfo> delivery,
                                             std::string requestId, double requestStartedAtMs, double requestStartedAtMonotonicMs) {
     const auto terminalRoute = http::terminalRouteForRequest(req.method(), path);
-    rt::Promise<auth::index::AuthenticateClientResult> authPending(auth::index::authenticateClient(req));
-    auto auth = co_await authPending.wait();
+    // Model discovery is public metadata. It contains no principal, quota, credential,
+    // or account state, and Codex clients may fetch it before command-auth is runnable.
+    // Keep inference and admin routes on the normal authentication path.
+    const bool publicCatalog = req.method() == "GET" && path == "/v1/models";
+    auth::index::AuthenticateClientResult auth = auth::index::AuthenticateClientResultOk{
+      .token = std::nullopt, .method = auth::index::ClientAuthMethodDisabled{}};
+    if (!publicCatalog) {
+      rt::Promise<auth::index::AuthenticateClientResult> authPending(auth::index::authenticateClient(req));
+      auth = co_await authPending.wait();
+    }
     if (const auto* rejection = std::get_if<auth::index::AuthenticateClientResultNotOk>(&auth)) {
       const auto response = ::uos::http::withCors(http::withRequestId(rejection->response, requestId), req);
       terminal_log::RejectionTerminalLogInput input{.requestId = requestId, .admissionStage = "pre_admission",

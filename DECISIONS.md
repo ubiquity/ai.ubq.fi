@@ -1,5 +1,43 @@
 # Gateway decisions
 
+## 2026-12-11 — Orchestrator availability classification stays provider-authoritative
+
+A production `codex exec` turn at 03:53 UTC showed `claude-fable-5-2:model_not_found` while Fable was present in the Claude catalog. The Claude subscription had returned a real `429` with unified 7d quota evidence; the route treated the durable exhaustion as a paid-continuation transition, the orchestrator's paid fallback was disabled, and the ordinary tail sent the Claude model id to Codex, whose `404` became a false 24-hour `model_not_found` cooldown. The same request's Gemini attempt was recorded as `rate_limit`.
+
+The orchestrator now stores `model_not_found` only from prevalidation that reads a non-empty, fresh provider catalog and definitively lacks the id; a cold, empty, stale or failed catalog read leaves the candidate eligible. A dispatch-time `404` is a short upstream cooldown. Provider error codes outrank generic status classes: `gemini_auth_rejected` is `auth` even on a `429`, and Claude quota/cooling codes are `rate_limit`. When the caller has no paid continuation, the Claude route returns its own `429` with the quota reset as `Retry-After` instead of letting another transport reinterpret the model id. Deployment and production KV writes remain separately authorized.
+
+## 2026-12-10 — Liquid Decisions is a single key-scoped direct provider
+
+Owner direction: "im gonna just set up liquid ai api so that its only possible to use decision model. set that up the infra". The owner later pinned the model to Liquid's best available decision model, `d1.3-ultra`.
+
+`POST /v1/decisions` now dispatches directly to Liquid's native TypeSafe System One endpoint at `https://api.liquid.ai/decisions/v1/systemone` when `UOS_GATEWAY_LIQUID_API_KEY` is configured. The gateway maps `~liquid/d1-ultra-latest`, `liquid/d1.3-ultra`, `liquid/d1.3-ultra-20261130`, and `d1.3-ultra` to Liquid's exact `d1.3-ultra` model. No other model id is accepted while the key is present, and no failure falls back to OpenRouter. With the key absent, the existing OpenRouter Decisions behavior is unchanged.
+
+The key is read only by the decisions handler and the Liquid provider. Liquid is not a selectable provider, not a catalog provider, and not reachable through Responses, Chat Completions, System One, or the synthetic DeepSeek waterfall. The Liquid request carries only `model`, `state`, and `questions`; OpenRouter-only metadata is deliberately discarded. The adapter uses a 20-second total deadline and retries one 5xx response. It emits `x-uos-upstream: liquid` and a non-prompt `decisions_provider` journal event.
+
+`UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP` defaults to `$2` and is enforced before dispatch from the gateway's monthly `provider_liquid` micro-USD KV accounting. A reached cap returns 402 `liquid_monthly_cap_reached`; unavailable accounting fails closed with 503 `liquid_usage_unavailable`. A successful response settles `usage.cost` after completion. A single authorized direct Liquid API check returned HTTP 200 with `model: d1.3-ultra`, a typed `repair_action` choice, and `usage.cost: 0.000010962`; no deployment or restart was performed.
+
+## 2026-12-10 — Metered provider access is default-deny per API key
+
+Owner direction, 2026-12-10: "my coding agents keep abusing my openrouter credentials for expensive inference. 80 was spent on gemini neo. that's not authorized. it's unstoppable so i dont want to top up on an account they can spend api creds on for llm".
+
+Metered providers are off by default for every API key. The metered set is `openrouter`, `venice`, `deepseek`, `lithos`, `cerebras`, `surplus`, `metered`/`openlux`, `liquid`, and the paid `voyage` embeddings provider. A key may reach one only through an explicit admin-managed exact `(provider, model)` allowlist. Denied dispatch is HTTP 403 `metered_route_not_allowed` before transport. The optional per-key monthly USD cap is checked before dispatch against the key's settled paid-fallback spend and fails with `metered_monthly_cap_exceeded`.
+
+The synthetic `ubiquity/deepseek-flash` waterfall applies the allowlist per hop and never falls through to an unapproved provider. The Codex, Claude Code and Gemini subscription providers are unaffected. The Codex picker whitelist remains a catalog filter, not an access control.
+
+No default allowlist is seeded. Existing keys that used metered routes are reported to the owner for an explicit decision. The Liquid decisions provider is a separate owner-approved exception implemented on its own branch; ordinary API keys cannot reach `liquid` through any other route. Deployment changes no production KV or configuration until the owner explicitly grants entries.
+
+## 2026-12-10 — Gateway-native synthetic orchestrator
+
+The owner asked: "maybe we should just make a synthetic orchestrator model i.e. ubiquity/orchestrator and then it handles the fallback/waterfalling ?" The gateway now owns `ubiquity/orchestrator` as one subscription-only model. It ranks the six configured Codex, Claude Code and Gemini candidates with the Artificial Analysis intelligence index, using an exact alias map and a built-in fallback order. Ranking is lazy, cached in KV for 24 hours, and never installed as a timer or cron. Per-model cooldowns honor `retry-after`, auth changes and model-not-found state, use the gateway's KV compare-and-set pattern, and are bounded. Before dispatch, each candidate is checked against the current provider catalog/account state, so a removed model id is skipped without an upstream request or a 24-hour cooldown. The catalog advertises the normal Codex `low`, `medium`, `high`, `xhigh`, `max` and `ultra` choices and clamps each request to the closest level the candidate supports; failures stop at the first byte or semantic commitment. Conversation affinity is bounded and provider-switch state is stripped, and the catalog uses the minimum context window. The owner request authorizes implementation and hosted CI only; deployment, service restart, production KV writes and secret copies remain separate.
+## 2026-12-10 — Antigravity sign-in is a host script, not a gateway child process
+
+The gateway keeps calling the Gemini Cloud Code endpoint directly with no child process, and still owns refresh from the durable roster. Because there is no portable session export, obtaining a refresh token needs one real CLI sign-in on a trusted host, so that lives in `ops/gemini-antigravity-auth.sh` with `ops/agy-login-pty.py`. It signs in, imports the session, posts it through the existing authenticated admin upsert and proves a live turn.
+
+Two discovery details are load-bearing. This CLI build stores the session in the login keychain (service `gemini`, account `antigravity`) as base64 JSON and often never writes the JSON token file, so the script imports from the keychain and only writes the file for the gateway-shaped payload. And the subscription advertises Gemini 4 Neon/Carbon/Hydrogen only; `gemini-3.8-flash` returns `Requested entity was not found`, so neon is the model to use. Usage, phases, configuration and failure modes are in `ops/README.md`.
+
+## 2026-12-10 — Model discovery precedes inference credentials
+The admin model catalog may retrieve and display a provider's public model list before that provider has an inference credential. A source with discovered models and no credential remains selectable, reports `configured: false`, and keeps inference disabled until the launcher provides the key. `POST /admin/models/refresh` force-refreshes every populated provider source, including direct Venice discovery, and the admin derives credential warnings from source state instead of hard-coding a provider name.
+
 ## 2026-12-07 — Gemini subscription is normal gateway behaviour
 
 The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.

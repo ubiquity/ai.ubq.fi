@@ -32,6 +32,7 @@
 // The native source's overflow pull bound was freshly recorded:4MiB+3*64KiB source bytes, of which
 //4MiB+64KiB reached the observer and two chunks were prefetched (bun-observation-pull.log).
 #include "uos/catalog/index.hpp"
+#include "uos/catalog/models.hpp"
 #include "uos/catalog/store.hpp"
 #include "uos/catalog/types.hpp"
 #include "uos/codex/auth.hpp"
@@ -70,6 +71,7 @@ namespace {
   const std::string VERSION="0.160.0";
   constexpr std::size_t BYTE_CAP=4*1024*1024;
   const std::string CATALOG=R"({"models":[{"slug":"bounded-catalog-model","supported_reasoning_levels":[{"effort":"ultra","description":"Native tier"}]}]})";
+  std::string catalogWithOrchestrator(){json::value parsed=rt::jsonParse(CATALOG);json::object body=parsed.as_object();body.at("models").as_array().push_back(uos::catalog::models::buildOrchestratorCodexRecord());return rt::jsonStringify(json::value(body));}
 #define AWAIT(name, ...) auto name##Task=(__VA_ARGS__); auto name=co_await std::move(name##Task)
   class ObservationKv final:public diff::DiffKv {
   public:
@@ -116,6 +118,6 @@ ASYNC_TEST("catalog observation preserves the optional full-snapshot read failur
 }
 ASYNC_TEST("bounded single-account observation keeps versioned client validators separate from upstream revalidation") {
   Fixture fixture;co_await seedRejection();const std::string rawEtag="\"upstream-bounded-catalog\"";std::optional<std::string> upstreamTag;rt::GlobalFetchOverride fetch(rt::Fetch([&upstreamTag,rawEtag](rt::RequestInfo,rt::RequestInit init){upstreamTag=init.headers->get("If-None-Match");return rt::Response(CATALOG,rt::ResponseInit{.headers=rt::Headers{{"Content-Type","application/json"},{"ETag",rawEtag}}});}));
-  AWAIT(first,uos::catalog::index::handleCodexCatalogModels(request(),VERSION));EXPECT_EQ(first.status(),200);const auto clientEtag=first.headers().get("ETag");EXPECT(rt::Regex("^\"uos-catalog-[a-f0-9]{32}\"$").test(clientEtag.value_or("")));EXPECT(clientEtag!=rawEtag);AWAIT(firstText,first.text());EXPECT_EQ(firstText,CATALOG);const rt::KvKey key{"ubq_ai","codex_catalog",VERSION};AWAIT(entry,fixture.kv->get(key));auto metadata=entry.value.toJson().as_object();EXPECT_EQ(rt::getString(metadata,"etag"),rawEtag);metadata["fetched_at_ms"]=rt::dateNow()-310000;fixture.kv->put(key,metadata);uos::catalog::store::resetCodexCatalogMemoForTest();rt::GlobalFetchOverride revalidate(rt::Fetch([&upstreamTag,rawEtag](rt::RequestInfo,rt::RequestInit init){upstreamTag=init.headers->get("If-None-Match");return rt::Response(nullptr,rt::ResponseInit{.status=304,.headers=rt::Headers{{"ETag",rawEtag}}});}));
+  AWAIT(first,uos::catalog::index::handleCodexCatalogModels(request(),VERSION));EXPECT_EQ(first.status(),200);const auto clientEtag=first.headers().get("ETag");EXPECT(rt::Regex("^\"uos-catalog-[a-f0-9]{32}\"$").test(clientEtag.value_or("")));EXPECT(clientEtag!=rawEtag);AWAIT(firstText,first.text());EXPECT_EQ(firstText,catalogWithOrchestrator());const rt::KvKey key{"ubq_ai","codex_catalog",VERSION};AWAIT(entry,fixture.kv->get(key));auto metadata=entry.value.toJson().as_object();EXPECT_EQ(rt::getString(metadata,"etag"),rawEtag);metadata["fetched_at_ms"]=rt::dateNow()-310000;fixture.kv->put(key,metadata);uos::catalog::store::resetCodexCatalogMemoForTest();rt::GlobalFetchOverride revalidate(rt::Fetch([&upstreamTag,rawEtag](rt::RequestInfo,rt::RequestInit init){upstreamTag=init.headers->get("If-None-Match");return rt::Response(nullptr,rt::ResponseInit{.status=304,.headers=rt::Headers{{"ETag",rawEtag}}});}));
   AWAIT(matched,uos::catalog::index::handleCodexCatalogModels(request(clientEtag),VERSION));EXPECT_EQ(upstreamTag,rawEtag);EXPECT_EQ(matched.status(),304);EXPECT_EQ(matched.headers().get("ETag"),clientEtag);AWAIT(matchedText,matched.text());EXPECT_EQ(matchedText,"");const rt::KvKey lease{uos::catalog::types::CODEX_CATALOG_LEASE_PREFIX,VERSION};for(int attempts=0;attempts<200&&fixture.kv->rows.has(diff::keyOf(lease));++attempts)co_await rt::sleep(5);EXPECT(!fixture.kv->rows.has(diff::keyOf(lease)));
 }
