@@ -1,0 +1,5 @@
+{
+  "status": 200,
+  "stream": true,
+  "failure_kind": "read_error"
+}

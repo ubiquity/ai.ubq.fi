@@ -210,18 +210,25 @@ namespace uos::request_policy {
   }
 
   namespace {
-    rt::Task<std::optional<provider::claude_code_models::ClaudeCodeModel>> findClaudeCodeModel(std::string model) {
-      if (!provider::surplus_claude_request::isSurplusClaudeModel(std::string_view(model))) co_return std::nullopt;
+    struct ClaudeModelLookup {
+      std::optional<provider::claude_code_models::ClaudeCodeModel> model{};
+      bool notFound = false;
+    };
+
+    rt::Task<ClaudeModelLookup> findClaudeCodeModel(std::string model) {
+      if (!provider::surplus_claude_request::isSurplusClaudeModel(std::string_view(model))) co_return ClaudeModelLookup{};
       rt::Promise<std::optional<provider::selection::ProviderSelection>> selectionLoading(provider::selection::loadProviderSelectionCached());
       const std::optional<provider::selection::ProviderSelection> selection = co_await selectionLoading.wait();
-      if (!provider::selection::isProviderEnabled("claude_code", selection)) co_return std::nullopt;
+      if (!provider::selection::isProviderEnabled("claude_code", selection)) co_return ClaudeModelLookup{};
       rt::Promise<std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>> snapshotLoading(provider::claude_code_models::fetchClaudeCodeModels());
       const std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> snapshot = co_await snapshotLoading.wait();
-      if (!snapshot) co_return std::nullopt;
+      if (!snapshot) co_return ClaudeModelLookup{};
       for (const provider::claude_code_models::ClaudeCodeModel& candidate : snapshot->models) {
-        if (candidate.id == model) co_return candidate;
+        if (candidate.id == model) co_return ClaudeModelLookup{.model = candidate};
       }
-      co_return std::nullopt;
+      const auto eligible = provider::selection::subscriptionAccountEligibility(selection, "claude_code");
+      co_return ClaudeModelLookup{.notFound = snapshot->stale != true && !snapshot->models.empty() &&
+        std::holds_alternative<provider::selection::SubscriptionAccountEligibilityAll>(eligible)};
     }
 
     json::array stringValues(const std::vector<std::string>& values) {
@@ -253,8 +260,9 @@ namespace uos::request_policy {
       CodexModelReasoning reasoning = getCodexModelReasoning(record);
       co_return CodexModelMetadata{.snapshot = std::move(snapshot), .record = std::move(record), .reasoning = std::move(reasoning), .supportedEndpoints = std::nullopt};
     }
-    rt::Promise<std::optional<provider::claude_code_models::ClaudeCodeModel>> claudeLookup(findClaudeCodeModel(model));
-    const std::optional<provider::claude_code_models::ClaudeCodeModel> claudeModel = co_await claudeLookup.wait();
+    rt::Promise<ClaudeModelLookup> claudeLookup(findClaudeCodeModel(model));
+    const auto claude = co_await claudeLookup.wait();
+    const auto& claudeModel = claude.model;
     if (claudeModel) {
       // The native subscription adapter serves both wires. A same-id paid row
       // cannot remove that route, but only this credential's observed IDs add it.
@@ -345,7 +353,8 @@ namespace uos::request_policy {
       };
     }
     CodexModelReasoning reasoning = getCodexModelReasoning(std::nullopt);
-    co_return CodexModelMetadata{.snapshot = std::move(snapshot), .record = std::nullopt, .reasoning = std::move(reasoning), .supportedEndpoints = std::nullopt};
+    co_return CodexModelMetadata{.snapshot = std::move(snapshot), .record = std::nullopt, .reasoning = std::move(reasoning),
+      .supportedEndpoints = std::nullopt, .claudeModelNotFound = claude.notFound};
   }
 
   namespace {
@@ -376,12 +385,14 @@ namespace uos::request_policy {
     }
     // The snapshot is read back from KV, so keep the runtime guard on `models`
     // even though the declared type always presents it.
-    const json::value* snapshotModels = metadata.snapshot ? rt::get(*metadata.snapshot, "models") : nullptr;
-    if (!lengthIsTruthy(snapshotModels) || metadata.record) return std::nullopt;
-    // An owner-authorized id stays servable while the published catalog lags; it
-    // is dispatched to the Codex transport under the requested id, and no catalog
-    // record is invented for it.
-    if (isAdditionalTrustedCodexModel(model)) return std::nullopt;
+    if (metadata.record) return std::nullopt;
+    if (isBareClaudeModel(model)) {
+      // Only Claude's catalog can rule out a native Claude ID. The route checks provider and key eligibility.
+      if (!metadata.claudeModelNotFound) return std::nullopt;
+    } else {
+      const json::value* snapshotModels = metadata.snapshot ? rt::get(*metadata.snapshot, "models") : nullptr;
+      if (!lengthIsTruthy(snapshotModels) || isAdditionalTrustedCodexModel(model)) return std::nullopt;
+    }
     return http::openaiError(404, "The model '" + model + "' does not exist or is not available through this gateway. Use /v1/models for supported models.",
                              "model_not_found", paramOption("model"));
   }

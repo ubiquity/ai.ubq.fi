@@ -1,7 +1,9 @@
 #include "uos/models/catalog.hpp"
 #include "uos/catalog/index.hpp"
+#include "uos/codex/auth.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/http.hpp"
 #include "uos/input_normalization.hpp"
 #include "uos/kv.hpp"
@@ -157,6 +159,21 @@ namespace {
     }
     return count;
   }
+  void addOrchestratorCatalogEntries(ModelMap& models) {
+    if (!synthetic::orchestrator::catalogConfigured()) return;
+    const auto contract = synthetic::orchestrator::catalogContract();
+    metadata::ModelMetadataHint hint;
+    hint.context_window_tokens = contract.context_window;
+    hint.max_context_window_tokens = contract.context_window;
+    hint.effective_context_window_percent = synthetic::orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT;
+    json::array levels;
+    for (const auto& level : contract.reasoning_levels) levels.emplace_back(level);
+    hint.supported_reasoning_levels = std::move(levels);
+    hint.default_reasoning_effort = json::value(contract.default_reasoning_level);
+    metadata::ModelMetadataSources sources;
+    sources.provider = hint;
+    addPublicModelCatalogEntry(models, std::string(synthetic::orchestrator::MODEL_ID), {"ubiquity", "ubiquity", {"/v1/responses", "/v1/chat/completions"}}, synthetic::orchestrator::CREATED, sources);
+  }
   void addDeepSeekWaterfallCatalogEntries(ModelMap& models) {
     namespace w = deepseek::waterfall;
     bool configured = false; for (auto provider : w::DEEPSEEK_WATERFALL_ORDER) if (w::deepSeekWaterfallProviderConfigured(provider)) configured = true;
@@ -225,13 +242,14 @@ namespace {
 rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   if (req) { const auto version = ::uos::catalog::index::getCatalogClientVersion(*req); if (version) { auto task = ::uos::catalog::index::handleCodexCatalogModels(*req, *version); auto response = co_await std::move(task); co_return response; } }
   openrouter_models::warmOpenRouterModels();
+  try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
   (void)co_await provider::gemini::geminiSubscriptionReady();
   auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await cm::loadCodexModelsSnapshot();
   std::optional<json::object> normalized; if (snapshot) if (const auto* rows = rt::getArray(*snapshot, "models"); rows && !rows->empty()) normalized = norm::normalizeModelList(json::value(*snapshot));
   json::array codexModels; if (sel::isProviderEnabled("codex", selection) && normalized) if (auto* rows = rt::getArray(*normalized, "data")) codexModels = *rows;
   auto merged = norm::withConfiguredCerebrasModel(codexModels, sel::isProviderEnabled("cerebras", selection));
   merged = norm::withConfiguredGeminiModels(merged, sel::isProviderEnabled("gemini", selection));
-  merged = norm::withConfiguredDeepSeekModels(merged, sel::isProviderEnabled("deepseek", selection)); merged = norm::withConfiguredLithosModels(merged, sel::isProviderEnabled("lithos", selection)); merged = norm::withConfiguredDeepSeekWaterfallModels(merged, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection));
+  merged = norm::withConfiguredDeepSeekModels(merged, sel::isProviderEnabled("deepseek", selection)); merged = norm::withConfiguredLithosModels(merged, sel::isProviderEnabled("lithos", selection)); merged = norm::withConfiguredDeepSeekWaterfallModels(merged, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection)); merged = norm::withConfiguredOrchestratorModels(merged, synthetic::orchestrator::catalogEnabled(selection));
   auto m = sel::isProviderEnabled("openlux", selection) ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);
   auto s = sel::isProviderEnabled("surplus", selection) ? rt::Promise(provider::surplus::fetchSurplusModels()) : rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>>::resolve(std::nullopt);
   rt::Promise<Claude> c(enabledClaudeCatalog(selection));
@@ -266,6 +284,7 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
   rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>> m(provider::metered::fetchMeteredModels());
   provider::surplus::FetchSurplusModelsOptions options; options.requireApiKey = false;
   rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>> s(provider::surplus::fetchSurplusModels(options));
+  try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
   rt::Promise<Claude> c(cc::fetchClaudeCodeModels()); auto kp = kv::getKv(); auto database = co_await kp.wait();
   rt::Promise<std::optional<provider::claude_code_credentials::ClaudeCodeResolvedCredential>> credential(provider::claude_code_credentials::resolveClaudeCodeCredential(database));
   rt::Promise<Venice> v(enabledVeniceCatalog(includeVenice));
@@ -283,7 +302,7 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
     metadata::ModelMetadataHint hint; hint.context_window_tokens = rt::orUndefined(model.context_window_tokens); hint.max_context_window_tokens = rt::orUndefined(model.context_window_tokens); metadata::ModelMetadataSources sources; sources.provider = hint;
     addPublicModelCatalogEntry(models, model.id, {"claude_code", "anthropic", {"/v1/responses", "/v1/chat/completions"}}, model.created, sources);
   }
-  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); const auto openrouter = addOpenRouterCatalogEntries(models);
+  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models); const auto openrouter = addOpenRouterCatalogEntries(models);
   const auto& discovered = std::get<4>(all);
   if (discovered) {
     for (const auto& model : discovered->models) {
@@ -337,7 +356,9 @@ rt::Task<rt::Response> handlePublicModelCatalog() {
   co_return http::json(200, json::object{{"object", "uos.model_catalog"}, {"data", json::value_from(data)}, {"sources", *rt::get(encoded, "sources")}});
 }
 rt::Task<rt::Response> handleModelCapabilities() {
-  openrouter_models::warmOpenRouterModels(); (void)co_await provider::gemini::geminiSubscriptionReady(); auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await fullOrRuntimeSnapshot(); json::array data;
+  openrouter_models::warmOpenRouterModels();
+  try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
+  (void)co_await provider::gemini::geminiSubscriptionReady(); auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await fullOrRuntimeSnapshot(); json::array data;
   if (snapshot && sel::isProviderEnabled("codex", selection)) if (const auto* rows = rt::getArray(*snapshot, "models")) for (const auto& row : *rows) { auto entry = norm::normalizeModelCapabilitiesEntry(row); if (entry) data.push_back(*entry); }
   if (sel::isProviderEnabled("cerebras", selection)) for (auto id : provider::cerebras::CEREBRAS_MODELS) { auto row = norm::configuredCerebrasModelCapabilities(std::string(id)); if (row && !hasId(data, id)) data.push_back(*row); }
   auto m = sel::isProviderEnabled("openlux", selection) ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);
@@ -350,7 +371,7 @@ rt::Task<rt::Response> handleModelCapabilities() {
   for (const auto& row : discoveryRows(std::get<0>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "metered"));
   for (const auto& row : discoveryRows(std::get<1>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "surplus"));
   data = norm::withConfiguredGeminiCapabilities(data, sel::isProviderEnabled("gemini", selection));
-  data = norm::withConfiguredDeepSeekCapabilities(data, sel::isProviderEnabled("deepseek", selection)); data = norm::withConfiguredLithosCapabilities(data, sel::isProviderEnabled("lithos", selection)); data = norm::withConfiguredDeepSeekWaterfallCapabilities(data, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection));
+  data = norm::withConfiguredDeepSeekCapabilities(data, sel::isProviderEnabled("deepseek", selection)); data = norm::withConfiguredLithosCapabilities(data, sel::isProviderEnabled("lithos", selection)); data = norm::withConfiguredDeepSeekWaterfallCapabilities(data, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection)); data = norm::withConfiguredOrchestratorCapabilities(data, synthetic::orchestrator::catalogEnabled(selection));
   removeVeniceRows(data);
   if (const auto& discovered = std::get<3>(all)) {
     for (const auto& model : discovered->models) data.push_back(veniceCapabilities(model));

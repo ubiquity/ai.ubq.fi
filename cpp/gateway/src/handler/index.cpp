@@ -6,6 +6,7 @@
 #include "uos/admin/codex_reset.hpp"
 #include "uos/admin/error_log.hpp"
 #include "uos/admin/gemini_quota.hpp"
+#include "uos/admin/metered_access.hpp"
 #include "uos/upstream_auth.hpp"
 #include "uos/admin/chart_source_proxy.hpp"
 #include "uos/admin/capacity_observation_sync.hpp"
@@ -99,6 +100,7 @@ namespace uos::handler::index {
         {{"POST"}, "/admin/codex/supervisor/brief", [](rt::Request req, AdminRouteContext) { return ::uos::codex::supervisor_brief::handleAdminCodexSupervisorBrief(req); }},
         {{"GET"}, "/admin/errors", [](rt::Request req, AdminRouteContext) { return ::uos::admin::chart_source_proxy::proxyAdminChartSource(req, rt::Promise<rt::Response>(::uos::admin::error_log::handleAdminErrors(req))); }},
         {{"GET", "POST"}, "/admin/defaults", [](rt::Request req, AdminRouteContext) { return ::uos::admin::index::handleAdminDefaults(req); }},
+        {{"GET", "POST", "PUT", "DELETE"}, "/admin/metered-access", [](rt::Request req, AdminRouteContext) { return ::uos::admin::metered_access::handleAdminMeteredAccess(req); }},
         {{"GET", "POST", "DELETE"}, "/admin/debug/routing", [](rt::Request req, AdminRouteContext) { return ::uos::admin::index::handleAdminDebugRouting(req); }},
         {{"GET"}, "/admin/providers", [](rt::Request, AdminRouteContext) { health::PassiveProviderHealthOptions options; options.includeQuota = true; return health::handleHealthProviders(options); }},
         {{"POST"}, "/admin/providers/codex/banked-resets/consume", [](rt::Request req, AdminRouteContext) { return ::uos::admin::codex_reset::handleAdminCodexResetConsume(req); }},

@@ -32,6 +32,7 @@ COPY cpp/gateway/bench cpp/gateway/bench
 COPY cpp/gateway/fuzz cpp/gateway/fuzz
 COPY cpp/gateway/tests/legacy/runtime_http_llhttp_test.cpp cpp/gateway/tests/legacy/passkeys_asn1_library_test.cpp cpp/gateway/tests/legacy/
 COPY cpp/gateway/tests/production_smoke/serve_failure_gate.cpp cpp/gateway/tests/production_smoke/
+COPY cpp/gateway/tests/helpers cpp/gateway/tests/helpers
 COPY cpp/gateway/packaging/portable/clang-warnings.txt /opt/uos/clang-warnings.txt
 ENV CCACHE_EXTRAFILES=/opt/uos/clang-warnings.txt
 ARG FRESH_COMPILE=0
