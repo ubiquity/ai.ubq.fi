@@ -30,10 +30,13 @@ particular revision introduced them.
 ## Reproduce without a service or credentials
 
 ```sh
-python3 -I -B cpp/gateway/tools/incident-classification.py \
+python3 -I -B cpp/gateway/tools/incident-fingerprint.py --compact \
   2a0bdf60a2e88f7730c03d05ee1fdfc795e7c2e04f677ef530ed4d094f0e1676
-python3 -I -B cpp/gateway/tools/test_incident_classification.py
+python3 -I -B cpp/gateway/tools/test_incident_fingerprint.py
 ```
+
+Run the regression suite only under the qualified Linux fixture boundary
+described in [CI.md](../CI.md).
 
 The lookup enumerates only the bounded public v1 classification domain and
 prints a classification only after its hash matches. Its tests use the existing
