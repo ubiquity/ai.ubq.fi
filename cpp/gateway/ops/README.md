@@ -168,3 +168,6 @@ boundary is unavailable):
 ```sh
 python3 -B cpp/gateway/ops/release_test.py
 ```
+
+For a seven-day VPS watch with concurrent streamed intake probes, process-memory samples
+and phone send correlation, see the [intake monitor runbook](intake-monitor/README.md).

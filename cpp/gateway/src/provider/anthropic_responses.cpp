@@ -1,6 +1,7 @@
 #include "uos/provider/anthropic_responses.hpp"
 
 #include "uos/bounded_response_body.hpp"
+#include "uos/abortable_stream_read.hpp"
 #include "uos/inference_deadline.hpp"
 #include "uos/provider/anthropic_replay.hpp"
 #include "uos/responses_stream.hpp"
@@ -417,7 +418,12 @@ namespace uos::provider::anthropic_responses {
           return numbered(std::move(events));
         }
         if (block->kind == "tool_use" && equalsString(type, "input_json_delta")) {
-          const std::string deltaText = stringField(value, "partial_json");
+          const auto fragment = rt::getString(value, "partial_json");
+          if (!fragment) throw malformed("Anthropic Messages input_json_delta must contain a partial_json string.");
+          // A zero-byte fragment leaves the initial input object authoritative.
+          // On close, emit that object even when the tool takes no arguments.
+          if (fragment->empty()) return {};
+          const std::string deltaText(*fragment);
           block->argumentDelta = true;
           rt::append(block->args, deltaText);
           std::vector<JsonRecord> events{JsonRecord{
@@ -548,33 +554,6 @@ namespace uos::provider::anthropic_responses {
       return rt::isError(signal.reason()) ? signal.reason() : rt::makeReason(rt::DOMException("Anthropic Messages stream was aborted.", "AbortError"));
     }
 
-    rt::Task<ReadResult> readWithAbort(rt::ReadableStreamDefaultReader<rt::ByteChunk> reader, rt::AbortSignal signal) {
-      rt::EventListener abort = [] {};
-      const rt::Promise<ReadResult> aborted = rt::newPromise<ReadResult>([&abort, &signal](const rt::Resolve<ReadResult>&, const rt::Reject& reject) {
-        std::weak_ptr weakSignal = signal.state();
-        abort = rt::EventListener([reject, weakSignal] {
-          if (auto state = weakSignal.lock()) reject(abortError(rt::AbortSignal(state)));
-        });
-        signal.addEventListener("abort", abort, {.once = true});
-        if (signal.aborted()) abort();
-      });
-      std::optional<ReadResult> result;
-      rt::Reason failure;
-      try {
-        const rt::Promise<ReadResult> pending = reader.readPromise();
-        std::vector<rt::Promise<ReadResult>> racers{pending, aborted};
-        const rt::Promise<ReadResult> race = rt::race(std::move(racers));
-        result = co_await race.wait();
-      } catch (...) {
-        failure = std::current_exception();
-      }
-      signal.removeEventListener("abort", abort);
-      if (failure) {
-        std::rethrow_exception(failure);
-      }
-      co_return std::move(*result);
-    }
-
     // MessagesFrame: Readonly<{ kind: "event"; value }> | Readonly<{ kind: "comment" }>.
     struct MessagesFrameEvent {
       [[maybe_unused]] static constexpr std::string_view kind = "event";
@@ -685,7 +664,7 @@ namespace uos::provider::anthropic_responses {
       try {
         for (;;) {
           if (signal.aborted()) rt::rethrow(abortError(signal));
-          const ReadResult next = co_await readWithAbort(state->reader, signal);
+          const ReadResult next = co_await readStreamWithAbort(state->reader, signal, abortError);
           MessagesFrameReader::Frames frames{.incoming = next.done ? nullptr : &*next.value};
           for (;;) {
             std::optional<MessagesFrame> frame = framer.next(frames);
