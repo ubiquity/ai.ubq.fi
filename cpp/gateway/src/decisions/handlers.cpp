@@ -295,6 +295,7 @@ namespace uos::decisions::handlers {
           };
           hooks.onDispatch = [context, &dispatched] { dispatched = true; telemetry::recordAttemptedProvider(context.get(), "openrouter"); telemetry::recordFirstProviderDispatch(context.get()); };
           hooks.onHeaders = [context] { telemetry::recordFirstProviderHeaders(context.get()); };
+          hooks.sentinelUpstreamRecorder = context->sentinelUpstreamRecorder;
           input.hooks = hooks;
           rt::Promise<json::object> fetching(router::fetchOpenRouterDecisions(input));
           payload = co_await fetching.wait();
