@@ -53,6 +53,7 @@
 #include "uos/rt/json.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/test_async.hpp"
+#include "uos/sentinel/upstream_capture.hpp"
 
 #include <optional>
 #include <string>
@@ -215,6 +216,31 @@ ASYNC_TEST("decisions maps upstream and configuration failures without dispatchi
   EXPECT_EQ(calls, 5); deps.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++calls; return rt::Response::json(json::object{{"answers", nullptr}}); });
   auto invalid = decisions::handleDecisions(request(body), nullptr, deps); const auto invalidResponse = co_await std::move(invalid);
   EXPECT_EQ(invalidResponse.status(), 502); const auto invalidPayload = co_await invalidResponse.json(); EXPECT_EQ(rt::getString(invalidPayload.at("error"), "code"), "openrouter_upstream_invalid_response"); EXPECT_EQ(calls, 6); co_await rt::sleep(1);
+}
+
+ASYNC_TEST("decisions records its upstream attempt on the Sentinel recorder") {
+  ServedCatalogue scope; co_await scope.prepare();
+  auto seen = std::make_shared<std::vector<std::string>>();
+  uos::sentinel::upstream_capture::SentinelUpstreamRecorder recorder;
+  recorder.startAttempt = [seen](std::string provider) {
+    seen->push_back(std::move(provider));
+    uos::sentinel::upstream_capture::SentinelUpstreamAttemptHandle handle;
+    handle.wrap = [seen](rt::Response response) {
+      seen->push_back(std::to_string(response.status()));
+      return response;
+    };
+    handle.recordFetchError = [seen] { seen->push_back("fetch_error"); };
+    return handle;
+  };
+  telemetry::UsageContext context{.keyId = std::nullopt, .kernelRepo = std::nullopt, .kernelOrg = std::nullopt};
+  context.sentinelUpstreamRecorder = recorder;
+  auto deps = successfulDeps();
+  deps.fetcher = rt::Fetch([](rt::RequestInfo, rt::RequestInit) { return rt::Response::json(json::object{}, rt::ResponseInit{.status = 500}); });
+  auto sending = decisions::handleDecisions(request(minimalBody()), &context, deps);
+  const auto response = co_await std::move(sending);
+  EXPECT_EQ(response.status(), 502);
+  EXPECT_EQ(*seen, (std::vector<std::string>{"openrouter", "500"}));
+  co_await rt::sleep(1);
 }
 
 ASYNC_TEST("decisions propagates downstream cancellation as a bounded 499") {
