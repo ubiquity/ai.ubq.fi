@@ -15,6 +15,6 @@ exec sudo -n unshare --net --pid --fork --mount-proc --kill-child=SIGKILL -- sh 
     uid=$1 gid=$2 script=$3 parent_netns=$4
     shift 4
     exec setpriv --reuid "$uid" --regid "$gid" --clear-groups -- \
-        env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C.UTF-8 \
+        env -i PATH=/usr/bin:/bin:/usr/sbin:/sbin LC_ALL=C.UTF-8 UOS_GATEWAY_TEST_ALLOW_METERED=1 \
         python3 -I "$script" --parent-netns "$parent_netns" "$@"
 ' fixture "$(id -u)" "$(id -g)" "$script" "$(readlink /proc/self/ns/net)" "$@"
