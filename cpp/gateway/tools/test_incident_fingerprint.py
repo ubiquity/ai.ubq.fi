@@ -52,6 +52,12 @@ CANONICAL_1464 = (
     '"completed":false,"framing_valid":true,"terminal":"http_error"}'
 )
 
+INCIDENT_1466 = "0bec554848db42e5a37bbfa351b296fa57869ff56bf134ac8b9c5eb5b8172ea8"
+CANONICAL_1466 = (
+    '{"endpoint":"/v1/chat/completions","method":"POST","status":429,"stream":false,'
+    '"completed":false,"framing_valid":true,"terminal":"http_error"}'
+)
+
 
 class IncidentFingerprintTests(unittest.TestCase):
     def test_incident_1451_matches_the_frozen_canonical_bytes(self):
@@ -85,6 +91,15 @@ class IncidentFingerprintTests(unittest.TestCase):
     def test_incident_1464_matches_the_frozen_canonical_bytes(self):
         self.assertEqual(hashlib.sha256(CANONICAL_1464.encode("ascii")).hexdigest(), INCIDENT_1464)
         self.assertEqual(DIAGNOSTIC.decode(INCIDENT_1464), json.loads(CANONICAL_1464))
+
+    def test_incident_1466_uses_the_shared_decoder_and_compact_cli(self):
+        self.assertEqual(hashlib.sha256(CANONICAL_1466.encode("ascii")).hexdigest(), INCIDENT_1466)
+        self.assertEqual(DIAGNOSTIC.decode(INCIDENT_1466), json.loads(CANONICAL_1466))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = DIAGNOSTIC.main(["--compact", INCIDENT_1466])
+        self.assertEqual(result, 0)
+        self.assertEqual(output.getvalue(), CANONICAL_1466 + "\n")
 
     def test_recorded_gateway_differential_vectors(self):
         source = (GATEWAY / "tests/sentinel_incident_outbox_vectors.inc").read_text()

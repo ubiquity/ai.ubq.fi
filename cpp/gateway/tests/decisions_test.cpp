@@ -34,6 +34,7 @@
 // src/decisions/handlers.cpp src/openai.cpp src/openai_schema.cpp src/inference_deadline.cpp src/upstream_wire.cpp src/handler/http.cpp src/codex/quota.cpp tests/helpers/counting_kv.cpp
 // Port of all nine cases in tests/decisions.test.ts plus resolver, timeout and source-recorded handler boundaries.
 #include "uos/decisions/handlers.hpp"
+#include "uos/api_keys.hpp"
 #include "uos/handler/http.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/health.hpp"
@@ -787,6 +788,19 @@ ASYNC_TEST("Decisions source dispatch: existing-state") {
 }
 
 namespace {
+  rt::Task<std::optional<uos::api_key_policy::ApiKeyProviderDispatch>> delayedAdmission(
+      std::optional<uos::api_key_policy::ApiKeyUsageReservation> reservation, std::shared_ptr<DispatchCounts> counts) {
+    ++counts->before;
+    std::optional<uos::api_key_policy::ApiKeyProviderDispatch> dispatch;
+    if (reservation) dispatch = co_await reservation->beforeProviderDispatch("openrouter");
+    if (dispatch) {
+      dispatch->markTransportStarted = [counts, mark = dispatch->markTransportStarted] { ++counts->started; mark(); };
+      dispatch->cancelBeforeTransport = [counts, cancel = dispatch->cancelBeforeTransport] { ++counts->cancelled; return cancel(); };
+    }
+    if (counts->before == 1) co_await rt::sleep(upstream::OPENROUTER_DECISIONS_TIMEOUT_MS + 1);
+    co_return dispatch;
+  }
+
   rt::Task<std::optional<uos::api_key_policy::ApiKeyProviderDispatch>> retryAdmission(
       std::string scenario, std::shared_ptr<DispatchCounts> counts, rt::AbortController caller) {
     ++counts->before;
@@ -802,6 +816,80 @@ namespace {
     dispatch.markTransportStarted = [counts] { ++counts->started; };
     dispatch.cancelBeforeTransport = [counts] { ++counts->cancelled; return rt::fulfilledTask(); };
     co_return std::optional<uos::api_key_policy::ApiKeyProviderDispatch>(dispatch);
+  }
+}
+
+ASYNC_TEST("Decisions deadline does not retry a committed and released quota reservation") {
+  namespace quota = uos::api_key_policy;
+  for (const bool quotaManaged : {true, false}) {
+    ServedCatalogue scope;
+    co_await scope.prepare();
+    const auto counts = std::make_shared<DispatchCounts>();
+    auto state = telemetry::createResponseTelemetryState();
+    telemetry::UsageContext context{.keyId = std::nullopt, .kernelRepo = std::nullopt, .kernelOrg = std::nullopt};
+    context.requestId = quotaManaged ? "decisions-released-quota" : "decisions-no-quota";
+    context.responseTelemetry = state;
+    std::optional<quota::ApiKeyUsageReservation> reservation;
+    if (quotaManaged) {
+      const std::string tokenHash = "decisions-deadline-policy";
+      const double now = rt::dateNow();
+      const uos::types::ApiKeyHashRecord record{
+        .id = "decisions-deadline",
+        .expires_at_ms = -1,
+        .revoked_at_ms = std::nullopt,
+        .usage_limit_requests = 1,
+        .usage_requests = 0,
+        .usage_reset_at_ms = now + 3'600'000,
+        .window_ms = 3'600'000,
+        .usage_quota_version = 3,
+        .paid_fallback_enabled = false,
+        .paid_fallback_limit_microcredits = 0,
+        .paid_fallback_spent_microcredits = 0,
+        .paid_fallback_reserved_microcredits = 0,
+        .paid_fallback_reservation_request_id = std::nullopt,
+      };
+      const auto policy = quota::apiKeyPolicyFromHashRecord(tokenHash, record, now);
+      ASSERT(policy);
+      scope.store->seed(uos::api_keys::apiKeyHashKey(tokenHash), rt::KvValue(json::value_from(record)));
+      const auto decision = co_await quota::reserveApiKeyUsageV3(*policy, *context.requestId, "decisions");
+      ASSERT(std::holds_alternative<quota::ApiKeyUsageReservationDecisionOk>(decision));
+      reservation = std::get<quota::ApiKeyUsageReservationDecisionOk>(decision).reservation;
+      context.keyId = policy->key_id;
+    }
+    context.beforeProviderDispatch = [reservation, counts](std::string provider) {
+      EXPECT_EQ(provider, "openrouter");
+      return delayedAdmission(reservation, counts);
+    };
+    auto deps = successfulDeps();
+    deps.fetcher = rt::Fetch([counts](rt::RequestInfo, rt::RequestInit) {
+      ++counts->fetch;
+      return rt::Response::json(decisionPayload());
+    });
+    const auto response = co_await decisions::handleDecisions(request(minimalBody()), &context, deps);
+    EXPECT_EQ(response.status(), quotaManaged ? 502 : 200);
+    EXPECT_EQ(counts->before, quotaManaged ? 1 : 2);
+    EXPECT_EQ(counts->cancelled, quotaManaged ? 1 : 0);
+    EXPECT_EQ(counts->started, 0);
+    EXPECT_EQ(counts->fetch, quotaManaged ? 0 : 1);
+    EXPECT_EQ(state->completed, !quotaManaged);
+    EXPECT_EQ(state->attemptedProviders.size(), quotaManaged ? 0U : 1U);
+    if (reservation) {
+      const auto body = co_await response.json();
+      EXPECT_EQ(rt::getString(body.at("error"), "code"), "openrouter_upstream_unreachable");
+      EXPECT_EQ(state->errorCode, "openrouter_upstream_unreachable");
+      co_await reservation->release(std::nullopt);
+      const auto* requestRow = scope.store->entries.get(uos::tests::helpers::counting_kv::encodeKey(
+        quota::apiKeyUsageV3RequestKey(reservation->policy, reservation->request_id)));
+      ASSERT(requestRow);
+      EXPECT_EQ(rt::getString(requestRow->value.toJson(), "state"), "released");
+      const auto* windowRow = scope.store->entries.get(uos::tests::helpers::counting_kv::encodeKey(
+        quota::apiKeyUsageV3WindowKey(reservation->policy)));
+      ASSERT(windowRow);
+      const auto window = windowRow->value.toJson();
+      EXPECT_EQ(rt::getNumber(window, "reserved_requests"), 0);
+      EXPECT_EQ(rt::getNumber(window, "committed_requests"), 0);
+    }
+    co_await rt::sleep(1);
   }
 }
 
