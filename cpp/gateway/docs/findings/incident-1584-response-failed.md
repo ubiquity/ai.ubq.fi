@@ -1,4 +1,4 @@
-# Incident #1584: duplicate historical HTTP 400 classification
+# Incidents #1584, #1591 and #1593: historical HTTP 400 classification
 
 Investigated offline on December 12, 2026, at base
 `9ee7235d31292a89202355375ac055682322b9dd`.
@@ -65,3 +65,67 @@ or attempted.
 - `git diff --check` and whitespace checking of the new file: passed.
   This change is documentation-only; C++ formatting, lint and type checks do not
   apply.
+
+## Issue #1591 follow-up
+
+Reinvestigated offline on December 12, 2026, at supplied base
+`615b50a1c9342534a08c3459a9754a9b907bcec4`. Issue #1591 repeats the same
+incident ID, fingerprint, failing revision, September 20 observation window,
+count of two and null evidence-reference fields as #1584. It supplies no new
+observation or private capture from which to diagnose the original HTTP 400.
+
+An unconstrained `incident-fingerprint.py --compact --matches` lookup returns
+exactly one v1 classification: the canonical HTTP 400 classification above.
+Independent standard-library SHA-256 and UTC timestamp checks agree. The
+historical TypeScript HTTP-failure handler at the supplied failing revision
+records `response.failed` without requiring any SSE terminal, while the current
+native handler records `http.error` and preserves failed accounting settlement.
+Corrective commit `16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` is an ancestor of the
+supplied base; the existing HTTP-400 and genuine-failed-SSE regressions remain
+registered and unchanged.
+
+Disposition: duplicate of the historical incident, with the classification
+correction already present in this checkout. Commit ancestry does not establish
+which release is deployed or whether the upstream refusal has recovered. Do not
+infer a selected provider, introduce retries or change routing from this digest.
+The authorized owner's private capture request described above remains necessary
+to diagnose the refusal; no additional runtime change is justified by #1591.
+
+Follow-up validation: fingerprint lookup, independent hash/timestamp checks,
+`git merge-base --is-ancestor 16a2b39dd HEAD`, the full
+`python3 -B cpp/gateway/tools/links.py --check` registration gate, relative-link
+checks and `git diff --check` passed. The credential-free, empty-home, fresh-temp
+`ci-build.sh --config debug openai_compat_part11` attempt stopped before build or
+test execution because the required SQLite 3.54.0 prefix is absent. No isolation
+was bypassed and no dependencies were installed. Only this finding changed;
+C++ formatting, lint and type checks do not apply.
+
+## Issue #1593 follow-up
+
+Reverified offline on December 12, 2026, at supplied base
+`f6b16cc30eed9352e880992230f94176663c3a37`. Issue #1593 repeats the same
+incident ID, fingerprint, failing revision, September 20 observation window and
+count of two. Both evidence-reference fields are still null. It provides no new
+observation establishing a recurrence after the classification correction.
+
+The unconstrained fingerprint lookup still returns exactly one v1 classification:
+the HTTP 400 classification above. Independent SHA-256 and UTC timestamp checks
+agree. Corrective commit `16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` is an ancestor
+of the supplied base. Inspection confirms the historical handler recorded
+`response.failed` for HTTP failures, while the current handler records
+`http.error` without changing failed accounting settlement. The HTTP-400 and
+actual-failed-SSE regressions remain present and unchanged.
+
+Disposition: duplicate historical report; no further runtime change is supported
+by the supplied evidence. The original HTTP refusal still requires the authorized
+owner's private evidence described above. Neither checkout ancestry nor this
+fingerprint verifies the deployed release or live recovery.
+
+Validation: fingerprint lookup, independent hash/timestamp checks, correction
+ancestry and `python3 -B cpp/gateway/tools/links.py --check` passed. The focused
+`ci-build.sh --config debug openai_compat_part11` attempt, with a credential-free
+environment, empty home and fresh temporary directory, stopped before compilation
+or test execution because the required SQLite 3.54.0 prefix is absent. No
+confinement was bypassed or dependencies installed. Relative-link and whitespace
+checks passed. This follow-up changes only this finding; C++ formatting, lint and
+type checks do not apply.
