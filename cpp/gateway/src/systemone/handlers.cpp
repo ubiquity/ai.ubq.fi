@@ -6,6 +6,7 @@
 #include "uos/http.hpp"
 #include "uos/provider/health.hpp"
 #include "uos/provider/selection.hpp"
+#include "uos/provider/metered_access.hpp"
 #include "uos/request.hpp"
 #include "uos/upstream_wire.hpp"
 #include "uos/utils.hpp"
@@ -128,6 +129,9 @@ namespace uos::systemone::handlers {
       const auto parsed = parseSystemOneRequest(raw);
       if (const auto* failure = std::get_if<rt::Response>(&parsed)) co_return *failure;
       const auto request = std::get<SystemOneRequest>(parsed);
+      const std::string accessKeyId = usageContext && usageContext->keyId ? *usageContext->keyId : std::string();
+      auto access = co_await provider::metered_access::authorize(accessKeyId, "openrouter", request.model);
+      if (!access.ok) co_return std::move(access.response);
       rt::Promise<std::optional<provider::selection::ProviderSelection>> loading(provider::selection::loadProviderSelectionCached());
       const auto selected = co_await loading.wait();
       if (!provider::selection::isProviderEnabled("openrouter", selected))
