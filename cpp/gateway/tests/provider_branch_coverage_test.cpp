@@ -63,14 +63,14 @@ namespace {
   }
 
   /** Narrow the snapshot's source union so each provider's fields stay typed. */
-  std::vector<ProviderCapacityCodexSource> codexSources(const std::array<ProviderCapacitySource, 3>& sources) {
+  std::vector<ProviderCapacityCodexSource> codexSources(const std::vector<ProviderCapacitySource>& sources) {
     std::vector<ProviderCapacityCodexSource> out;
     for (const ProviderCapacitySource& source : sources) {
       if (const auto* codex = std::get_if<ProviderCapacityCodexSource>(&source)) out.push_back(*codex);
     }
     return out;
   }
-  std::vector<ProviderCapacityMeteredSource> meteredSources(const std::array<ProviderCapacitySource, 3>& sources) {
+  std::vector<ProviderCapacityMeteredSource> meteredSources(const std::vector<ProviderCapacitySource>& sources) {
     std::vector<ProviderCapacityMeteredSource> out;
     for (const ProviderCapacitySource& source : sources) {
       if (const auto* metered = std::get_if<ProviderCapacityMeteredSource>(&source)) out.push_back(*metered);
@@ -327,7 +327,6 @@ TEST("capacity parse: stored codex sources round-trip only well-formed rows") {
     nullptr,
     "codex",
     codexSource({{"source", "metered"}}),
-    codexSource({{"slot", 3}}),
     codexSource({{"state", "unknown"}}),
     codexSource({{"source_observed_at_ms", "now"}}),
     codexSource({{"snapshot_at_ms", "now"}}),
@@ -340,6 +339,10 @@ TEST("capacity parse: stored codex sources round-trip only well-formed rows") {
     if (parse::readStoredCodexSource(stored(value), fallback).has_value())
       rt::test::report(__FILE__, __LINE__, "expected rejection of " + rt::jsonStringify(value), false);
   }
+
+  const auto thirdSlot = parse::readStoredCodexSource(stored(codexSource({{"slot", 3}})), fallback);
+  ASSERT(thirdSlot.has_value());
+  EXPECT_EQ(thirdSlot->slot, 3);
 
   // An out-of-range status is dropped rather than failing an available source.
   const auto outOfRange = parse::readStoredCodexSource(stored(codexSource({{"failure_status", 99}})), fallback);
@@ -438,7 +441,7 @@ TEST("capacity parse: a stored metered source validates its state, wallet and en
   EXPECT(meteredSources(coerced->sources)[0].wallet.cycle_started_at_ms == std::nullopt);
 }
 
-TEST("capacity parse: a stored snapshot requires both codex slots and a metered source") {
+TEST("capacity parse: a stored snapshot requires a metered source and accepts variable codex rows") {
   EXPECT(!parse::readStoredSnapshot(stored(nullptr)).has_value());
   EXPECT(!parse::readStoredSnapshot(stored(rt::jsonParse(R"({ "snapshot_at_ms": "now", "sources": [] })"))).has_value());
   EXPECT(!parse::readStoredSnapshot(stored(rt::jsonParse(R"({ "snapshot_at_ms": 1700000000000, "sources": "none" })"))).has_value());
@@ -448,7 +451,9 @@ TEST("capacity parse: a stored snapshot requires both codex slots and a metered 
   EXPECT(!parse::readStoredSnapshot(
             stored(storedSnapshot({{"sources", arrayOf({codexSource({{"slot", 1}, {"state", "unknown"}}), codexSource({{"slot", 2}}), meteredSource()})}})))
             .has_value());
-  EXPECT(!parse::readStoredSnapshot(stored(storedSnapshot({{"sources", arrayOf({codexSource({{"slot", 1}}), meteredSource()})}}))).has_value());
+  const auto oneCodex = parse::readStoredSnapshot(stored(storedSnapshot({{"sources", arrayOf({codexSource({{"slot", 1}}), meteredSource()})}})));
+  ASSERT(oneCodex.has_value());
+  EXPECT_EQ(oneCodex->sources.size(), std::size_t{2});
 }
 
 ASYNC_TEST("capacity parse: snapshot reads swallow a KV failure and decode a healthy row") {

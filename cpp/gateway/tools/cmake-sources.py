@@ -8,10 +8,16 @@ import sys
 EXPECTED_PORTED_MODULES = 320
 CUSTOM_MODULE_KEYS = {
     "cpp/gateway/src/admin/gemini_quota.cpp",
+    "cpp/gateway/src/admin/subscriptions.cpp",
     "cpp/gateway/src/codex/auth_import.cpp",
     "cpp/gateway/src/provider/gemini.cpp",
     "cpp/gateway/src/provider/venice.cpp",
     "cpp/gateway/src/provider/venice_handlers.cpp",
+    "cpp/gateway/src/subscription/codex.cpp",
+    "cpp/gateway/src/subscription/claude_code.cpp",
+    "cpp/gateway/src/subscription/lease.cpp",
+    "cpp/gateway/src/subscription/gemini.cpp",
+    "cpp/gateway/src/subscription/types.cpp",
 }
 
 

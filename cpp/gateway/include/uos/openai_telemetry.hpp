@@ -100,7 +100,7 @@ namespace uos::openai_telemetry {
   using RecordedFallbackReason = std::string;  // InferenceFallbackReason | DeepSeekWaterfallFallbackReason
   using UsageTelemetryStatus = std::string;    // "missing" | "partial" | "reported" | "invalid"
   using PromptCacheMode = std::string;         // "implicit" | "explicit" | "legacy_retention" | "unspecified"
-  // "quota_exhausted" | "credential_invalid" | "account_removed_or_replaced" | "model_unavailable" | "manual_reset" | null
+  // "quota_exhausted" | "credential_invalid" | "account_removed_or_replaced" | "model_unavailable" | "manual_reset" | "manual_activation" | null
   using ActiveTransitionReason = std::optional<std::string>;
 
   // "response.completed" | "response.failed" | "response.incomplete" | "error" | "eof" | "cancelled" | "deadline"

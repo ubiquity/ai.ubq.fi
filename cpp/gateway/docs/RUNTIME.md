@@ -87,11 +87,19 @@ The WebSocket limit fixture sets a 1,024-byte message budget and verifies zero d
 
 After each integration, update its row with the actual source entry point, effective limits and exception, boundary-test outcome and exact binary or tree. The final package includes the resulting table. [v40 implementation scope](/tmp/claude-1002/prod/assignment3/runtime/limits-v40/runtime-table.md)
 
+## Failed request diagnostics
+
+Use the gateway request ID to look up a failed request. Authenticated inference failures retain the received request body in the encrypted Sentinel store, including invalid JSON and streams that fail after HTTP 200. A cancelled or interrupted delivery can produce a diagnostic even when it has no replayable upstream trace. Authentication failures use metadata only. Live call diagnostics retain a projection of session fields to keep transport credentials private.
+
+Payloads expire after 48 hours and share the existing 1 GiB retention budget. Requests that exceed the capture limit or end before the body arrives have an omission reason. On the VPS, `sentinel-gateway-replay inspect REQUEST_ID` reports the capture status and verified body size and digest. Use its explicit body export option for private access to the bytes.
+
 ## Launch and state
 
 The executable serves with `--runtime-manifest <absolute-path>`. The launch manifest selects
 `uos-gateway-launch-v1`, the canonical `packageRoot` and private `stateRoot`, the lowercase
-`packageManifestSha256`, `hostname` equal to `127.0.0.1`, and an integer `port` other than 7999 or 8000.
+`packageManifestSha256`, `hostname` equal to `127.0.0.1`, and an integer `port` other than 8000.
+Port 7999 requires `DENO_TIMELINE=production`, a configured administrator token and the self-hosted runtime. Fixture and authentication follower startup require a separate port.
+On port 7999 the Linux launcher also requires Landlock ABI 9 or later and the existing owner-private Codex home and local daemon control directory. It grants file reads under the primary Codex home and pathname socket resolution in the dedicated daemon directory.
 Use disjoint package and state roots. The launch file must be owner-private, regular and singly linked. The
 state root and its existing `.data` directory must be canonical and owner-private. [Launch schema](../runtime/launch-schema.json)
 
@@ -187,15 +195,16 @@ On a configured follower, `GET /health` adds `upstream_auth.leader_state`, `lead
 
 ### Enable the Gemini subscription
 
-1. Install the official Linux ARM64 Antigravity CLI 1.5.11 or a verified compatible version. Place the actual executable at `$HOME/.local/bin/agy` with mode `0700`, owned by the gateway OS user.
-2. Launch `agy` interactively as that user and complete the CLI's sign-in. Run `agy models` and confirm it lists `gemini-3.8-flash-high`, `gemini-3.8-flash-medium` and `gemini-3.8-flash-low`. Keep `$HOME/.gemini/antigravity-cli` and any `$HOME/.gemini/config` and `$HOME/.config/antigravity` directories owner-private and separate from the gateway state. The gateway checks the metadata of the CLI's owner-private `antigravity-oauth-token` file. [Official CLI documentation](https://antigravity.google/docs/cli/)
-3. Set `UOS_GATEWAY_ENABLE_ANTIGRAVITY=1` in the approved launch environment and restart. Gemini becomes available for text-only Responses and Chat Completions once the installation and CLI state pass validation. Admin Analytics shows the measured subscription buckets and exposes an explicit `/usage` refresh. The CLI owns credential renewal, account changes and credit settings.
+1. Sign in once with the official Antigravity CLI on the gateway host as the gateway OS user, so that `$HOME/.gemini/antigravity-cli/antigravity-oauth-token` exists with mode `0600` inside an owner-private `0700` directory. The CLI binary is only needed for the initial sign-in and for account or plan changes; inference and quota use direct HTTPS. [Official CLI documentation](https://antigravity.google/docs/cli/)
+2. Set `UOS_GATEWAY_ENABLE_ANTIGRAVITY=1` in the approved launch environment and restart. `gemini-4-neon` (low/medium/high/xhigh) and `gemini-3.8-flash` (low/medium/high) become available on Responses and Chat Completions once the credential passes validation. The client sends the usual reasoning effort (`reasoning.effort` or `reasoning_effort`); the adapter selects the matching upstream tier and `thinkingLevel`. Legacy tier ids remain resolvable but are no longer advertised.
 
-The exact opt-in releases seccomp's process-creation and exec denials for the entire gateway process. Seccomp applies that exception to every gateway thread. Landlock allows direct execution of the canonical `agy` executable and its canonical dynamic loader. A second Landlock ruleset applies in the dedicated spawning thread and carries into the CLI. The gateway also gains read and write access to the CLI state. The child sees the individual runtime libraries and host files it needs, its private CLI state and optional configuration, and its own workspace. It receives four environment variables and standard I/O pipes, or `/dev/null` for unused stdin. Its only writable directories are its own CLI state and workspace.
+The adapter posts a native Gemini request to `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` with the CLI's user agent and browser-install OAuth client. Responses are SSE; text, `thoughtSignature` markers and native `functionCall` parts are read from the stream, and declared OpenAI tools become `functionDeclarations`. Replayed calls send the recorded signature, or `skip_thought_signature_validator` when a client did not preserve one. No child process runs, so the seccomp process exception and the extra child Landlock ruleset are gone: the gateway only gains read/write access to the token file so it can renew the access token inside the two-minute margin and write it back.
 
-The dynamic loader can open compatible ELF files anywhere the calling process can read. The opted-in gateway retains its ordinary readable library and writable data paths, so the loader can still reach a readable ELF there. The child's narrower ruleset removes that access to gateway state and the general library tree. Loadable content in the child's own readable and writable CLI state and workspace remains in scope. Keep the flag unset or remove it and restart to run with the original no-child-process policy.
+The gateway owns the refresh. It posts the stored refresh token to `https://oauth2.googleapis.com/token` with the operator-supplied installed-application client from `UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID`/`_SECRET` or the owner-private `$HOME/.gemini/antigravity-cli/oauth-client.json` (`{"client_id","client_secret"}`). It updates `access_token`, `expiry` and `expires_in` in the shared document and retries once on a 401. These credentials are never committed. A rejected refresh reports `gemini_auth_rejected` and requires a new CLI sign-in. Keep the CLI state owner-private and out of gateway state; the existing installed binary and its default `PATH` entry remain harmless.
 
-Follower mode takes precedence over the Gemini opt-in and keeps process execution denied. The startup log identifies the switch and explains why Antigravity is disabled.
+Admin Analytics shows the measured subscription buckets from `v1internal:retrieveUserQuotaSummary` and exposes an explicit refresh. Quota also refreshes after each served turn.
+
+Follower mode takes precedence over the Gemini opt-in. The startup log identifies the switch.
 
 ## Cutover requirements
 

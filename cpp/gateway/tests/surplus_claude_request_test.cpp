@@ -119,6 +119,36 @@ TEST("Surplus Claude replay preserves function names, call IDs, arguments, resul
   EXPECT_JSON(member(result->body, "tool_choice"), R"({ "type": "auto", "disable_parallel_tool_use": true })");
 }
 
+TEST("Surplus Claude carries a named unpaired tool output as labeled context") {
+  const auto result = buildSurplusClaudeRequest(withBase(R"({
+    "input": [
+      { "type": "function_call_output", "name": "goal_objective", "namespace": "agent", "output": "Finish the work." }
+    ]
+  })"));
+  ASSERT(result);
+  const json::array& messages = member(result->body, "messages").as_array();
+  ASSERT_EQ(messages.size(), 1u);
+  EXPECT_EQ(rt::getString(messages.at(0), "role"), std::optional<std::string>("user"));
+  const json::array& content = messages.at(0).at("content").as_array();
+  ASSERT_EQ(content.size(), 1u);
+  const json::object projected{
+    {"type", "function_call_output"}, {"name", "goal_objective"}, {"namespace", "agent"}, {"output", "Finish the work."}};
+  EXPECT_EQ(rt::getString(content.at(0), "text"), std::optional<std::string>(rt::jsonStringify(json::value(projected))));
+  EXPECT_JSON(content.at(0).at("cache_control"), R"({ "type": "ephemeral" })");
+  EXPECT(buildSurplusClaudeRequest(withBase(R"({
+    "input": [
+      { "type": "function_call_output", "call_id": "", "name": "goal_objective", "namespace": "agent", "output": "Empty call ID." }
+    ]
+  })")));
+}
+
+TEST("A named unpaired output still requires a valid name and namespace") {
+  EXPECT(!buildSurplusClaudeRequest(withBase(R"({ "input": [{ "type": "function_call_output", "output": "missing name" }] })")));
+  EXPECT(!buildSurplusClaudeRequest(withBase(R"({ "input": [{ "type": "function_call_output", "name": "bad name", "output": "x" }] })")));
+  EXPECT(!buildSurplusClaudeRequest(withBase(R"({ "input": [{ "type": "function_call_output", "name": "goal_objective", "namespace": "bad namespace", "output": "x" }] })")));
+  EXPECT(!buildSurplusClaudeRequest(withBase(R"({ "input": [{ "type": "function_call_output", "name": "goal_objective", "output": [{ "type": "input_text", "text": "structured" }] }] })")));
+}
+
 TEST("Surplus Claude flattens namespace tools and omits disabled hosted web search") {
   const auto result = buildSurplusClaudeRequest(withBase(R"({
     "input": [

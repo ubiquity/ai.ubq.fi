@@ -14,6 +14,9 @@
 
 namespace uos::authority::native_codex_capacity {
 
+  /** Upper bound mirroring the standardized 64-account Codex subscription roster. */
+  inline constexpr double CODEX_CAPACITY_ROUTING_MAX_ACCOUNTS = 64;
+
   // `Readonly<{ accountIdHash: string; credentialVersion: string }>`: a CodexRoutingIdentity also fits.
   struct CodexRoutingAccountIdentity {
     std::string accountIdHash = {};

@@ -1,5 +1,45 @@
 {
   "modules": {
+    "cpp/gateway/src/subscription/codex.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/codex.hpp",
+      "impl": "cpp/gateway/src/subscription/codex.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_codex_test.cpp"]
+    },
+    "cpp/gateway/src/subscription/types.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/types.hpp",
+      "impl": "cpp/gateway/src/subscription/types.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_pool_test.cpp"]
+    },
+    "cpp/gateway/src/subscription/lease.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/lease.hpp",
+      "impl": "cpp/gateway/src/subscription/lease.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_pool_test.cpp"]
+    },
+    "cpp/gateway/src/subscription/claude_code.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/claude_code.hpp",
+      "impl": "cpp/gateway/src/subscription/claude_code.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_claude_code_test.cpp"]
+    },
+    "cpp/gateway/src/subscription/gemini.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/gemini.hpp",
+      "impl": "cpp/gateway/src/subscription/gemini.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_gemini_test.cpp"]
+    },
     "cpp/gateway/src/admin/gemini_quota.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/admin/gemini_quota.hpp",
@@ -5711,12 +5751,20 @@
       "loc": 77,
       "ported": true,
       "tests": ["tests/worker-boundary.test.ts"]
+    },
+    "cpp/gateway/src/admin/subscriptions.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/admin/subscriptions.hpp",
+      "impl": "cpp/gateway/src/admin/subscriptions.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/admin_subscriptions_test.cpp"]
     }
   },
   "summary": {
     "loc": 112949,
-    "modules": 325,
+    "modules": 331,
     "ported_loc": 112949,
-    "ported_modules": 325
+    "ported_modules": 331
   }
 }

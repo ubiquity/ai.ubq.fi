@@ -24,7 +24,7 @@ namespace uos::provider::capacity_parse {
   // `email: string | null = null` (null and undefined alike).
   std::string codexAccountLabel(double slot, const std::optional<std::string>& email = std::nullopt);
 
-  // `slot: 1 | 2`
+  // `slot: positive integer`
   rt::KvKey providerCapacityLastAvailableKey(double slot);
 
   // `now: () => number`
@@ -66,7 +66,7 @@ namespace uos::provider::capacity_parse {
   std::optional<ParseCodexUsageResult> parseCodexUsage(const json::value& value);
   std::optional<ParseCodexUsageResult> parseCodexUsage(const json::value* value);
 
-  // `(slot: 1 | 2, snapshotAtMs, failureKind = "not_configured", failureStatus: number | null = null,
+  // `(slot: positive integer, snapshotAtMs, failureKind = "not_configured", failureStatus: number | null = null,
   // observed = false, label = codexAccountLabel(slot), accountCohortId: string | null = null)`:
   // a std::nullopt `label` is the default label.
   capacity_contract::ProviderCapacityCodexSource unavailableCodexSource(double slot, double snapshotAtMs,

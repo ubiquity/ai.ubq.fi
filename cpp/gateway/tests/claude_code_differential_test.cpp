@@ -20,6 +20,8 @@
 #include "uos/rt/test.hpp"
 #include "uos/rt/test_async.hpp"
 
+#include "helpers/claude_roster_contract.hpp"
+
 #include <cstdint>
 #include <deque>
 #include <memory>
@@ -34,6 +36,7 @@ using namespace uos;
 namespace cc = provider::claude_code;
 namespace accounts = provider::claude_code_accounts;
 namespace credentials = provider::claude_code_credentials;
+namespace claude_roster_contract = uos::tests::helpers::claude_roster_contract;
 using provider::claude_code::ClaudeCodeEnvLookup;
 
 namespace {
@@ -228,7 +231,9 @@ namespace {
       expectJson(json::value(*fetch.calls), expected.at("calls"), name + " calls", file, line);
       auto reading = rowsOf(kv);
       const json::value rows = co_await std::move(reading);
-      expectJson(rows, expected.at("rows"), name + " rows", file, line);
+      json::value expectedRows = expected.at("rows");
+      claude_roster_contract::apply(expectedRows, 1, "singleton_bootstrap");
+      expectJson(rows, expectedRows, name + " rows", file, line);
     }
 
     std::string name;

@@ -18,6 +18,7 @@
 #include "uos/provider/surplus_claude_request.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/subscription/claude_code.hpp"
 #include "uos/upstream_wire.hpp"
 #include "uos/utils.hpp"
 
@@ -34,6 +35,7 @@ namespace uos::paid_fallback::claude_code_route {
     namespace models = provider::claude_code_models;
     namespace quota = provider::claude_code_quota;
     namespace access = provider::claude_code_access;
+    namespace claude_subscription = subscription::claude_code;
     std::string healthEventByClassification(const std::string& kind) {
       if (kind == "ok") return "success";
       if (kind == "durable_exhaustion") return "quota_exhausted";
@@ -101,17 +103,29 @@ namespace uos::paid_fallback::claude_code_route {
       rt::Promise<void> recordingHealth(health::bestEffortPaidFallbackBookkeeping("claude_code health recording", recordHealth));
       co_await recordingHealth.wait();
     }
-    struct PoolState { accounts::ClaudeCodeAccountBinding account; std::optional<quota::ClaudeCodeQuotaState> quota; };
+    struct PoolState {
+      accounts::ClaudeCodeAccountBinding account;
+      std::string account_hash;
+      std::optional<quota::ClaudeCodeQuotaState> quota;
+    };
     struct PoolView { accounts::ClaudeCodeAccountStore roster; std::vector<PoolState> states; bool fresh; };
     rt::Task<PoolState> loadPoolState(std::shared_ptr<rt::Kv> store, accounts::ClaudeCodeAccountBinding account) {
+      rt::Promise<std::string> hashing(provider::selection::codexSubscriptionHash(account.account_id));
+      std::string account_hash = co_await hashing.wait();
       rt::Promise<std::optional<quota::ClaudeCodeQuotaState>> loading(quota::loadClaudeCodeQuotaState(store, account));
       const auto state = co_await loading.wait();
-      co_return PoolState{account, state};
+      co_return PoolState{account, std::move(account_hash), state};
     }
     std::string identity(const accounts::ClaudeCodeAccountStore& store) {
       json::array rows;
-      for (const auto& account : store.accounts) rows.push_back(json::array{account.account_id, account.account_cohort_id, account.evidence_generation});
-      return rt::jsonStringify(json::array{store.active_account_id ? json::value(*store.active_account_id) : json::value(nullptr), rows});
+      for (const auto& account : store.accounts)
+        rows.push_back(json::array{account.account_id, account.account_cohort_id, account.evidence_generation, account.disabled});
+      return rt::jsonStringify(
+        json::array{store.active_account_id ? json::value(*store.active_account_id) : json::value(nullptr), store.active_generation, rows});
+    }
+    bool accountEligible(const std::optional<provider::selection::ProviderSelection>& selection, const PoolState& state) {
+      const auto eligibility = provider::selection::subscriptionAccountEligibility(selection, "claude_code");
+      return claude_subscription::claudeSubscriptionAccountEligible(eligibility, state.account_hash, state.account.disabled);
     }
     rt::Task<PoolView> poolView(std::shared_ptr<rt::Kv> store, std::string model, claude::ClaudeCodeEnvLookup env) {
       (void)model;
@@ -133,7 +147,8 @@ namespace uos::paid_fallback::claude_code_route {
       return routedClaudeResponse(http::openaiError(error.status, error.message, error.code, options), true);
     }
     rt::Task<std::optional<api_key_policy::ApiKeyProviderDispatch>> beforeAccountDispatch(std::shared_ptr<rt::Kv> store,
-      accounts::ClaudeCodeAccountBinding account, json::object body, SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime) {
+      accounts::ClaudeCodeAccountBinding account, json::object body, SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime,
+      std::optional<provider::selection::ProviderSelection> selection) {
       std::optional<api_key_policy::ApiKeyProviderDispatch> dispatch;
       if (!lifetime->dispatched) {
         if (options.usageContext && options.usageContext->beforeProviderDispatch) {
@@ -148,6 +163,14 @@ namespace uos::paid_fallback::claude_code_route {
         else co_await rt::microtask();
         throw claude::ClaudeCodeError("The principal is no longer allowed to use the Claude subscription.", "claude_code_request_invalid", 403);
       }
+      rt::Promise<std::string> hashing(provider::selection::codexSubscriptionHash(account.account_id));
+      const std::string account_hash = co_await hashing.wait();
+      if (!claude_subscription::claudeSubscriptionAccountEligible(provider::selection::subscriptionAccountEligibility(selection, "claude_code"),
+                                                                  account_hash, account.disabled)) {
+        if (dispatch) { rt::Promise<void> cancelling(dispatch->cancelBeforeTransport()); co_await cancelling.wait(); }
+        else co_await rt::microtask();
+        throw claude::ClaudeCodeError("Claude account is no longer eligible for this provider selection.", "claude_code_account_not_eligible", 409);
+      }
       rt::Promise<bool> checking(reasoningProofCurrent(store, account, body, options));
       const bool proofCurrent = co_await checking.wait();
       if (!proofCurrent) {
@@ -159,7 +182,8 @@ namespace uos::paid_fallback::claude_code_route {
     }
     struct DispatchResult { std::optional<claude::ClaudeCodeResponsesResult> result{}; std::optional<telemetry::RoutedResponsesUpstream> routed{}; };
     rt::Task<DispatchResult> dispatchAccount(std::shared_ptr<rt::Kv> store, accounts::ClaudeCodeAccountBinding account,
-      json::object body, SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime) {
+      json::object body, SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime,
+      std::optional<provider::selection::ProviderSelection> selection) {
       rt::Reason failure;
       try {
         rt::Promise<NativeCapabilities> loading(nativeCapabilities(store, account, body, options));
@@ -174,7 +198,9 @@ namespace uos::paid_fallback::claude_code_route {
         fetchOptions.reasoningReplayScope = health::codexCacheScopeForUsageContext(options.usageContext).value_or("undefined") + ":" + account.account_id + ":" + account.account_cohort_id;
         fetchOptions.supportsNativeDisabledThinking = capabilities.supportsNativeDisabledThinking;
         fetchOptions.nativeReasoningEfforts = capabilities.nativeReasoningEfforts;
-        fetchOptions.beforeDispatch = [store, account, body, options, lifetime] { return beforeAccountDispatch(store, account, body, options, lifetime); };
+        fetchOptions.beforeDispatch = [store, account, body, options, lifetime, selection] {
+          return beforeAccountDispatch(store, account, body, options, lifetime, selection);
+        };
         fetchOptions.onDispatch = [options, lifetime] {
           if (!lifetime->dispatched) telemetry::recordFirstProviderDispatch(options.usageContext);
           lifetime->dispatched = true;
@@ -203,36 +229,67 @@ namespace uos::paid_fallback::claude_code_route {
       co_return DispatchResult{std::nullopt, claudeLocalError(*local)};
     }
     struct PoolChoice { std::string kind; std::optional<PoolState> state{}; };
-    rt::Task<PoolChoice> choosePoolAccount(std::shared_ptr<rt::Kv> store, SubscriptionOptions options) {
+    rt::Task<PoolChoice> choosePoolAccount(std::shared_ptr<rt::Kv> store, SubscriptionOptions options,
+      std::optional<provider::selection::ProviderSelection> selection) {
       rt::Promise<PoolView> loading(poolView(store, options.model, options.env));
       const auto view = co_await loading.wait();
       if (!view.fresh) co_return PoolChoice{"retry"};
       const auto active = std::find_if(view.states.begin(), view.states.end(), [&](const auto& state) { return state.account.account_id == view.roster.active_account_id; });
-      if (active == view.states.end()) co_return PoolChoice{"paid"};
+      if (active == view.states.end() || !accountEligible(selection, *active)) {
+        const auto next = std::find_if(view.states.begin(), view.states.end(), [&](const auto& candidate) {
+          return accountEligible(selection, candidate) && !hasProof(candidate, options.model);
+        });
+        if (next == view.states.end()) co_return PoolChoice{"paid"};
+        std::optional<accounts::ClaudeCodeAccountBinding> expected;
+        if (active != view.states.end()) expected = active->account;
+        rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id, "account_not_eligible", expected));
+        const bool selected = co_await selecting.wait(); (void)selected;
+        co_return PoolChoice{"retry"};
+      }
       if (!hasProof(*active, options.model)) co_return PoolChoice{"account", *active};
-      const auto next = std::find_if(view.states.begin(), view.states.end(), [&](const auto& state) { return !hasProof(state, options.model); });
+      const auto next = std::find_if(view.states.begin(), view.states.end(), [&](const auto& candidate) {
+        return accountEligible(selection, candidate) && !hasProof(candidate, options.model);
+      });
       if (next == view.states.end()) co_return PoolChoice{"paid"};
       rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id, "authoritative_unavailability", active->account));
       const bool selected = co_await selecting.wait(); (void)selected;
       co_return PoolChoice{"retry"};
     }
-    rt::Task<std::string> advanceAfterOutcome(std::shared_ptr<rt::Kv> store, accounts::ClaudeCodeAccountBinding account, SubscriptionOptions options) {
+    rt::Task<std::string> advanceAfterOutcome(std::shared_ptr<rt::Kv> store, accounts::ClaudeCodeAccountBinding account, SubscriptionOptions options,
+      std::optional<provider::selection::ProviderSelection> selection) {
       rt::Promise<std::optional<quota::ClaudeCodeQuotaState>> loading(quota::loadClaudeCodeQuotaState(store, account));
       const auto state = co_await loading.wait();
       if (!quota::claudeCodePoolProofForModel(state, account, options.model)) co_return std::string("preserve");
       rt::Promise<PoolView> reloading(poolView(store, options.model, options.env));
       const auto latest = co_await reloading.wait();
       if (!latest.fresh) co_return std::string("preserve");
-      if (std::all_of(latest.states.begin(), latest.states.end(), [&](const auto& candidate) { return hasProof(candidate, options.model); })) co_return std::string("paid");
-      const auto next = std::find_if(latest.states.begin(), latest.states.end(), [&](const auto& candidate) { return !hasProof(candidate, options.model); });
+      const auto anyEligible = [&] {
+        return std::any_of(latest.states.begin(), latest.states.end(), [&](const auto& candidate) { return accountEligible(selection, candidate); });
+      };
+      if (!anyEligible()) co_return std::string("paid");
+      const auto allEligibleExhausted = [&] {
+        bool found = false;
+        for (const auto& candidate : latest.states)
+          if (accountEligible(selection, candidate)) {
+            found = true;
+            if (!hasProof(candidate, options.model)) return false;
+          }
+        return found;
+      };
+      if (allEligibleExhausted()) co_return std::string("paid");
+      const auto next = std::find_if(latest.states.begin(), latest.states.end(), [&](const auto& candidate) {
+        return accountEligible(selection, candidate) && !hasProof(candidate, options.model);
+      });
       if (next == latest.states.end()) co_return std::string("preserve");
       rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id, "authoritative_unavailability", account));
       const bool selected = co_await selecting.wait();
       co_return std::string(selected ? "retry" : "preserve");
     }
     rt::Task<PoolStep> servePoolAccount(std::shared_ptr<rt::Kv> store, PoolState state, json::object body,
-      SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime) {
+      SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime,
+      std::optional<provider::selection::ProviderSelection> selection) {
       const auto account = state.account;
+      if (!accountEligible(selection, state)) co_return PoolStep{"retry"};
       if (lifetime->attempted.contains(account.account_id)) co_return PoolStep{"response", claudeLocalError(claude::ClaudeCodeError(
         "Claude account selection changed during the request.", "claude_code_upstream_unreachable", 409))};
       lifetime->attempted.insert(account.account_id);
@@ -242,7 +299,7 @@ namespace uos::paid_fallback::claude_code_route {
         const auto message = lastError && lastError->message ? *lastError->message : "The Claude subscription is cooling down after an upstream rejection.";
         co_return PoolStep{"response", routedClaudeResponse(http::openaiError(status, message, "claude_code_cooling_down"), true)};
       }
-      rt::Promise<DispatchResult> dispatching(dispatchAccount(store, account, body, options, lifetime));
+      rt::Promise<DispatchResult> dispatching(dispatchAccount(store, account, body, options, lifetime, selection));
       const auto attempted = co_await dispatching.wait();
       if (attempted.routed) co_return PoolStep{"response", attempted.routed};
       const auto result = *attempted.result;
@@ -253,21 +310,21 @@ namespace uos::paid_fallback::claude_code_route {
         if (options.usageContext && options.usageContext->responseTelemetry) options.usageContext->responseTelemetry->provider = "claude_code";
         co_return PoolStep{"response", routedClaudeResponse(result.response)};
       }
-      rt::Promise<std::string> advancing(advanceAfterOutcome(store, outcomeAccount, options));
+      rt::Promise<std::string> advancing(advanceAfterOutcome(store, outcomeAccount, options, selection));
       const auto advance = co_await advancing.wait();
       if (advance == "preserve") co_return PoolStep{"response", routedClaudeResponse(result.response)};
       upstream_wire::cancelResponseBody(result.response);
       co_return PoolStep{advance};
     }
     rt::Task<std::optional<telemetry::RoutedResponsesUpstream>> runClaudePool(std::shared_ptr<rt::Kv> store, json::object body,
-      SubscriptionOptions options, std::string keyId) {
+      SubscriptionOptions options, std::string keyId, std::optional<provider::selection::ProviderSelection> selection) {
       const auto lifetime = std::make_shared<RequestLifetime>(); lifetime->keyId = keyId;
       for (int iteration = 0; iteration < 34; ++iteration) {
-        rt::Promise<PoolChoice> choosing(choosePoolAccount(store, options));
+        rt::Promise<PoolChoice> choosing(choosePoolAccount(store, options, selection));
         const auto choice = co_await choosing.wait();
         if (choice.kind == "retry") continue;
         if (choice.kind == "paid") co_return std::nullopt;
-        rt::Promise<PoolStep> serving(servePoolAccount(store, *choice.state, body, options, lifetime));
+        rt::Promise<PoolStep> serving(servePoolAccount(store, *choice.state, body, options, lifetime, selection));
         const auto result = co_await serving.wait();
         if (result.kind == "response") co_return result.routed;
         if (result.kind == "paid") co_return std::nullopt;
@@ -288,7 +345,7 @@ namespace uos::paid_fallback::claude_code_route {
     const auto policy = co_await loading.wait();
     const auto keyId = options.usageContext ? options.usageContext->keyId : std::nullopt;
     if (!keyId || keyId->empty() || std::find(policy.allowed_key_ids.begin(), policy.allowed_key_ids.end(), *keyId) == policy.allowed_key_ids.end()) co_return std::nullopt;
-    rt::Promise<std::optional<telemetry::RoutedResponsesUpstream>> serving(runClaudePool(store, body, options, *keyId));
+    rt::Promise<std::optional<telemetry::RoutedResponsesUpstream>> serving(runClaudePool(store, body, options, *keyId, selection));
     const auto result = co_await serving.wait();
     co_return result;
   }

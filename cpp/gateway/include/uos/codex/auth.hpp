@@ -113,7 +113,9 @@ namespace uos::codex::auth {
   inline const rt::KvKey CODEX_MODELS_KV_KEY{"ubq_ai", "codex_models"};
   inline const rt::KvKey CODEX_AUTH_REFRESH_LEASE_PREFIX{"uos_ai", "codex_auth_refresh", "v1"};
   inline constexpr double CODEX_AUTH_CACHE_TTL_MS = 5 * 60'000;
-  inline constexpr double CODEX_AUTH_POOL_MAX_ACCOUNTS = 2;
+  // The normalized auth record is deliberately bounded, but the bound is a
+  // practical provider-account limit rather than the historical two slots.
+  inline constexpr double CODEX_AUTH_POOL_MAX_ACCOUNTS = 64;
   inline constexpr double CODEX_AUTH_REFRESH_LEASE_MS = 15'000;
   inline constexpr double CODEX_AUTH_REFRESH_WAIT_MS = 10'000;
   inline constexpr double CODEX_ADDITIONAL_429_RETRY_MAX_DELAY_MS = 2'000;
@@ -141,6 +143,23 @@ namespace uos::codex::auth {
   // `pool: CodexAuthPoolState | null`; the result is null as std::nullopt.
   std::optional<::uos::types::CodexAuthPoolState> upsertCodexAuthAccount(const std::optional<::uos::types::CodexAuthPoolState>& pool,
                                                                          const ::uos::types::CodexAuthState& auth);
+
+  /** Absence is the backwards-compatible enabled state. */
+  inline bool codexAuthAccountDisabled(const ::uos::types::CodexAuthState& auth) noexcept { return auth.disabled.value_or(false); }
+
+  /**
+   * CAS-remove one configured Codex account by raw account id or selection hash.
+   * Removing the active account promotes the next enabled sibling; removing the
+   * last account clears the durable active row. A successful removal also prunes
+   * that account's stale `codex:<hash>` provider-selection id.
+   */
+  [[nodiscard]] rt::Task<bool> removeCodexAuthAccount(std::shared_ptr<rt::Kv> kv, std::string_view account_id_or_hash);
+
+  /** Manually activate an existing enabled account with the durable manual-activation transition fence. */
+  [[nodiscard]] rt::Task<bool> activateCodexAuthAccount(std::shared_ptr<rt::Kv> kv, std::string_view account_id_or_hash);
+
+  /** Persist the additive disabled flag; disabling the active account promotes a sibling. */
+  [[nodiscard]] rt::Task<bool> setCodexAccountDisabled(std::shared_ptr<rt::Kv> kv, std::string_view account_id_or_hash, bool disabled);
 
   // `token: unknown`: nullptr is undefined. The std::string_view overload is the typed call
   // (`getJwtExpMs(auth.access_token)`); the array overload takes a string literal, which would otherwise

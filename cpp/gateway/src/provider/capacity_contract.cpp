@@ -24,7 +24,7 @@ namespace uos::provider::capacity_contract {
       if (text != literal) in.fail(key, rt::get(value, key), "\"" + std::string(literal) + "\"");
     }
 
-    json::array writeSources(const std::array<ProviderCapacitySource, 3>& sources) {
+    json::array writeSources(const std::vector<ProviderCapacitySource>& sources) {
       json::array out;
       for (const ProviderCapacitySource& source : sources) out.push_back(json::value_from(source));
       return out;
@@ -48,6 +48,15 @@ namespace uos::provider::capacity_contract {
     template <class T> T readNested(const Reader& in, std::string_view key, const json::value& member) {
       if (!member.is_object()) in.fail(key, &member, "object");
       return json::value_to<T>(member);
+    }
+
+    std::vector<ProviderCapacitySource> readSources(const Reader& in, const json::value& value) {
+      const json::value* member = rt::get(value, "sources");
+      if (!member || !member->is_array()) in.fail("sources", member, "object[]");
+      std::vector<ProviderCapacitySource> sources;
+      sources.reserve(member->get_array().size());
+      for (const json::value& source : member->get_array()) sources.push_back(readNested<ProviderCapacitySource>(in, "sources", source));
+      return sources;
     }
 
     // The Claude source's `usage: ClaudeCodeUsageState | null` member, converted here rather than through
@@ -362,12 +371,11 @@ namespace uos::provider::capacity_contract {
     const Reader in(value, "ProviderCapacitySnapshot");
     const double snapshotAtMs = in.required<double>("snapshot_at_ms");
     const double staleAfterMs = in.required<double>("stale_after_ms");
-    const json::array& sources = readTriple(in, value);
+    std::vector<ProviderCapacitySource> sources = readSources(in, value);
     return ProviderCapacitySnapshot{
       .snapshot_at_ms = snapshotAtMs,
       .stale_after_ms = staleAfterMs,
-      .sources = {readNested<ProviderCapacitySource>(in, "sources", sources[0]), readNested<ProviderCapacitySource>(in, "sources", sources[1]),
-                  readNested<ProviderCapacitySource>(in, "sources", sources[2])},
+      .sources = std::move(sources),
     };
   }
 

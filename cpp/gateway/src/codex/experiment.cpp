@@ -85,7 +85,10 @@ namespace uos::codex::experiment {
     }
 
     CodexAuthState cacheScopeExperimentAccount(const CodexCacheScopeExperimentSession& session, const StrongAuthPoolEntry& poolEntry, double slot) {
-      if (!rt::Number::isInteger(slot) || slot < 1 || slot > auth::CODEX_AUTH_POOL_MAX_ACCOUNTS) {
+      // This A/B experiment is defined over exactly two Codex slots. Its own
+      // validation vocabulary stays independent of the arbitrary-N pool cap.
+      constexpr double experimentSlots = 2;
+      if (!rt::Number::isInteger(slot) || slot < 1 || slot > experimentSlots || session.expectedAccountIds.size() != static_cast<std::size_t>(experimentSlots)) {
         throw CodexCacheScopeExperimentError("Prompt-cache scope experiment slot is invalid.");
       }
       if (poolEntry.versionstamp != session.authPoolVersionstamp) {

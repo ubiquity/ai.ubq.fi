@@ -43,6 +43,8 @@ namespace uos::catalog::models {
   json::array withLithosModels(json::array models);
   json::array cerebrasCodexModels();
   json::array withCerebrasModels(json::array models);
+  json::array geminiCodexModels();
+  json::array withGeminiModels(json::array models);
   json::array openRouterCodexModels();
   json::array withOpenRouterModels(json::array models);
   json::array withVeniceModels(json::array models, const std::shared_ptr<const provider::venice::ModelsSnapshot>& snapshot);

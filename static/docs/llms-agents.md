@@ -33,20 +33,22 @@ Accepted tokens:
 For app integrations, name the client credential `UOS_AI_TOKEN` or another gateway/API-key-specific name. Reserve
 `DENO_DEPLOY_TOKEN` for Deno Deploy admin operations.
 
-The gateway never forwards your client token upstream. It uses Codex CLI auth configured on the server.
+The gateway never forwards your client token upstream. It uses server-held provider credentials for upstream requests.
 
-Administrators can upload a fresh Codex `auth.json` through the repository helper. Run these commands from an existing
-`ai.ubq.fi` checkout (the directory containing `package.json` and `scripts/upload-codex-auth.ts`):
+Administrators manage subscription accounts through the unified admin API. All routes require admin authentication and
+return secret-free account views. `{provider}` is `codex`, `claude_code`, or `gemini`:
 
-```bash
-cd "$(git rev-parse --show-toplevel)"
-export DENO_DEPLOY_TOKEN="..."
-bun run upload:auth --url https://ai.ubq.fi --auth-json ~/.codex/auth.json
-bun run upload:auth --url https://ai.ubq.fi --auth-json /secure/path/to/second-account-auth.json
-```
+- `GET /admin/subscriptions` lists every configured provider, including a valid zero-account pool.
+- `POST /admin/subscriptions/{provider}/accounts` adds or rotates one account.
+- `DELETE /admin/subscriptions/{provider}/accounts/{account}` removes an account.
+- `POST /admin/subscriptions/{provider}/accounts/{account}/activate` makes an enabled account sticky-active.
+- `POST /admin/subscriptions/{provider}/accounts/{account}/enabled` with `{"disabled":true}` or `{"disabled":false}`
+  pauses or resumes it.
+- `POST /admin/subscriptions/{provider}/accounts/{account}/refresh` refreshes an account that supports it.
 
-Treat `auth.json` as a secret because it contains refresh tokens. The helper sends it only to the authenticated admin
-route; never put its contents in a client request or commit it.
+`{account}` accepts an account ID, account hash, or `<provider>:<hash>` selection ID. Add requests use each provider's
+existing auth payload; the admin page shows the fields. Credentials are never returned. Treat uploaded auth material as
+a secret and never put it in a client request or commit it. The admin Providers tab at `/admin` uses the same API.
 
 ### GitHub token headers (kernel auth)
 
@@ -152,12 +154,14 @@ no snapshot has been initialized, it returns an empty list.
 `GET /v1/models?client_version=X.Y.Z` is a separate Codex-native compatibility contract. It accepts exactly one
 three-part numeric version and returns the untouched rich upstream `{ "models": [...] }` JSON for that exact Codex
 version. It is intentionally not part of the official OpenAI model-list schema. The gateway uses only its server-held
-two-account Codex authentication pool upstream, caches validated gzip-compressed JSON by version in Deno KV for five
-minutes, retains a last valid copy for 24 hours, and uses a durable refresh lease to collapse concurrent upstream
-refreshes. Inference distributes requests across the two accounts and retries the other account after an account-level
-`401` or `429`. Upstream `ETag` values are returned, and matching `If-None-Match` requests receive `304 Not Modified`
-with no body; clients must reuse their cached catalog instead of parsing a response body. A temporary refresh failure
-serves the last valid version-specific copy; the route returns `502` when no valid copy exists.
+Codex subscription pool upstream, caches validated gzip-compressed JSON by version in Deno KV for five minutes, retains
+a last valid copy for 24 hours, and uses a durable refresh lease to collapse concurrent upstream refreshes. Inference
+keeps one configured account sticky-active and moves to another eligible account after an authoritative account-level
+state change, retrying a different account after an account-level `401` or `429`. Codex no longer caps at two accounts;
+the current implementation accepts up to 64. Upstream `ETag` values are returned, and matching `If-None-Match`
+requests receive `304 Not Modified` with no body; clients must reuse their cached catalog instead of parsing a
+response body. A temporary refresh failure serves the last valid version-specific copy; the route returns `502` when no
+valid copy exists.
 
 Use `/v1/models` as the source of truth instead of assuming OpenAI public API aliases are supported. The gateway is
 backed by Codex with a ChatGPT account, so some OpenAI API model aliases may not be available through this gateway.
@@ -632,8 +636,8 @@ token, a KV API key, an admin token, a passkey session, or a GitHub/kernel token
 ## Health
 
 - `GET /health` is a public passive release-liveness check. It makes no upstream or KV calls.
-- `GET /health/providers` returns passive, last-known Codex-slot and Metered health from Deno KV. It never sends an
-  upstream or inference request and never exposes Codex account identifiers. It requires admin authentication.
+- `GET /health/providers` returns passive, last-known subscription-pool and Metered health from Deno KV. It never sends
+  an upstream or inference request and never exposes account identifiers. It requires admin authentication.
 - `GET /health/upstream` is an admin-only active probe of Codex models and the configured non-billable Metered quota
   endpoint. It never sends inference and never returns upstream bodies.
 
@@ -641,8 +645,8 @@ The authenticated `GET /admin/providers` view adds cached Metered wallet diagnos
 admin Providers tab refreshes this cached view automatically. A stale state means ordinary traffic has not exercised
 that provider recently; opening either view does not verify or spend a model request.
 
-Use `/health/providers` for passive auth/provider state inspection. A stale or invalid Codex slot means server-side
-Codex auth needs repair even if a client credential remains valid.
+Use `/health/providers` for passive auth/provider state inspection. A stale or invalid subscription account means
+server-side provider auth needs repair even if a client credential remains valid.
 
 ## Errors
 

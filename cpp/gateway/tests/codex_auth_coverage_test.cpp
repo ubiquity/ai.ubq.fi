@@ -363,14 +363,18 @@ namespace {
     EXPECT(!auth::parseCodexAuthFromAuthJson(json::value(nullptr)));
   }
 
-  TEST("parseCodexAuthPool rejects a pool that is not a bounded, unique, complete account list") {
+  TEST("parseCodexAuthPool accepts an arbitrary bounded pool and rejects an incomplete or duplicate roster") {
+    // DECISIONS.md 2026-11-30 multi-subscription pools: zero, one, two or N
+    // complete accounts are valid up to the bounded storage limit.
     const CodexAuthPoolState valid = poolOf({accountAuth("one", "access-one")});
     EXPECT(auth::parseCodexAuthPool(poolJson(valid)) == std::optional<CodexAuthPoolState>(valid));
     json::object missingTimestamp;
     missingTimestamp["accounts"] = json::array{json::value_from(accountAuth("one", "a"))};
     EXPECT(!auth::parseCodexAuthPool(json::value(missingTimestamp)));  // a missing pool timestamp is rejected
     EXPECT(!auth::parseCodexAuthPool(rt::jsonParse(R"({"accounts":[7],"updated_at_ms":1})")));  // a non-object account is rejected
-    EXPECT(!auth::parseCodexAuthPool(rt::jsonParse(R"({"accounts":[],"updated_at_ms":1})")));
+    const std::optional<CodexAuthPoolState> empty = auth::parseCodexAuthPool(rt::jsonParse(R"({"accounts":[],"updated_at_ms":1})"));
+    ASSERT(empty.has_value());  // an empty roster is a valid N-account state
+    EXPECT(empty->accounts.empty());
     const auto poolValue = [](std::vector<CodexAuthState> accounts) {
       json::array items;
       for (const CodexAuthState& account : accounts) items.push_back(json::value_from(account));
@@ -379,12 +383,20 @@ namespace {
       pool["updated_at_ms"] = 1;
       return json::value(std::move(pool));
     };
-    EXPECT(!auth::parseCodexAuthPool(poolValue({accountAuth("a", "x"), accountAuth("b", "y"), accountAuth("c", "z")})));
+    const std::optional<CodexAuthPoolState> three =
+      auth::parseCodexAuthPool(poolValue({accountAuth("a", "x"), accountAuth("b", "y"), accountAuth("c", "z")}));
+    ASSERT(three.has_value());
+    EXPECT_EQ(three->accounts.size(), std::size_t{3});
     EXPECT(!auth::parseCodexAuthPool(poolValue({accountAuth("same", "x"), accountAuth("same", "y")})));  // a duplicated account id is rejected
     EXPECT(!auth::parseCodexAuthPool(rt::jsonParse(R"({"accounts":[{"access_token":"a","refresh_token":"r","account_id":"one"}],"updated_at_ms":1})")));
+    std::vector<CodexAuthState> tooMany;
+    for (int index = 0; index <= static_cast<int>(auth::CODEX_AUTH_POOL_MAX_ACCOUNTS); ++index)
+      tooMany.push_back(accountAuth("account-" + std::to_string(index), "access-" + std::to_string(index)));
+    EXPECT(!auth::parseCodexAuthPool(poolValue(std::move(tooMany))));  // the bounded storage limit still rejects overflow
   }
 
-  TEST("upsertCodexAuthAccount replaces, appends and refuses to grow the pool") {
+  TEST("upsertCodexAuthAccount replaces, appends and bounds the N-account pool") {
+    // DECISIONS.md 2026-11-30 multi-subscription pools: appends are not capped at two.
     const IsolatedEnvironment isolation;
     const CodexAuthState first = accountAuth("one", "access-one");
     const CodexAuthState second = accountAuth("two", "access-two");
@@ -400,7 +412,15 @@ namespace {
     EXPECT_EQ(appended->accounts[0].account_id, std::string("one"));
     EXPECT_EQ(appended->accounts[1].account_id, std::string("two"));
 
-    EXPECT(!auth::upsertCodexAuthAccount(poolOf({first, second}), accountAuth("three", "access-three")));  // a full pool refuses a new account
+    const std::optional<CodexAuthPoolState> third = auth::upsertCodexAuthAccount(poolOf({first, second}), accountAuth("three", "access-three"));
+    ASSERT(third.has_value());
+    ASSERT_EQ(third->accounts.size(), std::size_t{3});
+    EXPECT_EQ(third->accounts[2].account_id, std::string("three"));
+
+    std::vector<CodexAuthState> full;
+    for (int index = 0; index < static_cast<int>(auth::CODEX_AUTH_POOL_MAX_ACCOUNTS); ++index)
+      full.push_back(accountAuth("full-" + std::to_string(index), "access-" + std::to_string(index)));
+    EXPECT(!auth::upsertCodexAuthAccount(poolOf(std::move(full)), accountAuth("overflow", "access")));  // the bounded pool still refuses growth
     const std::optional<CodexAuthPoolState> seeded = auth::upsertCodexAuthAccount(std::nullopt, first);
     ASSERT(seeded.has_value());
     ASSERT_EQ(seeded->accounts.size(), std::size_t{1});

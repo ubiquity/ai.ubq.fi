@@ -328,11 +328,22 @@ namespace uos::runtime::http {
   using http_upgrade::ServeUpgradeHandler;
   using http_upgrade::WebSocketUpgrade;
 
+  struct BufferedRequestBody {
+    std::shared_ptr<rt::Bytes> bytes{};
+    std::optional<std::string_view> omission{};
+    std::shared_ptr<rt::Bytes> receivedPrefix{};
+  };
+
   // export type ServeHandlerInfo<TAddress extends Addr = Addr> = Readonly<{ remoteAddr: TAddress; completed: Promise<void> }>;
   struct ServeHandlerInfo {
     Addr remoteAddr;
     rt::Promise<void> completed;
+    std::function<BufferedRequestBody(std::size_t)> snapshotBufferedBody{};
   };
+
+  // For authenticated failure capture only. Observe bytes already accepted by
+  // the transport without pulling the live body stream or reading the socket.
+  BufferedRequestBody snapshotBufferedRequestBody(const rt::Request& request, std::size_t limit);
 
   // export type ServeHandler = (request: Request, info: ServeHandlerInfo) => Response | Promise<Response>;
   // A handler returning a Response at once returns an already completed Task.
@@ -348,6 +359,17 @@ namespace uos::runtime::http {
 
   // export type ServeHttpOptions = Readonly<{ hostname?; port?; onListen?; signal?; upgrade? }>;
   // An empty std::function is undefined.
+  struct TransportRequestRejection {
+    std::string requestId;
+    std::optional<int> status;
+    std::string_view reason;
+    std::string_view omission;
+  };
+
+  /** The optional returned ID can be attached to the transport rejection response. */
+  std::optional<std::string> reportTransportRejection(const std::function<void(const TransportRequestRejection&)>& observer,
+                                                       std::optional<int> status, std::string_view reason, std::string_view omission) noexcept;
+
   struct ServeHttpOptions {
     std::optional<std::string> hostname{};
     std::optional<double> port{};
@@ -356,6 +378,9 @@ namespace uos::runtime::http {
     ServeUpgradeHandler upgrade{};
     // Let the gateway format its usual Chat rejection for a refused Content-Length.
     bool applicationChatBodyRejection = false;
+    // A fixed metadata event at a transport-owned rejection boundary. No
+    // request target, header, payload or client-supplied identifier is exposed.
+    std::function<void(const TransportRequestRejection&)> onTransportRejection{};
   };
 
   // export type HttpServer = Readonly<{ addr: NetAddr; ready; finished; shutdown; ref; unref }>;

@@ -25,12 +25,27 @@ namespace uos::provider::selection {
       return std::find(SELECTABLE_PROVIDER_IDS.begin(), SELECTABLE_PROVIDER_IDS.end(), id) != SELECTABLE_PROVIDER_IDS.end();
     }
 
-    constexpr std::string_view CODEX_SUBSCRIPTION_ID_PREFIX = "codex:";
-
     // `/^[a-f0-9]{64}$/.test(value)`
-    bool codexSubscriptionHashPatternTest(std::string_view value) {
+    bool subscriptionHashPatternTest(std::string_view value) {
       if (value.size() != 64) return false;
       return std::all_of(value.begin(), value.end(), [](char character) { return (character >= 'a' && character <= 'f') || (character >= '0' && character <= '9'); });
+    }
+
+    std::optional<std::size_t> subscriptionProviderRank(std::string_view provider) {
+      const auto found = std::find(subscription::SUBSCRIPTION_PROVIDER_IDS.begin(), subscription::SUBSCRIPTION_PROVIDER_IDS.end(), provider);
+      if (found == subscription::SUBSCRIPTION_PROVIDER_IDS.end()) return std::nullopt;
+      return static_cast<std::size_t>(found - subscription::SUBSCRIPTION_PROVIDER_IDS.begin());
+    }
+
+    std::vector<std::string> sortedSubscriptions(std::vector<std::string> subscriptions) {
+      std::sort(subscriptions.begin(), subscriptions.end(), [](const std::string& left, const std::string& right) {
+        const auto leftParsed = parseSubscriptionSelectionId(left), rightParsed = parseSubscriptionSelectionId(right);
+        const std::optional<std::size_t> leftRank = leftParsed ? subscriptionProviderRank(leftParsed->first) : std::nullopt;
+        const std::optional<std::size_t> rightRank = rightParsed ? subscriptionProviderRank(rightParsed->first) : std::nullopt;
+        if (leftRank != rightRank) return leftRank.value_or(subscription::SUBSCRIPTION_PROVIDER_IDS.size()) < rightRank.value_or(subscription::SUBSCRIPTION_PROVIDER_IDS.size());
+        return left < right;
+      });
+      return subscriptions;
     }
 
     std::unordered_map<std::string, std::string>& subscriptionHashCache() {
@@ -69,16 +84,19 @@ namespace uos::provider::selection {
           submittedProviders.add(id);
           continue;
         }
-        if (isCodexSubscriptionSelectionId(std::string_view(id))) submittedSubscriptions.add(id);
+        if (isSubscriptionSelectionId(std::string_view(id))) submittedSubscriptions.add(id);
       }
       std::vector<ProviderSelectionId> providers;
       for (const std::string_view id : SELECTABLE_PROVIDER_IDS) {
         if (submittedProviders.has(std::string(id))) providers.emplace_back(id);
       }
-      if (submittedProviders.has(std::string("codex"))) return providers;
       std::vector<std::string> subscriptions = rt::arrayFrom(submittedSubscriptions);
-      rt::sort(subscriptions, [](const std::string& left, const std::string& right) { return static_cast<double>(rt::localeCompare(left, right)); });
-      for (std::string& subscription : subscriptions) providers.push_back(std::move(subscription));
+      subscriptions.erase(std::remove_if(subscriptions.begin(), subscriptions.end(), [&submittedProviders](const std::string& id) {
+                            const auto parsed = parseSubscriptionSelectionId(id);
+                            return parsed && submittedProviders.has(parsed->first);
+                          }),
+                          subscriptions.end());
+      for (std::string& subscription : sortedSubscriptions(std::move(subscriptions))) providers.push_back(std::move(subscription));
       return providers;
     }
 
@@ -120,19 +138,47 @@ namespace uos::provider::selection {
     co_return hash;
   }
 
-  CodexSubscriptionId codexSubscriptionSelectionId(std::string_view accountIdHash) { return std::string(CODEX_SUBSCRIPTION_ID_PREFIX) + std::string(accountIdHash); }
-
-  bool isCodexSubscriptionSelectionId(std::string_view value) {
-    return rt::startsWith(value, CODEX_SUBSCRIPTION_ID_PREFIX) && codexSubscriptionHashPatternTest(value.substr(CODEX_SUBSCRIPTION_ID_PREFIX.size()));
+  SubscriptionSelectionId subscriptionSelectionId(std::string_view provider, std::string_view accountIdHash) {
+    if (!subscription::isSubscriptionProvider(provider) || accountIdHash.empty()) return {};
+    return std::string(provider) + ":" + std::string(accountIdHash);
   }
+
+  CodexSubscriptionId codexSubscriptionSelectionId(std::string_view accountIdHash) { return subscriptionSelectionId("codex", accountIdHash); }
+
+  std::optional<std::pair<std::string, std::string>> parseSubscriptionSelectionId(std::string_view id) {
+    const std::size_t separator = id.find(':');
+    if (separator == std::string_view::npos || separator == 0 || separator + 1 >= id.size()) return std::nullopt;
+    const std::string_view provider = id.substr(0, separator);
+    const std::string_view hash = id.substr(separator + 1);
+    if (!subscription::isSubscriptionProvider(provider) || !subscriptionHashPatternTest(hash)) return std::nullopt;
+    return std::pair<std::string, std::string>{std::string(provider), std::string(hash)};
+  }
+
+  bool isSubscriptionSelectionId(std::string_view value) { return parseSubscriptionSelectionId(value).has_value(); }
+
+  bool isSubscriptionSelectionId(const json::value& value) { return value.is_string() && isSubscriptionSelectionId(std::string_view(value.get_string())); }
+
+  bool isSubscriptionSelectionId(const json::value* value) { return value != nullptr && isSubscriptionSelectionId(*value); }
+
+  bool isSubscriptionSelectionIdForProvider(std::string_view value, std::string_view provider) {
+    const auto parsed = parseSubscriptionSelectionId(value);
+    return parsed && parsed->first == provider;
+  }
+
+  bool isCodexSubscriptionSelectionId(std::string_view value) { return isSubscriptionSelectionIdForProvider(value, "codex"); }
 
   bool isCodexSubscriptionSelectionId(const json::value& value) { return value.is_string() && isCodexSubscriptionSelectionId(std::string_view(value.get_string())); }
 
   bool isCodexSubscriptionSelectionId(const json::value* value) { return value != nullptr && isCodexSubscriptionSelectionId(*value); }
 
+  std::optional<std::string> subscriptionHashFromSelectionId(std::string_view value, std::string_view provider) {
+    const auto parsed = parseSubscriptionSelectionId(value);
+    if (!parsed || parsed->first != provider) return std::nullopt;
+    return parsed->second;
+  }
+
   std::optional<std::string> codexSubscriptionHashFromSelectionId(std::string_view value) {
-    if (!isCodexSubscriptionSelectionId(value)) return std::nullopt;
-    return std::string(value.substr(CODEX_SUBSCRIPTION_ID_PREFIX.size()));
+    return subscriptionHashFromSelectionId(value, "codex");
   }
 
   std::optional<std::string> codexSubscriptionHashFromSelectionId(const json::value& value) {
@@ -145,9 +191,22 @@ namespace uos::provider::selection {
     return codexSubscriptionHashFromSelectionId(*value);
   }
 
-  bool isProviderSelectionId(std::string_view value) { return isSelectableProviderId(value) || isCodexSubscriptionSelectionId(value); }
+  std::vector<std::string> pruneStaleSubscriptionSelectionIds(const std::vector<std::string>& selectedIds, std::string_view provider,
+                                                              const std::vector<std::string>& liveHashes) {
+    std::vector<std::string> kept;
+    kept.reserve(selectedIds.size());
+    for (const std::string& id : selectedIds) {
+      const auto parsed = parseSubscriptionSelectionId(id);
+      if (!parsed || parsed->first != provider ||
+          std::find(liveHashes.begin(), liveHashes.end(), parsed->second) != liveHashes.end())
+        kept.push_back(id);
+    }
+    return kept;
+  }
 
-  bool isProviderSelectionId(const json::value& value) { return isSelectableProviderId(value) || isCodexSubscriptionSelectionId(value); }
+  bool isProviderSelectionId(std::string_view value) { return isSelectableProviderId(value) || isSubscriptionSelectionId(value); }
+
+  bool isProviderSelectionId(const json::value& value) { return isSelectableProviderId(value) || isSubscriptionSelectionId(value); }
 
   bool isProviderSelectionId(const json::value* value) { return value != nullptr && isProviderSelectionId(*value); }
 
@@ -222,22 +281,26 @@ namespace uos::provider::selection {
   bool isProviderEnabled(std::string_view provider, const std::optional<ProviderSelection>& selection) {
     if (!selection || selection->provider_ids.empty()) return true;
     if (std::find(selection->provider_ids.begin(), selection->provider_ids.end(), provider) != selection->provider_ids.end()) return true;
-    if (provider != "codex") return false;
+    if (!subscription::isSubscriptionProvider(provider)) return false;
     return std::any_of(selection->provider_ids.begin(), selection->provider_ids.end(),
-                       [](const std::string& id) { return isCodexSubscriptionSelectionId(std::string_view(id)); });
+                       [provider](const std::string& id) { return isSubscriptionSelectionIdForProvider(std::string_view(id), provider); });
   }
 
   bool providerSelectionIsActive(const std::optional<ProviderSelection>& selection) { return selection && !selection->provider_ids.empty(); }
 
-  CodexAccountEligibility codexAccountEligibility(const std::optional<ProviderSelection>& selection) {
+  SubscriptionAccountEligibility subscriptionAccountEligibility(const std::optional<ProviderSelection>& selection, std::string_view provider) {
     const std::vector<std::string> ids = selectionIds(selection);
-    if (ids.empty() || std::find(ids.begin(), ids.end(), "codex") != ids.end()) return CodexAccountEligibilityAll{};
+    if (ids.empty() || std::find(ids.begin(), ids.end(), provider) != ids.end()) return SubscriptionAccountEligibilityAll{};
     std::vector<std::string> hashes;
     for (const std::string& id : ids) {
-      if (std::optional<std::string> hash = codexSubscriptionHashFromSelectionId(std::string_view(id))) hashes.push_back(std::move(*hash));
+      if (std::optional<std::string> hash = subscriptionHashFromSelectionId(std::string_view(id), provider)) hashes.push_back(std::move(*hash));
     }
-    if (!hashes.empty()) return CodexAccountEligibilityOnly{.hashes = std::move(hashes)};
-    return CodexAccountEligibilityNone{};
+    if (!hashes.empty()) return SubscriptionAccountEligibilityOnly{.hashes = std::move(hashes)};
+    return SubscriptionAccountEligibilityNone{};
+  }
+
+  CodexAccountEligibility codexAccountEligibility(const std::optional<ProviderSelection>& selection) {
+    return subscriptionAccountEligibility(selection, "codex");
   }
 
   bool isCodexSubscriptionEnabled(const std::string& accountIdHash, const std::optional<ProviderSelection>& selection) {

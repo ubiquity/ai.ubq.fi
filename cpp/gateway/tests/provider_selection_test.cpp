@@ -394,17 +394,21 @@ ASYNC_TEST("admin provider picker reports the roster, catalog counts, and the sa
   EXPECT_EQ(response.status(), 200); EXPECT_EQ(response.headers().get("cache-control"), "no-store"); AWAIT(body, response.json());
   json::array rows{
     json::object{{"id", "codex"}, {"model_count", 1}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
-    json::object{{"id", "claude_code"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}},
-    json::object{{"id", "surplus"}, {"model_count", 2}, {"status", "available"}, {"configured", true}},
-    json::object{{"id", "openlux"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}},
-    json::object{{"id", "deepseek"}, {"model_count", 1}, {"status", "available"}, {"configured", true}},
-    json::object{{"id", "cerebras"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}},
-    json::object{{"id", "lithos"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}}
+    json::object{{"id", "claude_code"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}},
+    json::object{{"id", "gemini"}, {"label", "Google Antigravity (Gemini)"},
+      {"detail", "Gemini 4 Neon and Gemini 3.8 Flash with Codex tool execution through the Antigravity subscription."},
+      {"model_count", 0}, {"status", "unavailable"}, {"configured", false},
+      {"setup_status", "disabled"}, {"selectable", true}, {"endpoints", json::array{}}, {"subscriptions", json::array{}}},
+    json::object{{"id", "surplus"}, {"model_count", 2}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
+    json::object{{"id", "openlux"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}},
+    json::object{{"id", "deepseek"}, {"model_count", 1}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
+    json::object{{"id", "cerebras"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}},
+    json::object{{"id", "lithos"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}}
   };
   const bool routerReady = uos::provider::openrouter::readOpenRouterApiKey().has_value(), gatewayReady = uos::deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
-  rows.push_back(json::object{{"id", "openrouter"}, {"model_count", 0}, {"status", routerReady ? "available" : "unavailable"}, {"configured", routerReady}});
-  rows.push_back(json::object{{"id", "venice"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}});
-  rows.push_back(json::object{{"id", std::string(presentation::GATEWAY_PROVIDER_ID)}, {"model_count", 0}, {"status", gatewayReady ? "available" : "unavailable"}, {"configured", gatewayReady}});
+  rows.push_back(json::object{{"id", "openrouter"}, {"model_count", 0}, {"status", routerReady ? "available" : "unavailable"}, {"configured", routerReady}, {"subscriptions", json::array{}}});
+  rows.push_back(json::object{{"id", "venice"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}});
+  rows.push_back(json::object{{"id", std::string(presentation::GATEWAY_PROVIDER_ID)}, {"model_count", 0}, {"status", gatewayReady ? "available" : "unavailable"}, {"configured", gatewayReady}, {"subscriptions", json::array{}}});
   json::array expected;
   for (const auto& row : rows) {
     const auto id = std::string(*rt::getString(row, "id"));
@@ -418,15 +422,41 @@ ASYNC_TEST("admin provider picker reports the roster, catalog counts, and the sa
   EXPECT_JSON(body.at("data").at("tiers"), tiers, "waterfall tier order");
   EXPECT_JSON(body.at("data").at("selection").at("provider_ids"), (json::array{"surplus"}), "saved selection");
   EXPECT_EQ(rt::getBool(body.at("data"), "filter_active"), true);
-  const auto unavailable = selectionRequest(json::object{{"provider_ids", json::array{"gemini"}}});
-  AWAIT(refused, admin::handleAdminProviderSelectionSet(unavailable));
-  EXPECT_EQ(refused.status(), 400);
+  const auto allowGemini = selectionRequest(json::object{{"provider_ids", json::array{"surplus", "gemini"}}});
+  AWAIT(allowed, admin::handleAdminProviderSelectionSet(allowGemini));
+  EXPECT_EQ(allowed.status(), 200);
+  AWAIT(reloaded, admin::handleAdminProviderSelectionGet(dependencies));
+  AWAIT(reloadedBody, reloaded.json());
+  EXPECT_JSON(reloadedBody.at("data").at("selection").at("provider_ids"), (json::array{"gemini", "surplus"}), "save and reload Gemini with gateway integration disabled");
+  EXPECT_JSON(reloadedBody.at("data").at("providers"), expected, "routing preference does not change gateway readiness");
+  AWAIT(modelIds, listModelIds());
+  EXPECT(std::none_of(modelIds.begin(), modelIds.end(), [](const std::string& id) { return id.starts_with("gemini-"); }));
+  const auto retainGemini = selectionRequest(json::object{{"provider_ids", json::array{"gemini", "codex"}}});
+  AWAIT(retained, admin::handleAdminProviderSelectionSet(retainGemini));
+  EXPECT_EQ(retained.status(), 200);
+  AWAIT(retainedBody, retained.json());
+  EXPECT_JSON(retainedBody.at("provider_ids"), (json::array{"codex", "gemini"}), "preserve unavailable Gemini when editing another provider");
+  const auto removeGemini = selectionRequest(json::object{{"provider_ids", json::array{"codex"}}});
+  AWAIT(removed, admin::handleAdminProviderSelectionSet(removeGemini));
+  EXPECT_EQ(removed.status(), 200);
+  EXPECT_JSON(database->storedSelection().at("provider_ids"), (json::array{"codex"}), "allow removing unavailable Gemini");
 }
 ASYNC_TEST("every selectable provider carries a complete presentation and a health key the view reports") {
   const auto database = std::make_shared<SelectionKv>(); Fixture fixture(database); rt::env::set("DEEPSEEK_API_KEY", "fixture-deepseek-key");
   const std::string home = rt::fs::mkdtempSync(rt::os::tmpdir() + "/gemini-picker-");
   const auto cleanup = rt::scopeExit([home] { rt::fs::rmSync(home, {.recursive = true, .force = true}); });
   const rt::env::ScopedOverride antigravity{{"HOME", home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const auto unavailableDependencies = fixtureDependencies();
+  AWAIT(unconfiguredResponse, admin::handleAdminProviderSelectionGet(unavailableDependencies));
+  AWAIT(unconfiguredBody, unconfiguredResponse.json());
+  const auto& unavailableProviders = unconfiguredBody.at("data").at("providers").as_array();
+  const auto antigravityRow = [](const auto& row) { return rt::getString(row, "id") == "gemini"; };
+  const auto unconfigured = std::find_if(unavailableProviders.begin(), unavailableProviders.end(), antigravityRow);
+  ASSERT(unconfigured != unavailableProviders.end());
+  EXPECT_EQ(rt::getString(*unconfigured, "label"), "Google Antigravity (Gemini)");
+  EXPECT_EQ(rt::getString(*unconfigured, "setup_status"), "cli_unconfigured");
+  EXPECT_EQ(rt::getBool(*unconfigured, "selectable"), true);
+  EXPECT_EQ(rt::getNumber(*unconfigured, "model_count"), 0);
   rt::fs::mkdirSync(home + "/.local/bin", {.recursive = true, .mode = 0700});
   rt::fs::mkdirSync(home + "/.gemini/antigravity-cli", {.recursive = true, .mode = 0700});
   rt::fs::writeFileSync(home + "/.local/bin/agy", "fixture", {.flag = "wx", .mode = 0700});
@@ -437,10 +467,16 @@ ASYNC_TEST("every selectable provider carries a complete presentation and a heal
   const auto& providers = body.at("data").at("providers").as_array(); std::vector<std::string> ids;
   for (const auto& row : providers) ids.push_back(std::string(*rt::getString(row, "id")));
   std::vector<std::string> roster; appendIds(roster, sel::SELECTABLE_PROVIDER_IDS); EXPECT_EQ(ids, roster);
-  const auto gemini = std::find_if(providers.begin(), providers.end(), [](const auto& row) { return rt::getString(row, "id") == "gemini"; });
+  const auto gemini = std::find_if(providers.begin(), providers.end(), antigravityRow);
   ASSERT(gemini != providers.end());
-  EXPECT_EQ(rt::getNumber(*gemini, "model_count"), std::optional<double>(3));
+  EXPECT_EQ(rt::getNumber(*gemini, "model_count"), std::optional<double>(2));
   EXPECT_EQ(rt::getBool(*gemini, "configured"), true);
+  EXPECT_EQ(rt::getBool(*gemini, "selectable"), true);
+  EXPECT_EQ(rt::getString(*gemini, "setup_status"), "configured");
+  const auto neon = std::find_if(snapshot.models.begin(), snapshot.models.end(), [](const auto& row) { return row.id == "gemini-4-neon"; });
+  ASSERT(neon != snapshot.models.end());
+  EXPECT_EQ(neon->context_window_tokens, std::optional<double>(524288));
+  EXPECT_EQ(neon->default_reasoning_effort, std::optional<std::string>("medium"));
   const auto gateway = std::find_if(providers.begin(), providers.end(), [](const auto& row) { return rt::getString(row, "id") == presentation::GATEWAY_PROVIDER_ID; });
   EXPECT(gateway != providers.end()); EXPECT(rt::getBool(*gateway, "selectable") != false);
   std::vector<std::string> actualTiers, expectedTiers;
@@ -453,9 +489,11 @@ ASYNC_TEST("every selectable provider carries a complete presentation and a heal
     const auto* defined = id == presentation::GATEWAY_PROVIDER_ID ? &presentation::GATEWAY_PROVIDER_PRESENTATION : presentation::PROVIDER_PRESENTATION.get(id);
     EXPECT(defined != nullptr);
     const auto& copy = *defined;
-    EXPECT_EQ(rt::getString(row, "label"), copy.label); EXPECT_EQ(rt::getString(row, "tier"), copy.tier);
+    EXPECT_EQ(rt::getString(row, "label"), id == "gemini" ? "Google Antigravity (Gemini)" : copy.label);
+    EXPECT_EQ(rt::getString(row, "tier"), copy.tier);
     for (const auto& tier : presentation::PROVIDER_TIERS) if (tier.id == copy.tier) EXPECT_EQ(rt::getString(row, "tier_label"), tier.label);
-    EXPECT_EQ(rt::getString(row, "detail"), copy.detail); EXPECT(!copy.detail.empty());
+    EXPECT_EQ(rt::getString(row, "detail"), id == "gemini" ? "Gemini 4 Neon and Gemini 3.8 Flash with Codex tool execution through the Antigravity subscription." : copy.detail);
+    EXPECT(!copy.detail.empty());
     EXPECT_JSON(row.at("endpoints"), json::value_from(copy.endpoints), id + " endpoints");
     EXPECT_EQ(rt::getString(row, "health_key"), copy.health_key); EXPECT(healthBody.as_object().contains(copy.health_key));
     EXPECT(std::find(uos::provider::health::RECORD_PROVIDER_IDS.begin(), uos::provider::health::RECORD_PROVIDER_IDS.end(), copy.health_key) != uos::provider::health::RECORD_PROVIDER_IDS.end());
@@ -481,10 +519,12 @@ ASYNC_TEST("admin provider picker lists each configured Codex subscription under
   const std::string firstAccount = "account-one", secondAccount = "account-two";
   AWAIT(firstHash, sel::codexSubscriptionHash(firstAccount)); AWAIT(secondHash, sel::codexSubscriptionHash(secondAccount));
   EXPECT_JSON(codex->at("subscriptions"), (json::array{
-    json::object{{"id", sel::codexSubscriptionSelectionId(firstHash)}, {"label", "first@example.com"}, {"slot", 1}},
-    json::object{{"id", sel::codexSubscriptionSelectionId(secondHash)}, {"label", "Codex account 2"}, {"slot", 2}}}), "opaque subscription roster");
+    json::object{{"id", sel::codexSubscriptionSelectionId(firstHash)}, {"label", "Codex account 1"}, {"state", "active"}, {"active", true}, {"slot", 1}},
+    json::object{{"id", sel::codexSubscriptionSelectionId(secondHash)}, {"label", "Codex account 2"}, {"state", "standby"}, {"active", false}, {"slot", 2}}}), "opaque subscription roster");
   for (const auto& provider : providers) {
-    EXPECT(!rt::get(provider, "subscriptions") || rt::getString(provider, "id") == "codex");
+    const auto* subscriptions = rt::getArray(provider, "subscriptions");
+    EXPECT(subscriptions != nullptr);
+    EXPECT(rt::getString(provider, "id") != "codex" || (subscriptions != nullptr && subscriptions->size() == 2u));
     EXPECT(!rt::includes(rt::jsonStringify(provider), "account-one"));
   }
   const auto secondId = std::string(*rt::getString(codex->at("subscriptions").as_array()[1], "id"));

@@ -241,6 +241,26 @@ namespace uos::provider::surplus_claude_request {
       return withBlockCache(block, item);
     }
 
+    /**
+     * Codex retains named tool outputs without a call ID for client-run context
+     * such as the active goal objective. Native Messages has no standalone
+     * tool_result, so carry its name, namespace and string output as labeled
+     * user-context text. The JSON representation preserves those fields instead
+     * of dropping context or inventing a call ID.
+     */
+    std::optional<JsonRecord> nativeUnpairedToolOutput(const JsonRecord& item) {
+      const json::value* name = rt::get(item, "name");
+      const json::value* namespaceValue = rt::get(item, "namespace");
+      const json::value* output = rt::get(item, "output");
+      if (!toolName(name) || (!rt::isNullish(namespaceValue) && !toolName(namespaceValue)) || !output || !output->is_string()) return std::nullopt;
+      JsonRecord projected;
+      projected["type"] = "function_call_output";
+      projected["name"] = *name;
+      if (!rt::isNullish(namespaceValue)) projected["namespace"] = *namespaceValue;
+      projected["output"] = *output;
+      return withBlockCache(textBlock(rt::jsonStringify(json::value(std::move(projected)))), item);
+    }
+
     bool appendInputItem(const json::value& value, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages, const ToolProjection& projection) {
       if (!isRecord(&value)) return false;
       const JsonRecord& item = value.get_object();
@@ -249,7 +269,12 @@ namespace uos::provider::surplus_claude_request {
       const std::string_view role = equals(type, "function_call") ? "assistant" : "user";
       std::optional<JsonRecord> block;
       if (equals(type, "function_call")) block = nativeToolUse(item, projection);
-      if (equals(type, "function_call_output")) block = nativeToolResult(item);
+      if (equals(type, "function_call_output")) {
+        block = nativeToolResult(item);
+        const json::value* callId = rt::get(item, "call_id");
+        if (!block && (callId == nullptr || callId->is_null() || (callId->is_string() && callId->get_string().empty())))
+          block = nativeUnpairedToolOutput(item);
+      }
       if (!block) return false;
       std::vector<JsonRecord> blocks;
       blocks.push_back(std::move(*block));

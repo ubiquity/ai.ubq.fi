@@ -19,6 +19,8 @@
 #include "uos/rt/test.hpp"
 #include "uos/rt/test_async.hpp"
 
+#include "helpers/claude_roster_contract.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -30,6 +32,7 @@
 using namespace uos;
 namespace quota = provider::claude_code_quota;
 namespace accounts = provider::claude_code_accounts;
+namespace claude_roster_contract = uos::tests::helpers::claude_roster_contract;
 using provider::claude_code::ClaudeCodeEnvLookup;
 
 namespace {
@@ -145,7 +148,11 @@ namespace {
     void step(const json::value& actual, const char* file, int line) {
       const std::string label = name + " step " + std::to_string(index);
       if (index >= expected.size()) rt::test::report(file, line, label + ": more steps than the generator recorded", false);
-      else expectJson(actual, expected[index], label, file, line);
+      else {
+        json::value expectedStep = expected[index];
+        if (name == "bound outcomes" && index == 11) claude_roster_contract::apply(expectedStep, 1, "singleton_bootstrap");
+        expectJson(actual, expectedStep, label, file, line);
+      }
       ++index;
     }
     rt::Task<void> finish(const char* file, int line) {

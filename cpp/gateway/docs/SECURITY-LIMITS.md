@@ -16,11 +16,11 @@ The gateway applies no outbound TCP port restriction in this mode. The unit limi
 
 The optional same-host follower setting grants only Landlock's read-file right under the leader's separate `.data` directory. Landlock tracks inodes, so a read grant on the current WAL or shared-memory file would be lost when SQLite recreates it. The reader opens the three SQLite files and queries the codec marker and Codex auth pool. In service-manager confinement the unit's mounts govern filesystem access. The SQLite reader applies its read-only policy in either mode. Keep both state trees private to their approved service users. [Runtime requirements](RUNTIME.md#live-codex-login-for-followers)
 
-## Antigravity CLI
+## Antigravity credential
 
-An exact `UOS_GATEWAY_ENABLE_ANTIGRAVITY=1` and a validated CLI installation allow process creation and execution for the whole gateway. Seccomp applies the exception to every gateway thread. Landlock's direct execute grants are limited to the canonical `agy` and ARM64 dynamic loader files. The loader can open compatible ELF files from the gateway's readable paths. A second Landlock ruleset narrows the CLI's view to specific host inputs, its private CLI state and its own workspace. The CLI state and workspace remain readable and writable to support the CLI. [Operator setup and residual risk](RUNTIME.md#enable-the-gemini-subscription)
+An exact `UOS_GATEWAY_ENABLE_ANTIGRAVITY=1` with a validated owner-private credential enables the provider. No child process runs, so the seccomp process exception and the per-child Landlock ruleset are not needed. Landlock adds exactly one write grant: the `antigravity-oauth-token` file, which the gateway rewrites atomically after a refresh. The token directory stays `0700` and the file `0600`, both owned by the gateway user. The CLI, when still installed for sign-in, is unreachable from the gateway process. [Operator setup and residual risk](RUNTIME.md#enable-the-gemini-subscription)
 
-Gemini CLI prompts are capped at 8 MiB. The gateway enforces a 120-second child deadline. It reads stdout and stderr alongside stdin, with a 16 MiB stdout cap from `kJsonDocumentBytes`, a 4 MiB cap per JSON event and a smaller 128 KiB stderr cap. An exceeded output budget or a cancelled request closes all child pipes and terminates and reaps the process. [Gemini transport](../src/provider/gemini.cpp)
+Gemini requests are posted directly and the SSE reply is read incrementally. The request body is capped at 24 MiB and the whole decoded stream at 24 MiB. A cancelled request or the 180-second deadline cancels the body reader. Declared tool schemas are sanitized and depth-capped before they reach the endpoint. [Gemini transport](../src/provider/gemini.cpp)
 
 ## HTTP, WebSocket and compression
 

@@ -2197,6 +2197,199 @@ body[data-page="admin"] [data-provider-subscription-name] {
 
 /* ── Column spans for the two-column disclosure views ───────────────────── */
 
+/* ── Unified subscription accounts ─────────────────────────────────────── */
+
+body[data-page="admin"] [data-auth-wide] {
+  grid-column: 1 / -1;
+}
+
+body[data-page="admin"] [data-auth-subscriptions] {
+  display: grid;
+  gap: 8px;
+}
+
+body[data-page="admin"] [data-access-subscription] {
+  display: grid;
+  gap: 7px;
+  padding: 10px 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+body[data-page="admin"] [data-access-subscription-detail] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px 12px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+body[data-page="admin"] [data-subscription-management] {
+  display: grid;
+  gap: 14px;
+}
+
+body[data-page="admin"] [data-subscription-provider] {
+  display: grid;
+  gap: 12px;
+  padding: 14px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-md);
+  background: var(--surface-2);
+}
+
+body[data-page="admin"] [data-subscription-provider] > header {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 10px 16px;
+}
+
+body[data-page="admin"] [data-subscription-heading] {
+  display: grid;
+  gap: 6px;
+  min-width: 0;
+}
+
+body[data-page="admin"] [data-subscription-heading] h3 {
+  margin: 0;
+  font-size: 0.9375rem;
+}
+
+body[data-page="admin"] [data-subscription-badges] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+body[data-page="admin"] [data-subscription-accounts] {
+  display: grid;
+  gap: 8px;
+}
+
+body[data-page="admin"] [data-subscription-account] {
+  display: grid;
+  gap: 9px;
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+}
+
+body[data-page="admin"] [data-subscription-account][data-active="true"] {
+  border-color: var(--link);
+  background: var(--selection);
+}
+
+body[data-page="admin"] [data-subscription-account-head] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 8px 12px;
+}
+
+body[data-page="admin"] [data-subscription-identity] {
+  display: grid;
+  gap: 3px;
+  min-width: 0;
+  flex: 1 1 220px;
+}
+
+body[data-page="admin"] [data-subscription-identity] strong {
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+}
+
+body[data-page="admin"] [data-subscription-hint] {
+  overflow-wrap: anywhere;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+body[data-page="admin"] [data-active-marker] {
+  margin-inline-end: 6px;
+  color: var(--link);
+}
+
+body[data-page="admin"] [data-subscription-facts] {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 4px 12px;
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+body[data-page="admin"] [data-subscription-actions] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  gap: 6px;
+}
+
+body[data-page="admin"] [data-subscription-actions] [data-check] {
+  margin-inline-end: auto;
+}
+
+body[data-page="admin"] [data-subscription-empty],
+body[data-page="admin"] [data-capacity-empty] {
+  margin: 0;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+  font-size: 0.75rem;
+}
+
+body[data-page="admin"] [data-subscription-stale] {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 10px 12px;
+  border: 1px dashed var(--border);
+  border-radius: var(--radius-sm);
+  background: var(--surface);
+  color: var(--muted);
+}
+
+body[data-page="admin"] [data-subscription-add] > summary,
+body[data-page="admin"] [data-subscription-access-policy] > summary {
+  padding-block: 4px;
+  color: var(--muted);
+  font-size: 0.8125rem;
+  cursor: pointer;
+}
+
+body[data-page="admin"] [data-subscription-add] form,
+body[data-page="admin"] [data-subscription-access-body] {
+  display: grid;
+  gap: 10px;
+  padding-top: 8px;
+}
+
+body[data-page="admin"] [data-subscription-form] {
+  display: grid;
+  grid-template-columns: repeat(auto-fit, minmax(220px, 1fr));
+  gap: 10px;
+}
+
+body[data-page="admin"] [data-subscription-form] [data-field]:has(textarea),
+body[data-page="admin"] [data-subscription-form] [data-field]:has(input[name="credential"]),
+body[data-page="admin"] [data-subscription-form] [data-field]:has(input[name="access_token"]) {
+  grid-column: 1 / -1;
+}
+
+body[data-page="admin"] [data-subscription-access-body] textarea {
+  min-height: 84px;
+}
+
 @media (max-width: 1099px) {
   body[data-page="admin"] #view-keys > [data-card],
   body[data-page="admin"] #view-pubkeys > [data-card] {
@@ -2317,6 +2510,14 @@ body[data-page="admin"] [data-provider-subscription-name] {
 @media (max-width: 560px) {
   body[data-page="admin"] [data-capacity-list] {
     grid-template-columns: 1fr;
+  }
+
+  body[data-page="admin"] [data-subscription-provider] {
+    padding: 10px;
+  }
+
+  body[data-page="admin"] [data-subscription-actions] {
+    align-items: stretch;
   }
 
   body[data-page="admin"] #auth-widget-toggle {

@@ -391,6 +391,11 @@ namespace uos::runtime::permissions_linux {
         if (!rt::fs::statSync(path).isDirectory()) throw rt::TypeError("Confinement read-files grant requires a directory");
         add(path, 4); // LANDLOCK_ACCESS_FS_READ_FILE, without enumeration or socket grants.
       }
+      for (const auto& input : permissions.resolveUnixSocketsBelow) {
+        const auto path = canonicalize(input);
+        if (path != input || !rt::fs::statSync(path).isDirectory()) throw rt::TypeError("Unix socket resolution grant requires a canonical directory");
+        add(path, resolveUnixSocket);
+      }
       for (const auto& input : permissions.execute) {
         const auto path = canonicalize(input);
         if (!rt::fs::statSync(path).isFile()) throw rt::TypeError("Executable confinement grant must name a regular file");
@@ -439,45 +444,25 @@ namespace uos::runtime::permissions_linux {
                                          "/dev/urandom", "/dev/random", "/proc/self"}) {
       addExisting(gateway, name);
     }
-    if (!provider::gemini::geminiCliConfigured()) return result;
-
-    const fs::path home = *rt::env::get("HOME");
-    const auto cliPath = [&](std::string_view relative) {
-      const auto path = home / relative;
-      if (fs::canonical(path) != path || beneath(data, path.string()) || beneath(path.string(), data))
-        throw rt::JsError("Antigravity inputs must be canonical and separate from writable gateway state");
-      return path.string();
-    };
-    const std::string executable = cliPath(".local/bin/agy");
-    const std::string cliState = cliPath(".gemini/antigravity-cli");
-    const auto loader = fs::canonical("/lib/ld-linux-aarch64.so.1");
-    LinuxPermissions child;
-    child.execute = {executable, loader.string()};
-    child.allowChildProcess = true;
-    child.read = {cliState};
-    child.write = {cliState};
-    for (const std::string_view name : {"libc.so.6", "libresolv.so.2", "libpthread.so.0", "libdl.so.2", "librt.so.1"}) {
-      auto library = fs::path("/usr/lib/aarch64-linux-gnu") / name;
-      if (!fs::is_regular_file(library)) library = fs::path("/usr/lib") / name;
-      if (!fs::is_regular_file(library)) throw rt::JsError("Antigravity CLI host library is unavailable: " + std::string(name));
-      child.read.push_back(fs::canonical(library).string());
+    if (provider::gemini::geminiCliConfigured()) {
+      // Direct HTTPS to the Cloud Code endpoint needs no child process. The
+      // gateway only gains read/write access to the credential it renews.
+      LinuxPermissions cli;
+      const fs::path home = *rt::env::get("HOME");
+      const auto credential = home / ".gemini/antigravity-cli/antigravity-oauth-token";
+      if (fs::exists(credential)) {
+        const std::string canonicalPath = fs::canonical(credential).string();
+        cli.read.push_back(canonicalPath);
+        cli.write.push_back(canonicalPath);
+        // Writers replace the file in place; the directory must be enumerable to read it back.
+        const std::string directory = fs::canonical(credential.parent_path()).string();
+        cli.read.push_back(directory);
+        cli.write.push_back(directory);
+      }
+      gateway.read.insert(gateway.read.end(), cli.read.begin(), cli.read.end());
+      gateway.write.insert(gateway.write.end(), cli.write.begin(), cli.write.end());
+      result.antigravity = cli;
     }
-    for (const std::string_view name : {"/etc/ssl", "/etc/ca-certificates", "/etc/ld.so.cache", "/etc/resolv.conf", "/etc/hosts", "/etc/nsswitch.conf",
-                                         "/etc/localtime", "/etc/passwd", "/etc/group", "/dev/null", "/dev/urandom", "/dev/random"}) {
-      addExisting(child, name);
-    }
-    for (const std::string_view relative : {".gemini/config", ".config/antigravity"}) {
-      const auto path = home / relative;
-      if (!fs::exists(path)) continue;
-      const auto info = rt::fs::lstatSync(path.string());
-      if (info.isDirectory() && !info.isSymbolicLink() && info.uid == rt::process::getuid() && (info.mode & 077) == 0)
-        child.read.push_back(cliPath(relative));
-    }
-    gateway.read.insert(gateway.read.end(), child.read.begin(), child.read.end());
-    gateway.write.insert(gateway.write.end(), child.write.begin(), child.write.end());
-    gateway.execute = child.execute;
-    gateway.allowChildProcess = true;
-    result.antigravity = std::move(child);
     return result;
   }
 
@@ -533,13 +518,15 @@ namespace uos::runtime::permissions_linux {
   static LinuxPermissionsReceipt enforcePermissions(const LinuxPermissions& permissions, std::optional<int> abiCap) {
     const NativePermissions native = linkedPermissions();
     const NativeSupport support = native.support(permissions.allowNoLandlock.has_value());
+    const int abi = abiCap ? std::min(*abiCap, support.landlockAbi) : support.landlockAbi;
+    if (!permissions.resolveUnixSocketsBelow.empty() && abi < 9)
+      throw rt::JsError("Unix socket resolution requires Landlock ABI9+");
 #if defined(__linux__) && defined(__aarch64__)
     if (support.serviceManager) {
       return detail::applyServiceManagerPermissions(reportedSupport(support), permissions.allowChildProcess,
                                                     nativeServiceManagerChecks(*permissions.allowNoLandlock));
     }
 #endif
-    const int abi = abiCap ? std::min(*abiCap, support.landlockAbi) : support.landlockAbi;
     const auto policy = detail::landlockPolicy(abi, support.seccomp, permissions.allowReducedConfinement.has_value());
     const auto list = filesystemGrants(permissions, policy);
     std::vector<std::string> immutableMounts;

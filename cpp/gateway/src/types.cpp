@@ -97,6 +97,7 @@ namespace uos::types {
       .required("account_id", value.account_id)
       .required("updated_at_ms", value.updated_at_ms)
       .orUndefined("native_owner", value.native_owner)
+      .orUndefined("disabled", value.disabled)
       .done();
   }
 
@@ -108,6 +109,7 @@ namespace uos::types {
       .account_id = in.required<std::string>("account_id"),
       .updated_at_ms = in.required<double>("updated_at_ms"),
       .native_owner = in.orUndefined<CodexAuthState::NativeOwner>("native_owner"),
+      .disabled = in.orUndefined<bool>("disabled"),
     };
   }
 
