@@ -49,6 +49,7 @@ namespace uos::paid_fallback::health {
     std::optional<provider::selection::ProviderSelection> selection;
     std::optional<std::vector<std::string>> allowedPaidProviders{};
     std::optional<std::string> deepSeekWaterfallPaidHop{};
+    bool requireExactPaidModel = false;
   };
   struct PaidRoutingState {
     std::optional<index::SurplusBillingPricing> surplusBilling;
@@ -74,6 +75,7 @@ namespace uos::paid_fallback::health {
     std::optional<rt::AbortSignal> signal{};
     std::optional<std::vector<std::string>> allowedPaidProviders{};
     std::optional<std::string> deepSeekWaterfallPaidHop{};
+    bool requireExactPaidModel = false;
   };
   struct PaidResponsesCatalogs {
     bool codexModelKnown;
