@@ -31,15 +31,17 @@
 // src/codex/banked_reset_submission.cpp src/paid_fallback/ledger_settlement.cpp src/authority/native_codex_429.cpp
 // src/provider/removed_provider_telemetry.cpp src/codex/banked_reset_provider.cpp src/codex/native_auth_transport.cpp src/provider/anthropic_chat_stream.cpp
 // src/storage/native_kv.cpp src/codex/responses_error.cpp src/runtime/websocket.cpp
-// src/decisions/handlers.cpp src/openai.cpp src/openai_schema.cpp src/inference_deadline.cpp src/upstream_wire.cpp src/handler/http.cpp src/codex/quota.cpp tests/helpers/counting_kv.cpp
+// src/decisions/handlers.cpp src/provider/liquid.cpp src/systemone/handlers.cpp src/openai.cpp src/openai_schema.cpp src/inference_deadline.cpp src/upstream_wire.cpp src/handler/http.cpp src/codex/quota.cpp tests/helpers/counting_kv.cpp
 // Port of all nine cases in tests/decisions.test.ts plus resolver, timeout and source-recorded handler boundaries.
 #include "uos/decisions/handlers.hpp"
+#include "uos/deepseek/waterfall.hpp"
 #include "uos/api_keys.hpp"
 #include "uos/handler/http.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/health.hpp"
 #include "uos/provider/selection.hpp"
 #include "tests/helpers/counting_kv.hpp"
+#include "uos/provider/liquid.hpp"
 #include "uos/provider/openrouter.hpp"
 #include "uos/admin/codex.hpp"
 #include "uos/catalog/models.hpp"
@@ -48,10 +50,12 @@
 #include "uos/codex/auth.hpp"
 #include "uos/kv.hpp"
 #include "uos/models/openrouter_models.hpp"
+#include "uos/systemone/handlers.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/console.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/number.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/test_async.hpp"
 #include "uos/sentinel/upstream_capture.hpp"
@@ -64,13 +68,18 @@ namespace {
   namespace rt = uos::rt;
   namespace json = uos::json;
   namespace upstream = uos::provider::openrouter;
+  namespace liquid = uos::provider::liquid;
   namespace models = uos::models::openrouter_models;
   namespace decisions = uos::decisions::handlers;
   namespace telemetry = uos::openai_telemetry;
   namespace selection = uos::provider::selection;
+  namespace systemone = uos::systemone::handlers;
+  namespace waterfall = uos::deepseek::waterfall;
   namespace health = uos::provider::health;
   struct Scope {
-    rt::env::ScopedEnvironment environment{std::vector<std::pair<std::string, std::string>>{{"HOME", "/nonexistent/w05c2"}, {"OPENROUTER_API_KEY", "fixture-key"}}};
+    rt::env::ScopedEnvironment environment{std::vector<std::pair<std::string, std::string>>{
+      {"HOME", "/nonexistent/w05c2"}, {"OPENROUTER_API_KEY", "fixture-key"}, {"UOS_GATEWAY_LIQUID_API_KEY", ""},
+      {"UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP", ""}}};
     std::string savedAuth = uos::config::config.codexAuthJsonB64;
     Scope() { uos::config::config.codexAuthJsonB64.clear(); models::resetOpenRouterModelsCacheForTest(); }
     ~Scope() { models::setOpenRouterModelsFetchForTest({}); models::resetOpenRouterModelsCacheForTest(); uos::config::config.codexAuthJsonB64 = savedAuth; }
@@ -98,6 +107,13 @@ namespace {
     {"questions", json::object{{"yes", json::object{{"type", "noul"}, {"instructions", "Is x true?"}}}}}}; }
   json::value decisionBody() { return rt::jsonParse(R"({"model":"baseten/elephant-1:free","state":["Inspect the listing photo and ticket.",{"type":"image_url","image_url":{"url":"data:image/png;base64,AAAA"}}],"questions":{"is_bug":{"type":"noul","instructions":"Is the customer reporting a defect?","criteria":{"true":"Broken behavior.","false":"A question or feature request."}},"team":{"type":"choice","instructions":"Which team owns this?","criteria":{"payments":"Checkout or billing.","frontend":"Rendering or browser issues.","account":null}},"urgency":{"type":"score","instructions":"How urgent is this?","criteria":["Later","This week","Blocking revenue"]},"product":{"type":"box","instructions":"the product in the listing photo"}},"provider":{"allow_fallbacks":false},"session_id":"ticket-42","trace":{"trace_id":"trace-42","generation_name":"triage"},"user":"operator-1"})"); }
   json::value decisionPayload() { return rt::jsonParse(R"({"id":"gen-dec-test","model":"baseten/elephant-1-20261021","provider":"BaseTen","answers":{"is_bug":{"type":"noul","noul":0.97},"team":{"type":"choice","choice":"payments","confidence":0.8,"probabilities":{"payments":0.8,"frontend":0.2}},"urgency":{"type":"score","score":1.9,"confidence":0.95,"probabilities":{"0":0,"1":0.1,"2":0.9}},"product":{"type":"box","box":{"top":0.1,"bottom":0.9,"left":0.2,"right":0.8}}},"usage":{"input_tokens":321,"output_tokens":4,"cost":0}})"); }
+  json::object liquidBody() {
+    return rt::jsonParse(R"json({"model":"~liquid/d1-ultra-latest","state":"Codex remote watchdog: a monitored host has a fault the watchdog cannot fix by rule.\nHost: vps\nRecorded reason: relay=errored","questions":{"repair_action":{"type":"choice","instructions":"Which single repair action should the watchdog take for this host?","criteria":{"host_restart_daemon":"restart the daemon","host_adopt_credential":"reload the credential without restarting","host_recover":"general recovery","needs_human":"leave the host alone"}}},"provider":{"allow_fallbacks":false},"session_id":"watchdog-session","trace":{"trace_id":"watchdog-trace"},"user":"watchdog-operator"})json").as_object();
+  }
+  json::value liquidPayload(double cost = 0.00001) {
+    const std::string prefix = R"json({"model":"d1.3-ultra","answers":{"repair_action":{"type":"choice","choice":"host_adopt_credential","confidence":0.67,"probabilities":{"host_restart_daemon":0.10,"host_adopt_credential":0.67,"host_recover":0.08,"needs_human":0.15}}},"usage":{"input_tokens":261,"output_tokens":0,"cost":)json";
+    return rt::jsonParse(prefix + rt::numberToString(cost) + "}}");
+  }
   decisions::DecisionsHandlerDeps successfulDeps() {
     decisions::DecisionsHandlerDeps deps; deps.apiKey = [] { return std::optional<std::string>("or-test-key"); };
     deps.fetcher = rt::Fetch([](rt::RequestInfo, rt::RequestInit) { return rt::Response::json(decisionPayload()); }); return deps;
@@ -958,4 +974,127 @@ ASYNC_TEST("Decisions retries only one classified transient pre-dispatch failure
     if (!recovered) EXPECT(!diagnostics.back().at("retrying").as_bool());
     co_await rt::sleep(1);
   }
+}
+
+ASYNC_TEST("Liquid decisions pin d1.3-ultra to the direct provider and never fall back") {
+  ServedCatalogue scope; co_await scope.prepare(); auto deps = successfulDeps();
+  deps.liquidApiKey = [] { return std::optional<std::string>("liquid-test-key"); };
+  int liquidCalls = 0, openrouterCalls = 0; std::string url; std::optional<std::string> authorization; json::value sent;
+  deps.liquidFetcher = rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) {
+    ++liquidCalls; url = std::get<std::string>(input);
+    authorization = init.headers ? init.headers->get("authorization") : std::nullopt;
+    sent = rt::jsonParse(std::get<std::string>(*init.body));
+    return rt::Response::json(liquidPayload());
+  });
+  deps.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++openrouterCalls; return rt::Response::json(decisionPayload()); });
+  for (const std::string model : {"~liquid/d1-ultra-latest", "liquid/d1.3-ultra", "liquid/d1.3-ultra-20261130", "d1.3-ultra"}) {
+    auto body = liquidBody(); rt::objectSet(body, "model", json::value(model));
+    const auto response = co_await decisions::handleDecisions(request(body), nullptr, deps);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("liquid"));
+    const auto telemetry = telemetry::getResponseTelemetry(response); ASSERT(telemetry); EXPECT_EQ(telemetry->provider, "liquid");
+    const auto payload = co_await response.json();
+    EXPECT_EQ(rt::getString(payload.at("answers").at("repair_action"), "choice"), std::optional<std::string_view>("host_adopt_credential"));
+    EXPECT(rt::getNumber(payload.at("answers").at("repair_action"), "confidence").value_or(0) > 0.6);
+    EXPECT(rt::getNumber(payload.at("usage"), "cost").value_or(0) > 0);
+  }
+  EXPECT_EQ(liquidCalls, 4); EXPECT_EQ(openrouterCalls, 0);
+  EXPECT_EQ(url, std::string(liquid::LIQUID_DECISIONS_URL));
+  EXPECT_EQ(authorization, std::optional<std::string>("Bearer liquid-test-key"));
+  ASSERT(sent.is_object());
+  EXPECT_EQ(rt::getString(sent, "model"), std::optional<std::string_view>("d1.3-ultra"));
+  EXPECT(!rt::hasOwn(sent.as_object(), "provider")); EXPECT(!rt::hasOwn(sent.as_object(), "session_id"));
+  EXPECT(!rt::hasOwn(sent.as_object(), "trace")); EXPECT(!rt::hasOwn(sent.as_object(), "user"));
+  const auto key = liquid::liquidMonthlySpendKey(rt::dateNow());
+  const auto* row = scope.store->entries.get(uos::tests::helpers::counting_kv::encodeKey(key));
+  ASSERT(row); EXPECT(row->value.isU64()); EXPECT_EQ(row->value.asU64().value, 40U);
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("Liquid key rejects every other decision model without an OpenRouter fallback") {
+  ServedCatalogue scope; co_await scope.prepare(); auto deps = successfulDeps();
+  deps.liquidApiKey = [] { return std::optional<std::string>("liquid-test-key"); };
+  int liquidCalls = 0, openrouterCalls = 0;
+  deps.liquidFetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++liquidCalls; return rt::Response::json(liquidPayload()); });
+  deps.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++openrouterCalls; return rt::Response::json(decisionPayload()); });
+  for (const std::string model : {"baseten/elephant-1:free", "~typesafe/jev-latest", "liquid/d1.2", "liquid/d1.2-ultra", "liquid/d1-ultra"}) {
+    auto body = liquidBody(); rt::objectSet(body, "model", json::value(model));
+    const auto response = co_await decisions::handleDecisions(request(body), nullptr, deps);
+    EXPECT_EQ(response.status(), 400);
+    const auto payload = co_await response.json();
+    EXPECT_EQ(rt::getString(payload.at("error"), "code"), std::optional<std::string_view>("decisions_request_invalid"));
+    EXPECT_EQ(rt::getString(payload.at("error"), "param"), std::optional<std::string_view>("model"));
+  }
+  EXPECT_EQ(liquidCalls, 0); EXPECT_EQ(openrouterCalls, 0);
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("Liquid monthly spend accounting blocks the request that would exceed the cap") {
+  ServedCatalogue scope; co_await scope.prepare();
+  rt::env::ScopedOverride cap({{"UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP", "0.00002"}});
+  auto deps = successfulDeps(); deps.liquidApiKey = [] { return std::optional<std::string>("liquid-test-key"); };
+  int calls = 0; deps.liquidFetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++calls; return rt::Response::json(liquidPayload()); });
+  const auto body = liquidBody();
+  EXPECT_EQ((co_await decisions::handleDecisions(request(body), nullptr, deps)).status(), 200);
+  EXPECT_EQ((co_await decisions::handleDecisions(request(body), nullptr, deps)).status(), 200);
+  const auto blocked = co_await decisions::handleDecisions(request(body), nullptr, deps);
+  EXPECT_EQ(blocked.status(), 402);
+  const auto payload = co_await blocked.json();
+  EXPECT_EQ(rt::getString(payload.at("error"), "code"), std::optional<std::string_view>("liquid_monthly_cap_reached"));
+  EXPECT_EQ(calls, 2);
+  const auto key = liquid::liquidMonthlySpendKey(rt::dateNow());
+  const auto* row = scope.store->entries.get(uos::tests::helpers::counting_kv::encodeKey(key));
+  ASSERT(row); EXPECT(row->value.isU64()); EXPECT_EQ(row->value.asU64().value, 20U);
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("Liquid monthly cap defaults to two dollars and is checked before dispatch") {
+  ServedCatalogue scope; co_await scope.prepare(); auto deps = successfulDeps();
+  deps.liquidApiKey = [] { return std::optional<std::string>("liquid-test-key"); };
+  int calls = 0; deps.liquidFetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++calls; return rt::Response::json(liquidPayload()); });
+  const auto key = liquid::liquidMonthlySpendKey(rt::dateNow());
+  scope.store->seed(key, rt::KvValue(rt::KvU64(2'000'000)));
+  const auto blocked = co_await decisions::handleDecisions(request(liquidBody()), nullptr, deps);
+  EXPECT_EQ(blocked.status(), 402); EXPECT_EQ(calls, 0);
+  const auto payload = co_await blocked.json();
+  EXPECT_EQ(rt::getString(payload.at("error"), "code"), std::optional<std::string_view>("liquid_monthly_cap_reached"));
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("Liquid provider retries one 5xx and does not retry a 429") {
+  liquid::LiquidDecisionInput input;
+  input.body = json::object{{"model", "d1.3-ultra"}, {"state", "fixture"}, {"questions", json::object{}}};
+  input.apiKey = rt::Nullable<std::string>(std::string("liquid-test-key"));
+  int calls = 0; std::optional<std::string> authorization;
+  input.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit init) -> rt::Task<rt::Response> {
+    ++calls; authorization = init.headers ? init.headers->get("authorization") : std::nullopt;
+    if (calls == 1) co_return rt::Response::json(json::object{{"error", "busy"}}, rt::ResponseInit{.status = 503});
+    co_return rt::Response::json(liquidPayload());
+  });
+  auto requesting = liquid::fetchLiquidDecisions(input); const auto payload = co_await std::move(requesting);
+  EXPECT_EQ(calls, 2); EXPECT(payload.contains("answers")); EXPECT_EQ(authorization, std::optional<std::string>("Bearer liquid-test-key"));
+  calls = 0;
+  input.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) -> rt::Task<rt::Response> {
+    ++calls; co_return rt::Response::json(json::object{{"error", "rate"}}, rt::ResponseInit{.status = 429});
+  });
+  try {
+    auto failing = liquid::fetchLiquidDecisions(input); co_await std::move(failing); EXPECT(false);
+  } catch (const liquid::LiquidError& error) {
+    EXPECT_EQ(error.code, "liquid_upstream_error"); EXPECT_EQ(error.status, 429); EXPECT_EQ(error.upstreamStatus, std::optional<double>(429));
+  }
+  EXPECT_EQ(calls, 1); co_await rt::sleep(1);
+}
+
+ASYNC_TEST("Liquid is not selectable by chat, responses, System One or the synthetic waterfall") {
+  EXPECT(!selection::isProviderSelectionId(std::string_view("liquid")));
+  EXPECT(!liquid::liquidDecisionModelFor("liquid/d1.2")); EXPECT(!liquid::liquidDecisionModelFor("liquid/d1.2-ultra"));
+  EXPECT(!upstream::openRouterUpstreamModelFor("~liquid/d1-ultra-latest"));
+  EXPECT(!waterfall::isDeepSeekWaterfallModel("~liquid/d1-ultra-latest"));
+  systemone::SystemOneHandlerDeps deps; int calls = 0;
+  deps.apiKey = [] { return std::optional<std::string>("or-test-key"); };
+  deps.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++calls; return rt::Response::json(decisionPayload()); });
+  const auto body = json::object{{"model", "~liquid/d1-ultra-latest"}, {"state", json::object{{"host", "vps"}}},
+    {"questions", json::object{{"repair_action", json::object{{"type", "noul"}, {"instructions", "Is repair needed?"}}}}}};
+  const auto response = co_await systemone::handleSystemOne(request(body), std::nullopt, deps);
+  EXPECT_EQ(response.status(), 400); EXPECT_EQ(calls, 0); co_await rt::sleep(1);
 }
