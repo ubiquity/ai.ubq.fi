@@ -112,7 +112,7 @@ json::array withClaudeCodeModels(json::array models, const std::vector<provider:
   for (const auto& model : claudeCodeCodexModels(claude)) if (!seen.has(rt::toString(rt::get(model, "slug")))) models.push_back(model);
   return models;
 }
-rt::Task<void> maybeUpdateNormalizedSnapshot(rt::Kv& kv, std::string version, std::string authGeneration, json::object parsed, double updatedAtMs) {
+rt::Task<void> maybeUpdateNormalizedSnapshot(rt::Kv& kv, std::string version, std::string authGeneration, json::object parsed, double updatedAtMs, bool force) {
   ::uos::models::codex_models::CodexModelsPayloadOverrides overrides;
   overrides.source = "chatgpt_codex"; overrides.clientVersion = version; overrides.updatedAtMs = updatedAtMs;
   const auto next = ::uos::models::codex_models::normalizeCodexModelsPayload(json::value(std::move(parsed)), overrides);
@@ -129,7 +129,7 @@ rt::Task<void> maybeUpdateNormalizedSnapshot(rt::Kv& kv, std::string version, st
     std::optional<::uos::models::codex_models::CodexModelsSnapshot> previous;
     if (raw.is_object()) previous = raw.as_object();
     const auto currentVersion = rt::getString(raw, "client_version");
-    if (currentVersion && !currentVersion->empty()) {
+    if (!force && currentVersion && !currentVersion->empty()) {
       auto comparison = ::uos::models::codex_models::compareCodexClientVersions(version, *currentVersion);
       if (!comparison || *comparison < 0) co_return;
     }
@@ -268,7 +268,9 @@ json::object buildOrchestratorCodexRecord() {
   shellDefaults(row, 0);
   row["supports_parallel_tool_calls"] = false;
   row["apply_patch_tool_type"] = nullptr;
-  row["web_search_tool_type"] = nullptr;
+  // Codex's model schema rejects an explicit null web_search_tool_type. Omit the
+  // field to advertise no web search without invalidating the whole catalog.
+  rt::objectDelete(row, "web_search_tool_type");
   row["experimental_supported_tools"] = json::array{};
   return row;
 }

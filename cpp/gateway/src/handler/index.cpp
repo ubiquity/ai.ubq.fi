@@ -88,7 +88,7 @@ namespace uos::handler::index {
         {{"POST"}, "/admin/codex/models", [](rt::Request req, AdminRouteContext) { return ::uos::admin::index::handleAdminCodexModelsSet(req); }},
         {{"GET"}, "/admin/models/whitelist", [](rt::Request, AdminRouteContext) { return ::uos::admin::index::handleAdminCodexModelsWhitelistGet(); }},
         {{"GET"}, "/admin/models/catalog", [](rt::Request, AdminRouteContext) { return ::uos::admin::index::handleAdminModelsCatalogGet(); }},
-        {{"POST"}, "/admin/models/refresh", [](rt::Request, AdminRouteContext) { return ::uos::admin::index::handleAdminModelsRefresh(); }},
+        {{"POST"}, "/admin/models/refresh", [](rt::Request req, AdminRouteContext) { return ::uos::admin::index::handleAdminModelsRefresh(std::move(req)); }},
         {{"POST"}, "/admin/models/whitelist", [](rt::Request req, AdminRouteContext) { return ::uos::admin::index::handleAdminCodexModelsWhitelistSet(req); }},
         {{"POST"}, "/admin/codex/prompts/purge", [](rt::Request, AdminRouteContext) { return ::uos::admin::index::handleAdminCodexPromptsPurge(); }},
         {{"POST"}, "/admin/kv-migration/import", [](rt::Request req, AdminRouteContext) { return ::uos::admin::index::handleAdminKvMigrationImport(req); }},

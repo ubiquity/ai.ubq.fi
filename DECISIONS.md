@@ -1,5 +1,13 @@
 # Gateway decisions
 
+## 2026-12-15 — Codex catalog revalidates on demand for clients
+
+Exact-version `GET /v1/models` requests no longer serve the five-minute `CODEX_CATALOG_FRESH_MS` hit or return stale-while-revalidate while refreshing in the background. The request synchronously revalidates upstream under the refresh lease, using the stored upstream ETag for conditional `If-None-Match`, serves the refreshed catalog, coalesces concurrent requests, and falls back to the cached catalog only when upstream fails. The `/v1/responses` response carries `X-Models-Etag` equal to the current exact-version `/v1/models` ETag for the client version parsed from the Codex `User-Agent`, replacing any upstream value. Codex clients compare this hint with their cached catalog ETag and immediately refresh `/v1/models` when it changes; a matching hint only renews their local cache TTL. The authenticated admin refresh still force-fetches and updates the normalized snapshot.
+
+## 2026-12-14 — Admin metadata refresh forces the Codex catalog
+
+The admin "Fetch model metadata from upstream now" action now also force-refreshes the exact-version Codex catalog for the stored snapshot's `client_version`, bypassing the five-minute `CODEX_CATALOG_FRESH_MS` window and updating the normalized snapshot that the picker reads. The refresh runs concurrently with provider discovery and reports a `codex` status object. The Codex catalog response now uses `Cache-Control: private, no-cache` instead of `private, max-age=300, stale-while-revalidate=86400`, so a client that revalidates after an operator refresh cannot keep serving the old catalog for five minutes. The gateway's internal freshness cache and stale-while-revalidate behavior remain for ordinary client traffic; only the authenticated admin path forces an upstream fetch. Superseded 2026-12-15 for ordinary client traffic by on-demand revalidation and `X-Models-Etag`.
+
 ## 2026-12-14 — Mac LAN Passport uses the Cloudflare development binding
 
 The owner-local C++ Mac service may serve the admin console on `http://m1.local:7999` and other HTTP loopback/LAN hosts. Those requests use the Cloudflare Passport development client `ai-lan` with audience `ai-lan`, the exact request origin, and `/auth/callback`. The service stores the short-lived Passport JWT directly in a port-scoped, host-only `uos_ai_passport_7999_session` cookie without `Secure`; state and verifier cookies use the same scope. It does not create a persistent app session for this binding.

@@ -2,6 +2,7 @@
 // Port of src/admin/codex.ts.
 #include "uos/cache/prompt_analytics_core.hpp"
 #include "uos/cache/telemetry_gate.hpp"
+#include "uos/catalog/index.hpp"
 #include "uos/models/catalog.hpp"
 #include "uos/models/openrouter_models.hpp"
 #include "uos/provider/claude_code_models.hpp"
@@ -43,9 +44,12 @@ namespace uos::admin::codex {
     std::function<rt::Task<std::optional<provider::lithos_models::LithosModelsSnapshot>>(provider::lithos_models::FetchLithosModelsOptions)> refreshLithos{};
     std::function<rt::Task<std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>>(provider::claude_code_models::CatalogOptions)> refreshClaude{};
     std::function<rt::Task<std::shared_ptr<const provider::venice::ModelsSnapshot>>(provider::venice::FetchTextModelsOptions)> refreshVenice{};
+    std::function<rt::Task<std::optional<::uos::catalog::index::CodexCatalogRefreshResult>>(std::optional<std::string>)> refreshCodexCatalog{};
   };
   rt::Task<rt::Response> handleAdminModelsRefresh();
   rt::Task<rt::Response> handleAdminModelsRefresh(ModelsRefreshDependencies dependencies);
+  rt::Task<rt::Response> handleAdminModelsRefresh(rt::Request req);
+  rt::Task<rt::Response> handleAdminModelsRefresh(rt::Request req, ModelsRefreshDependencies dependencies);
   rt::Task<rt::Response> handleAdminCodexModelsWhitelistSet(rt::Request req);
   rt::Task<rt::Response> handleAdminProviderSelectionGet();
   rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies dependencies);

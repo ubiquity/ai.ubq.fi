@@ -18,7 +18,7 @@ namespace uos::provider::venice {
 namespace uos::catalog::models {
   json::array claudeCodeCodexModels(const std::vector<provider::claude_code_models::ClaudeCodeModel>& models);
   json::array withClaudeCodeModels(json::array models, const std::vector<provider::claude_code_models::ClaudeCodeModel>& claude);
-  rt::Task<void> maybeUpdateNormalizedSnapshot(rt::Kv& kv, std::string version, std::string authGeneration, json::object parsed, double updatedAtMs);
+  rt::Task<void> maybeUpdateNormalizedSnapshot(rt::Kv& kv, std::string version, std::string authGeneration, json::object parsed, double updatedAtMs, bool force = false);
   bool etagMatches(const std::optional<std::string>& requestValue, const std::optional<std::string>& etag);
   rt::OrderedMap<std::string, json::object> codexSnapshotRecords(const std::optional<::uos::models::codex_models::CodexModelsSnapshot>& snapshot);
   json::object meteredCodexModelRecord(const json::object& model, const json::object* codexRecord = nullptr);

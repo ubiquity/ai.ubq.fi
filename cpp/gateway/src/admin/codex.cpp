@@ -41,6 +41,7 @@ namespace {
   namespace sel = provider::selection;
   namespace scope = cache::scope_experiment;
   namespace analytics = cache::prompt_analytics_core;
+  namespace catalog_index = ::uos::catalog::index;
   inline const rt::KvKey UOS_CODEX_PROMPTS_KEY{"uos_ai", "codex_instructions"};
   inline const rt::KvKey UOS_CODEX_PROMPTS_CHUNK_PREFIX{"uos_ai", "codex_instructions_chunk"};
   rt::Response error(double status, const std::string& message, const std::string& code, bool server = false, bool noStore = false) {
@@ -52,6 +53,33 @@ namespace {
   json::value memberOrNull(const json::object& value, std::string_view key) { const auto* member = rt::get(value, key); return member && !member->is_null() ? *member : json::value(nullptr); }
   std::optional<json::object> storedSnapshot(const rt::KvValue& value) { auto raw = rt::storedJsonView(value); return raw.is_object() ? std::optional(raw.as_object()) : std::nullopt; }
   std::string tierLabel(const std::string& id) { for (const auto& tier : provider::presentation::PROVIDER_TIERS) if (tier.id == id) return std::string(tier.label); return id; }
+  rt::Task<std::optional<std::string>> requestedClientVersion(rt::Request& req) {
+    const auto values = rt::URL(req.url()).searchParams().getAll("client_version");
+    if (values.size() == 1) co_return rt::trim(values[0]);
+    if (values.size() > 1) co_return std::nullopt;
+    std::string body;
+    try { body = co_await req.text(); } catch (...) { co_return std::nullopt; }
+    if (rt::trim(body).empty()) co_return std::nullopt;
+    try {
+      const auto parsed = rt::jsonParse(body);
+      if (!parsed.is_object()) co_return std::nullopt;
+      const auto version = rt::getString(parsed, "client_version");
+      if (version) co_return rt::trim(std::string(*version));
+    } catch (...) {}
+    co_return std::nullopt;
+  }
+  rt::Task<std::optional<catalog_index::CodexCatalogRefreshResult>> refreshStoredCodexCatalog(std::optional<std::string> requestedVersion) {
+    std::string version;
+    if (requestedVersion && !rt::trim(*requestedVersion).empty()) version = rt::trim(*requestedVersion);
+    else {
+      auto snapshot = co_await cf::loadFullCodexModelsSnapshot();
+      if (!snapshot) snapshot = co_await cf::loadCodexModelsSnapshot();
+      const auto stored = snapshot ? rt::getString(*snapshot, "client_version") : std::nullopt;
+      if (stored) version = rt::trim(std::string(*stored));
+    }
+    if (version.empty()) co_return std::nullopt;
+    co_return co_await catalog_index::refreshCodexCatalogNow(version, true);
+  }
 }
 std::optional<rt::Response> runtimeConfigErrorResponse(rt::Reason failure) {
   try { if (failure) std::rethrow_exception(failure); }
@@ -212,8 +240,7 @@ rt::Task<rt::Response> handleAdminModelsCatalogGet(CatalogDependencies dependenc
   const auto all = co_await rt::all(c, w).wait(); const auto& catalog = std::get<0>(all); const auto& whitelist = std::get<1>(all); auto encoded = json::value_from(catalog); const auto ids = whitelist ? whitelist->model_ids : std::vector<std::string>{};
   co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"models", *rt::get(encoded, "models")}, {"sources", *rt::get(encoded, "sources")}, {"whitelist", json::object{{"model_ids", json::value_from(ids)}, {"updated_at_ms", whitelist ? whitelist->updated_at_ms : 0}}}, {"filter_active", !ids.empty()}}}}, rt::Headers{{"Cache-Control", "no-store"}});
 }
-rt::Task<rt::Response> handleAdminModelsRefresh() { return handleAdminModelsRefresh(ModelsRefreshDependencies{}); }
-rt::Task<rt::Response> handleAdminModelsRefresh(ModelsRefreshDependencies dependencies) {
+rt::Task<rt::Response> handleAdminModelsRefreshImpl(std::optional<std::string> requestedVersion, ModelsRefreshDependencies dependencies) {
   const auto before = models::openrouter_models::openRouterModelsSnapshot(); const auto beforeLithos = provider::lithos_models::lithosModelsSnapshot(); const auto beforeVenice = provider::venice::cachedTextModels();
   models::openrouter_models::FetchOpenRouterModelsOptions eo; eo.force = true; provider::metered::FetchMeteredModelsOptions mo; mo.force = true; provider::surplus::FetchSurplusModelsOptions so; so.force = true; so.requireApiKey = false; provider::lithos_models::FetchLithosModelsOptions lo; lo.force = true; provider::claude_code_models::CatalogOptions co; co.force = true; provider::venice::FetchTextModelsOptions vo; vo.force = true;
   rt::Promise<std::shared_ptr<const models::openrouter_models::OpenRouterModelsSnapshot>> e(dependencies.refreshEnrichment
@@ -228,10 +255,31 @@ rt::Task<rt::Response> handleAdminModelsRefresh(ModelsRefreshDependencies depend
     ? detail::invokeOwnedTask(std::move(dependencies.refreshClaude), co) : provider::claude_code_models::fetchClaudeCodeModels(co));
   rt::Promise<std::shared_ptr<const provider::venice::ModelsSnapshot>> v(dependencies.refreshVenice
     ? detail::invokeOwnedTask(std::move(dependencies.refreshVenice), vo) : provider::venice::fetchTextModels(vo));
-  const auto all = co_await rt::all(e, m, s, l, c, v).wait(); const auto& enrichment = std::get<0>(all); const auto& metered = std::get<1>(all); const auto& surplus = std::get<2>(all); const auto& lithos = std::get<3>(all); const auto& claude = std::get<4>(all); const auto& venice = std::get<5>(all);
+  rt::Promise<std::optional<catalog_index::CodexCatalogRefreshResult>> x(dependencies.refreshCodexCatalog
+    ? detail::invokeOwnedTask(std::move(dependencies.refreshCodexCatalog), requestedVersion) : refreshStoredCodexCatalog(requestedVersion));
+  const auto all = co_await rt::all(e, m, s, l, c, v, x).wait(); const auto& enrichment = std::get<0>(all); const auto& metered = std::get<1>(all); const auto& surplus = std::get<2>(all); const auto& lithos = std::get<3>(all); const auto& claude = std::get<4>(all); const auto& venice = std::get<5>(all); const auto& codex = std::get<6>(all);
   const auto et = enrichment ? std::optional(enrichment->updated_at_ms) : std::nullopt, lt = lithos ? std::optional(lithos->updated_at_ms) : std::nullopt, vt = venice ? std::optional(venice->updatedAtMs) : std::nullopt;
   auto nullable = [](std::optional<double> value) { return value ? json::value(*value) : json::value(nullptr); };
-  co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"openrouter", json::object{{"upstream_models", enrichment ? enrichment->models.size() : 0}, {"updated_at_ms", nullable(et)}, {"refreshed", et != (before ? std::optional(before->updated_at_ms) : std::nullopt)}}}, {"openlux", json::object{{"models", metered ? metered->models.size() : 0}, {"updated_at_ms", nullable(metered ? std::optional(metered->updated_at_ms) : std::nullopt)}}}, {"surplus", json::object{{"models", surplus ? surplus->models.size() : 0}, {"updated_at_ms", nullable(surplus ? std::optional(surplus->updated_at_ms) : std::nullopt)}}}, {"lithos", json::object{{"models", lithos ? lithos->models.size() : 0}, {"updated_at_ms", nullable(lt)}, {"refreshed", lt != (beforeLithos ? std::optional(beforeLithos->updated_at_ms) : std::nullopt)}}}, {"venice", json::object{{"models", venice ? venice->models.size() : 0}, {"updated_at_ms", nullable(vt)}, {"configured", provider::venice::configured()}, {"refreshed", vt != (beforeVenice ? std::optional(beforeVenice->updatedAtMs) : std::nullopt)}}}, {"claude_code", json::object{{"models", claude ? claude->models.size() : 0}, {"updated_at_ms", nullable(claude ? std::optional(claude->updated_at_ms) : std::nullopt)}, {"status", claude && !claude->stale.value_or(false) ? "available" : "unavailable"}, {"stale", claude ? claude->stale.value_or(false) : false}}}}}}, rt::Headers{{"Cache-Control", "no-store"}});
+  json::object data{
+    {"openrouter", json::object{{"upstream_models", enrichment ? enrichment->models.size() : 0}, {"updated_at_ms", nullable(et)}, {"refreshed", et != (before ? std::optional(before->updated_at_ms) : std::nullopt)}}},
+    {"openlux", json::object{{"models", metered ? metered->models.size() : 0}, {"updated_at_ms", nullable(metered ? std::optional(metered->updated_at_ms) : std::nullopt)}}},
+    {"surplus", json::object{{"models", surplus ? surplus->models.size() : 0}, {"updated_at_ms", nullable(surplus ? std::optional(surplus->updated_at_ms) : std::nullopt)}}},
+    {"lithos", json::object{{"models", lithos ? lithos->models.size() : 0}, {"updated_at_ms", nullable(lt)}, {"refreshed", lt != (beforeLithos ? std::optional(beforeLithos->updated_at_ms) : std::nullopt)}}},
+    {"venice", json::object{{"models", venice ? venice->models.size() : 0}, {"updated_at_ms", nullable(vt)}, {"configured", provider::venice::configured()}, {"refreshed", vt != (beforeVenice ? std::optional(beforeVenice->updatedAtMs) : std::nullopt)}}},
+    {"claude_code", json::object{{"models", claude ? claude->models.size() : 0}, {"updated_at_ms", nullable(claude ? std::optional(claude->updated_at_ms) : std::nullopt)}, {"status", claude && !claude->stale.value_or(false) ? "available" : "unavailable"}, {"stale", claude ? claude->stale.value_or(false) : false}}},
+  };
+  if (codex) data["codex"] = json::value(json::object{{"client_version", codex->client_version}, {"models", codex->model_count}, {"updated_at_ms", nullable(codex->fetched_at_ms)}, {"refreshed", codex->refreshed}, {"status", codex->status}});
+  co_return http::json(200, json::object{{"ok", true}, {"data", std::move(data)}}, rt::Headers{{"Cache-Control", "no-store"}});
+}
+rt::Task<rt::Response> handleAdminModelsRefresh() { return handleAdminModelsRefreshImpl(std::nullopt, ModelsRefreshDependencies{}); }
+rt::Task<rt::Response> handleAdminModelsRefresh(ModelsRefreshDependencies dependencies) { return handleAdminModelsRefreshImpl(std::nullopt, std::move(dependencies)); }
+rt::Task<rt::Response> handleAdminModelsRefresh(rt::Request req) {
+  auto version = co_await requestedClientVersion(req);
+  co_return co_await handleAdminModelsRefreshImpl(version, ModelsRefreshDependencies{});
+}
+rt::Task<rt::Response> handleAdminModelsRefresh(rt::Request req, ModelsRefreshDependencies dependencies) {
+  auto version = co_await requestedClientVersion(req);
+  co_return co_await handleAdminModelsRefreshImpl(version, std::move(dependencies));
 }
 rt::Task<rt::Response> handleAdminCodexModelsWhitelistSet(rt::Request req) {
   auto database = co_await databaseForRequest(); if (!database) co_return error(500, "Deno KV is not available; cannot store model whitelist", "server_error", true);

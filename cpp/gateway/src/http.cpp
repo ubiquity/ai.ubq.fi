@@ -28,6 +28,7 @@ namespace uos::http {
           "x-uos-git-sha",
           "x-uos-deployment-id",
           "x-uos-cache",
+          "x-models-etag",
           "ETag",
           "Retry-After",
         };
