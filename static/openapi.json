@@ -61,7 +61,8 @@
         "tags": ["OpenAI compatibility"],
         "operationId": "listModels",
         "summary": "List available models",
-        "description": "Without query parameters, returns the strict OpenAI-compatible model-list shape. Supplying one exact client_version uses the separate Codex-native compatibility contract and returns the richer upstream catalog for that client version; do not treat that versioned response as an official OpenAI schema.",
+        "description": "Without query parameters, returns the strict OpenAI-compatible model-list shape. Supplying one exact client_version uses the separate Codex-native compatibility contract and returns the richer upstream catalog for that client version; do not treat that versioned response as an official OpenAI schema. Both forms return public model metadata and do not require a bearer token.",
+        "security": [],
         "parameters": [
           {
             "$ref": "#/components/parameters/ClientVersion"
@@ -91,7 +92,6 @@
             }
           },
           "400": { "$ref": "#/components/responses/InvalidRequest" },
-          "401": { "$ref": "#/components/responses/Unauthorized" },
           "502": { "$ref": "#/components/responses/UpstreamFailure" }
         }
       }
