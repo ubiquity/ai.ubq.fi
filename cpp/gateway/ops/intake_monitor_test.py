@@ -7,6 +7,7 @@ import json
 import os
 from pathlib import Path
 import re
+import sqlite3
 import sys
 import tempfile
 import threading
@@ -252,25 +253,92 @@ class CampaignTests(unittest.TestCase):
                 (6, ["oom"]), (5, ["process_sample_unstable"]),
                 (4, ["oom", "oom_kill", "restarts"]), (1, ["process_sample_unstable"])])
 
-    def test_durable_slot_survives_restart_and_does_not_extend_deadline(self):
-        with tempfile.TemporaryDirectory() as work, contextlib.closing(monitor.open_database(Path(work))) as db:
-            args = SimpleNamespace(state_dir=Path(work), port=7999, unit="fixture.service", model=MODEL,
-                                   days=7, burst_hours=6, sample_seconds=300, concurrency=3, timeout=75, settle_seconds=0)
-            start, end = monitor.campaign(db, args, 100)
-            self.assertEqual(end - start, 7 * 86400)
-            self.assertEqual(monitor.campaign(db, args, start + 86400), (start, end))
-            monitor.add_event(db, "start", RUN_ID, {"source": "scheduled", "concurrency": 3})
-            with patch.object(monitor, "bearer_for", side_effect=AssertionError("duplicate traffic")):
-                self.assertEqual(monitor.burst(db, args, threading.Event(), RUN_ID, "scheduled"), "recorded")
-            with monitor.try_lock(args.state_dir, "burst.lock") as acquired:
-                self.assertTrue(acquired)
-                self.assertEqual(monitor.burst(db, args, threading.Event(), "another", "manual"), "busy")
-            with patch.object(monitor.time, "time", return_value=end), patch.object(monitor, "take_sample") as probe:
-                monitor.watch(db, args, threading.Event())
-                probe.assert_not_called()
-            report = monitor.summarize(db, time.time() + 700)
-            self.assertEqual(report["bursts"]["missing_finish"], 1)
-            self.assertEqual(report["campaign"]["status"], "ended")
+    def test_watch_cli_rejects_inference_settings(self):
+        for option, argument in (("--model", MODEL), ("--concurrency", "2"), ("--timeout", "5"),
+                                 ("--settle-seconds", "5"), ("--codex-config", "unused"), ("--burst-hours", "6")):
+            with self.subTest(option=option), patch.object(sys, "argv", ["intake_monitor", "watch", option, argument]):
+                with contextlib.redirect_stderr(io.StringIO()), self.assertRaises(SystemExit) as rejected:
+                    monitor.parse_args()
+                self.assertEqual(rejected.exception.code, 2)
+
+    def seed_legacy_watch(self, state):
+        start = 100
+        end = start + 7 * 86400
+        legacy = dict(port=7999, unit="fixture.service", days=7, sample_seconds=300, model=MODEL,
+                      burst_hours=6, concurrency=3, timeout=75, settle_seconds=15)
+        # Exercise the original NOT NULL constraint, including the first open by the new watcher.
+        with contextlib.closing(sqlite3.connect(state / monitor.DB_NAME, isolation_level=None)) as db:
+            db.execute("CREATE TABLE campaign(start REAL NOT NULL, end REAL NOT NULL, config TEXT NOT NULL)")
+            db.execute("CREATE TABLE events(id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL, run TEXT, data TEXT NOT NULL)")
+            db.execute("INSERT INTO campaign VALUES (?,?,?)", (start, end, json.dumps(legacy)))
+            for kind, data in (("sample", {"phase": "idle"}), ("start", {"source": "scheduled", "concurrency": 1}),
+                               ("dispatch", {"concurrency": 1}), ("finish", {"lanes": []})):
+                db.execute("INSERT INTO events(ts,kind,run,data) VALUES (?,?,?,?)", (start, kind, RUN_ID, json.dumps(data)))
+            original = db.execute("SELECT * FROM events ORDER BY id").fetchall()
+        return start, end, legacy, original
+
+    def test_passive_watch_remains_active_across_restart_and_original_deadline(self):
+        with tempfile.TemporaryDirectory() as work:
+            state = Path(work)
+            start, old_end, legacy, original = self.seed_legacy_watch(state)
+            with patch.object(sys, "argv", ["intake_monitor", "watch", "--state-dir", work, "--unit", legacy["unit"]]):
+                args = monitor.parse_args()
+            self.assertIsNone(args.days)
+            with patch.object(monitor, "sample", return_value={}) as metrics, \
+                 patch.object(monitor, "burst", side_effect=AssertionError("watch started inference")), \
+                 patch.object(monitor, "bearer_for", side_effect=AssertionError("watch loaded a credential")), \
+                 patch.object(monitor, "run_burst", side_effect=AssertionError("watch sent a request")):
+                for resume_at in (start + 21600, old_end + 86400):
+                    current_time = resume_at
+                    stop = threading.Event()
+
+                    def advance(seconds):
+                        nonlocal current_time
+                        self.assertEqual(seconds, args.sample_seconds)
+                        current_time += seconds
+                        if current_time >= resume_at + 2 * seconds:
+                            stop.set()
+                        return stop.is_set()
+
+                    with contextlib.closing(monitor.open_database(state)) as db, \
+                         patch.object(monitor.time, "time", side_effect=lambda: current_time), \
+                         patch.object(stop, "wait", side_effect=advance):
+                        monitor.watch(db, args, stop)
+
+            self.assertEqual(metrics.call_count, 4)
+            with contextlib.closing(monitor.open_database(state)) as db:
+                passive = dict(port=args.port, unit=args.unit, days=None, sample_seconds=args.sample_seconds, mode="passive")
+                campaigns = db.execute("SELECT start,end,config FROM campaign").fetchall()
+                self.assertEqual([(s, e, json.loads(c)) for s, e, c in campaigns], [(start, None, passive)])
+                rows = db.execute("SELECT * FROM events ORDER BY id").fetchall()
+                self.assertEqual(rows[:len(original)], original)
+                new_rows = rows[len(original):]
+                self.assertEqual([r[2] for r in new_rows], ["watch_upgraded", "sample", "sample", "sample", "sample"])
+                self.assertEqual(json.loads(new_rows[0][4]),
+                                 {"previous_end": old_end, "previous_config": legacy, "mode": "passive"})
+                self.assertTrue(all(r[3] is None and json.loads(r[4])["phase"] == "idle" for r in new_rows[1:]))
+                report = monitor.summarize(db, current_time)
+                self.assertEqual(report["campaign"]["status"], "active")
+                self.assertIsNone(report["campaign"]["end_utc"])
+                self.assertEqual(report["campaign"]["inference"], "manual_only")
+                historic = monitor.summarize(db, start + 60)
+                self.assertEqual(historic["campaign"]["end"], old_end)
+                self.assertEqual(historic["campaign"]["config"], legacy)
+
+    def test_explicit_duration_preserves_the_legacy_deadline_and_rejects_changed_target(self):
+        with tempfile.TemporaryDirectory() as work:
+            state = Path(work)
+            start, end, legacy, _ = self.seed_legacy_watch(state)
+            args = SimpleNamespace(state_dir=state, port=legacy["port"], unit=legacy["unit"], days=7, sample_seconds=300)
+            with contextlib.closing(monitor.open_database(state)) as db:
+                with self.assertRaises(ValueError):
+                    monitor.campaign(db, SimpleNamespace(**(vars(args) | {"port": 8002})), start + 1)
+                self.assertEqual(json.loads(db.execute("SELECT config FROM campaign").fetchone()[0]), legacy)
+                self.assertEqual(monitor.campaign(db, args, start + 1), (start, end))
+                with patch.object(monitor.time, "time", return_value=end), patch.object(monitor, "take_sample") as metrics:
+                    monitor.watch(db, args, threading.Event())
+                    metrics.assert_not_called()
+                self.assertEqual(monitor.summarize(db, end)["campaign"]["status"], "ended")
 
     def test_report_separates_confirmed_delivery_from_legacy_and_untrusted_fields(self):
         with tempfile.TemporaryDirectory() as work, contextlib.closing(monitor.open_database(Path(work))) as db:
@@ -343,7 +411,12 @@ class CampaignTests(unittest.TestCase):
                 args = SimpleNamespace(state_dir=Path(work), port=port, unit="fixture.service", model=MODEL,
                                        concurrency=2, timeout=3, settle_seconds=0)
                 with patch.object(monitor, "sample", return_value={}), patch.dict(os.environ, INTAKE_GATEWAY_TOKEN=BEARER):
-                    self.assertEqual(monitor.burst(db, args, threading.Event(), RUN_ID, "manual"), "unverified")
+                    self.assertEqual(monitor.burst(db, args, threading.Event(), RUN_ID), "unverified")
+                with patch.object(monitor, "bearer_for", side_effect=AssertionError("unexpected repeat request")):
+                    self.assertEqual(monitor.burst(db, args, threading.Event(), RUN_ID), "recorded")
+                    with monitor.try_lock(args.state_dir, "burst.lock") as acquired:
+                        self.assertTrue(acquired)
+                        self.assertEqual(monitor.burst(db, args, threading.Event(), "another"), "busy")
                 self.assertEqual(len(requests), 2)
             phases = [json.loads(row[0])["phase"] for row in db.execute("SELECT data FROM events WHERE kind='sample' ORDER BY id")]
             self.assertEqual([phase for phase in phases if phase != "during"], ["before", "after", "settled"])
@@ -413,6 +486,6 @@ if __name__ == "__main__":
     if sys.argv[1:] == ["--isolated"]:
         if os.environ.get("HOME") != "/tmp/h" or os.environ.get("TMPDIR") != "/tmp/t" or Path.cwd() != Path("/tmp/w"):
             sys.exit("Run with the gateway test boundary")
-        unittest.main(module=None, argv=[sys.argv[0], "__main__", "intake_phone_test"])
+        unittest.main(module=None, argv=[sys.argv[0], "__main__", "intake_phone_test", "intake_incident_test", "intake_journal_test"])
     else:
         sys.exit(isolated_tests())

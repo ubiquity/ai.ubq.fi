@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Record a bounded live gateway soak. Use report to inspect the private database."""
+"""Watch gateway health and memory, inspect observations, or manually test inference."""
 
 import argparse
 import concurrent.futures
@@ -26,10 +26,11 @@ from intake_stream import run_burst
 DEFAULT_STATE = Path.home() / ".local/state/ai-gateway-intake-monitor"
 DB_NAME = "observations.sqlite3"
 SCHEMA = """
-CREATE TABLE IF NOT EXISTS campaign(start REAL NOT NULL, end REAL NOT NULL, config TEXT NOT NULL);
+CREATE TABLE IF NOT EXISTS campaign(start REAL NOT NULL, end REAL, config TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS events(id INTEGER PRIMARY KEY, ts REAL NOT NULL, kind TEXT NOT NULL, run TEXT, data TEXT NOT NULL);
 CREATE UNIQUE INDEX IF NOT EXISTS burst_start ON events(run) WHERE kind='start';
 CREATE INDEX IF NOT EXISTS events_run ON events(run);
+CREATE INDEX IF NOT EXISTS events_ts ON events(ts);
 """
 
 
@@ -56,16 +57,16 @@ def parse_args():
             cmd.add_argument("--at", type=parse_utc, help="show the observations available through this UTC timestamp")
             continue
         cmd.add_argument("--port", type=bounded_int(1, 65535), default=7999)
-        cmd.add_argument("--model", default="claude-fable-5-2")
         cmd.add_argument("--unit", default="ai-ubq-fi.service")
+        if name == "watch":
+            cmd.add_argument("--days", type=bounded_int(1, 30), help="stop after this many days (default: keep sampling)")
+            cmd.add_argument("--sample-seconds", type=bounded_int(30, 3600), default=300)
+            continue
+        cmd.add_argument("--model", default="claude-fable-5-2")
         cmd.add_argument("--concurrency", type=bounded_int(1, 4), default=3)
         cmd.add_argument("--timeout", type=bounded_int(1, 120), default=75, help="per-stream deadline in seconds")
         cmd.add_argument("--settle-seconds", type=bounded_int(0, 90), default=15)
         cmd.add_argument("--codex-config", type=Path, default=Path.home() / ".codex/config.toml")
-        if name == "watch":
-            cmd.add_argument("--days", type=bounded_int(1, 30), default=7)
-            cmd.add_argument("--burst-hours", type=bounded_int(1, 24), default=6)
-            cmd.add_argument("--sample-seconds", type=bounded_int(30, 3600), default=300)
     return parser.parse_args()
 
 
@@ -171,15 +172,14 @@ def correlate_delivery(lanes, unit, started, finished):
             lane["failure"] = server_failure
 
 
-def burst(db, args, stop, run, source):
-    # The start row is committed before any network request. A killed probe leaves
-    # an observable unfinished burst and cannot replay the same scheduled slot.
+def burst(db, args, stop, run):
+    # Commit the manual run ID before dispatch so interrupted runs remain visible.
     with try_lock(args.state_dir, "burst.lock") as acquired:
         if not acquired:
             return "busy"
         if db.execute("SELECT 1 FROM events WHERE run=? AND kind='start'", (run,)).fetchone():
             return "recorded"
-        add_event(db, "start", run, {"concurrency": args.concurrency, "source": source, "model": args.model})
+        add_event(db, "start", run, {"concurrency": args.concurrency, "source": "manual", "model": args.model})
         take_sample(db, args, "before", run)
         result = {"error": None, "lanes": []}
         try:
@@ -217,16 +217,32 @@ def burst(db, args, stop, run, source):
 
 
 def campaign(db, args, now):
-    settings = {field: getattr(args, field) for field in (
-        "port", "unit", "model", "days", "burst_hours", "sample_seconds", "concurrency", "timeout", "settle_seconds")}
-    row = db.execute("SELECT start,end,config FROM campaign").fetchone()
-    if row:
-        if json.loads(row[2]) != settings:
+    settings = {"mode": "passive", "port": args.port, "unit": args.unit,
+                "days": args.days, "sample_seconds": args.sample_seconds}
+    with db:
+        db.execute("BEGIN IMMEDIATE")
+        # The first monitor required an end date. Allow NULL for continuous sampling.
+        if any(col[1] == "end" and col[3] for col in db.execute("PRAGMA table_info(campaign)")):
+            db.execute("CREATE TABLE campaign_next(start REAL NOT NULL, end REAL, config TEXT NOT NULL)")
+            db.execute("INSERT INTO campaign_next SELECT start,end,config FROM campaign")
+            db.execute("DROP TABLE campaign")
+            db.execute("ALTER TABLE campaign_next RENAME TO campaign")
+        row = db.execute("SELECT start,end,config FROM campaign").fetchone()
+        if row is None:
+            end = None if args.days is None else now + args.days * 86400
+            db.execute("INSERT INTO campaign VALUES (?,?,?)", (now, end, json.dumps(settings)))
+            return now, end
+        start, end, raw = row
+        prior = json.loads(raw)
+        if prior == settings:
+            return start, end
+        if ("burst_hours" not in prior or any(prior.get(k) != settings[k] for k in ("port", "unit", "sample_seconds"))
+                or (args.days is not None and args.days != prior.get("days"))):
             raise ValueError("watch settings differ from the recorded campaign; select a new state directory")
-        return row[:2]
-    end = now + args.days * 86400
-    db.execute("INSERT INTO campaign VALUES (?,?,?)", (now, end, json.dumps(settings)))
-    return now, end
+        add_event(db, "watch_upgraded", None, {"mode": "passive", "previous_config": prior, "previous_end": end})
+        end = None if args.days is None else end
+        db.execute("UPDATE campaign SET end=?,config=?", (end, json.dumps(settings)))
+        return start, end
 
 
 def watch(db, args, stop):
@@ -234,20 +250,17 @@ def watch(db, args, stop):
         if not acquired:
             raise ValueError("a watcher already owns this state directory")
         start, end = campaign(db, args, time.time())
-        print(f"Campaign: {utc(start)} to {utc(end)}", flush=True)
+        until = f" until {utc(end)}" if end is not None else ""
+        print(f"Passive telemetry since {utc(start)}{until}", flush=True)
         while not stop.is_set():
-            now = time.time()
-            if now >= end:
+            if end is not None and time.time() >= end:
                 return
             take_sample(db, args, "idle")
-            slot = max(0, int((now - start) // (args.burst_hours * 3600)))
-            run = str(uuid.uuid5(uuid.NAMESPACE_OID, f"intake:{start}:{slot}"))
-            burst(db, args, stop, run, "scheduled")
-            # Skip missed samples and bursts following downtime. Anchor intervals
-            # to the original campaign so restarts cannot increase the budget.
             elapsed = max(0, time.time() - start)
             next_tick = start + (int(elapsed // args.sample_seconds) + 1) * args.sample_seconds
-            stop.wait(max(0, min(next_tick, end) - time.time()))
+            if end is not None:
+                next_tick = min(next_tick, end)
+            stop.wait(max(0, next_tick - time.time()))
 
 
 def main():
@@ -266,7 +279,7 @@ def main():
         if args.command == "watch":
             watch(db, args, stop)
             return 0
-        outcome = burst(db, args, stop, str(uuid.uuid4()), "manual")
+        outcome = burst(db, args, stop, str(uuid.uuid4()))
         if outcome == "busy":
             print("Another burst is already running in this state directory.")
         return 0 if outcome == "passed" else 1
