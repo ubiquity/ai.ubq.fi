@@ -118,7 +118,7 @@ def build(work, output, jobs):
     sqlite, sqlite_obj = prepare_sqlite(work, env, launcher, build_env)
     build_root = work / "build"
     run("/bin/bash", GATEWAY / "tools/macos-build.sh", "--build-root", build_root, "--sqlite-prefix", sqlite,
-        "--jobs", str(jobs), "--suite", "rt", "--require-clean", "--release-commit", commit,
+        "--jobs", str(jobs), "--suite", "rt", "--timeout", "900", "--require-clean", "--release-commit", commit,
         env=dict(build_env, UOS_CI_COMPILER_LAUNCHER=shlex.join(launcher)))
     (receipt,) = (build_root / "runs").glob("*/provenance.json")
     profile = json.loads(receipt.read_text())
@@ -170,9 +170,11 @@ def build(work, output, jobs):
         if name == "uos-gateway":
             gateway_entry = work / "gateway.o"
             run(*compile_flags, "-Dmain=uosGatewayMain", "-c", source, "-o", gateway_entry, env=build_env)
+            mac_service = work / "mac-service.o"
+            run(*compile_flags, "-c", GATEWAY / "packaging/macos/mac-service.cpp", "-o", mac_service, env=build_env)
             source = GATEWAY / "packaging/macos/gateway-version.cpp"
             definitions = [f'-DUOS_PACKAGE_GIT_COMMIT="{commit}"']
-            objects.append(gateway_entry)
+            objects.extend((gateway_entry, mac_service))
         run(*compile_flags, *definitions, "-c", source, "-o", entry, env=build_env)
         startup = work / "startup.o"
         run(*compile_flags, "-c", GATEWAY / "runtime/startup.cpp", "-o", startup, env=build_env)

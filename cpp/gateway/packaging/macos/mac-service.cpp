@@ -1,0 +1,203 @@
+// Local-only native macOS service entrypoint.
+//
+// The packaged Linux gateway owns verification and confinement in
+// runtime/startup.cpp. Darwin cannot run that bootstrap: it has neither the
+// sealed Linux runtime closure nor Landlock/seccomp. This entrypoint keeps the
+// ordinary C++ application, KV, provider, WebSocket and shutdown paths and
+// replaces only the unavailable package bootstrap. The LaunchAgent runs it
+// under the owner's login session with an explicit loopback/LAN listener.
+#include "runtime/paths.hpp"
+#include "src/rt/tls_internal.hpp"
+#include "uos/auth/local_admin.hpp"
+#include "uos/auth/local_development_key.hpp"
+#include "uos/kv.hpp"
+#include "uos/rt/async.hpp"
+#include "uos/rt/clock.hpp"
+#include "uos/rt/error.hpp"
+#include "uos/rt/fetch_transport.hpp"
+#include "uos/rt/memory.hpp"
+#include "uos/rt/process.hpp"
+#include "uos/runtime/http.hpp"
+#include "uos/serve.hpp"
+#include "uos/storage/kv.hpp"
+
+#include <sys/stat.h>
+#include <unistd.h>
+
+#include <cstdio>
+#include <cstdlib>
+#include <exception>
+#include <filesystem>
+#include <memory>
+#include <optional>
+#include <stdexcept>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+  namespace fs = std::filesystem;
+  namespace http = uos::runtime::http;
+  namespace upgrade = uos::runtime::http_upgrade;
+  namespace rt = uos::rt;
+
+  [[noreturn]] void refuse(const std::string& reason) { throw std::runtime_error("Native macOS service refused: " + reason); }
+
+  fs::path canonicalDirectory(const std::string& value, std::string_view label) {
+    std::error_code error;
+    const fs::path path = fs::canonical(value, error);
+    if (error || !path.is_absolute() || !fs::is_directory(path)) refuse(std::string(label) + " is not a canonical directory: " + value);
+    struct stat info {};
+    if (::lstat(path.c_str(), &info) != 0 || !S_ISDIR(info.st_mode)) refuse(std::string(label) + " is unavailable: " + value);
+    return path;
+  }
+
+  void requirePrivateState(const fs::path& state) {
+    struct stat info {};
+    if (::lstat(state.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != ::getuid() || (info.st_mode & 0077) != 0)
+      refuse("state root must be an owner-private directory: " + state.string());
+    const fs::path data = state / ".data";
+    if (::lstat(data.c_str(), &info) != 0 || !S_ISDIR(info.st_mode) || info.st_uid != ::getuid() || (info.st_mode & 0077) != 0)
+      refuse("state .data must be an owner-private directory: " + data.string());
+    const fs::path database = state / uos::storage::kv::BUN_KV_DATABASE_PATH;
+    if (::lstat(database.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::getuid() || (info.st_mode & 0077) != 0)
+      refuse("KV database must be an owner-private regular file: " + database.string());
+  }
+
+  constexpr int SERVICE_PORT = 7999;
+
+  uos::rt::Task<void> serveMac(std::string databasePath) {
+    auto opening = uos::storage::kv::openKv(std::move(databasePath));
+    std::shared_ptr<uos::rt::Kv> store = co_await std::move(opening);
+    uos::kv::initializeKv(store);
+
+    const auto heapReclamation = uos::rt::memory::startHeapReclamation();
+    const auto stopHeapReclamation = uos::rt::scopeExit([heapReclamation] { uos::rt::clearInterval(heapReclamation); });
+    const auto stopMaintenance = uos::serve::startMacMaintenance(store);
+
+    rt::Reason failure;
+    std::optional<uos::rt::Promise<void>> migration;
+    std::optional<http::HttpServer> server;
+    uos::rt::process::Listener signalListener;
+
+    try {
+      std::vector<std::string> noArguments;
+      auto configured = uos::serve::configureLoopbackServeRuntime(noArguments);
+      co_await std::move(configured);
+
+      try {
+        auto provisioning = uos::auth::local_development_key::ensureLocalDevelopmentApiKey(store);
+        const auto status = co_await std::move(provisioning);
+        if (status == "created") std::fprintf(stderr, "[ai.ubq.fi] Provisioned the local development API key for loopback inference.\n");
+        else if (status == "revoked") std::fprintf(stderr, "[ai.ubq.fi] The local development API key is revoked; local paid-provider routing stays off.\n");
+      } catch (...) {
+        const auto error = std::current_exception();
+        const auto message = uos::rt::errorMessage(error);
+        std::fprintf(stderr, "[ai.ubq.fi] Local development key provisioning failed: %s\n", message ? message->c_str() : "unknown error");
+      }
+
+      migration.emplace(uos::serve::initializeModule().catch_(uos::rt::ignoreRejection));
+
+      http::ServeHttpOptions options;
+      options.hostname = std::string("0.0.0.0");
+      options.port = static_cast<double>(SERVICE_PORT);
+      options.applicationChatBodyRejection = true;
+      options.onListen = [](const http::NetAddr& address) {
+        uos::auth::local_admin::configureMacLocalAdminAuthBypassForListener(http::Addr(address));
+        uos::serve::application.onListen(address);
+      };
+      options.upgrade = [](uos::rt::Request request, upgrade::UpgradeInfo info) {
+        uos::auth::local_admin::configureAdminAuthPeerForRequest(http::Addr(info.remoteAddr), request);
+        return uos::serve::application.upgrade(std::move(request), std::move(info));
+      };
+      server.emplace(http::serveHttp(options, [](uos::rt::Request request, http::ServeHandlerInfo info) {
+        uos::auth::local_admin::configureAdminAuthPeerForRequest(info.remoteAddr, request);
+        return uos::serve::application.fetch(std::move(request), std::move(info));
+      }));
+
+      const auto requestShutdown = server->shutdown;
+      signalListener = uos::rt::process::Listener([requestShutdown, stopMaintenance] {
+        std::fprintf(stderr, "[ai.ubq.fi] Draining native C++ requests before shutdown.\n");
+        (void)stopMaintenance();
+        (void)requestShutdown();
+      });
+      uos::rt::process::once("SIGINT", signalListener);
+      uos::rt::process::once("SIGTERM", signalListener);
+
+      const auto address = co_await server->ready.wait();
+      std::fprintf(stderr, "[ai.ubq.fi] Native C++ Mac service listening on http://%s:%d/\n", address.hostname.c_str(), static_cast<int>(address.port));
+      co_await server->finished.wait();
+    } catch (...) {
+      failure = std::current_exception();
+    }
+
+    if (signalListener) {
+      uos::rt::process::removeListener("SIGINT", signalListener);
+      uos::rt::process::removeListener("SIGTERM", signalListener);
+    }
+
+    if (server && failure) {
+      try {
+        auto stopping = server->shutdown();
+        co_await stopping.wait();
+      } catch (...) {}
+    }
+
+    try {
+      auto stoppingMaintenance = stopMaintenance();
+      co_await stoppingMaintenance.wait();
+    } catch (...) {
+      if (!failure) failure = std::current_exception();
+    }
+    if (migration) {
+      try {
+        co_await migration->wait();
+      } catch (...) {
+        if (!failure) failure = std::current_exception();
+      }
+    }
+    try {
+      auto telemetry = uos::serve::shutdownOptionalTelemetry();
+      co_await std::move(telemetry);
+    } catch (...) {
+      if (!failure) failure = std::current_exception();
+    }
+    try {
+      store->close();
+    } catch (...) {
+      if (!failure) failure = std::current_exception();
+    }
+    if (failure) std::rethrow_exception(failure);
+  }
+}
+
+int uosMacServiceMain(int argc, char** argv) {
+  try {
+    if (argc != 4) refuse("usage: uos-gateway --mac-service <absolute-state-root> <absolute-package-root>");
+    const fs::path state = canonicalDirectory(argv[2], "state root");
+    const fs::path package = canonicalDirectory(argv[3], "package root");
+    requirePrivateState(state);
+
+    const auto executable = fs::canonical(uos::rt::process::execPath());
+    const auto expected = fs::canonical(package / "bin/uos-gateway");
+    if (executable != expected) refuse("executable is outside the selected package: " + executable.string());
+
+    uos::rt::process::setArgv(argc, argv);
+    if (::chdir(state.c_str()) != 0) refuse("state working directory is unavailable: " + state.string());
+    if (::setenv("SQLITE_TMPDIR", (state / ".data").c_str(), 1) != 0) refuse("SQLite temporary directory is unavailable");
+    (void)::umask(0077);
+    uos::runtime::paths::setResourceRoot(package.string());
+    uos::rt::detail::tls::defaultContext();
+    (void)uos::rt::installHttpClientTransport();
+    uos::rt::loop().setUncaughtPolicy(uos::rt::UncaughtPolicy::report);
+
+    auto serving = serveMac((state / uos::storage::kv::BUN_KV_DATABASE_PATH).string());
+    uos::rt::blockOn(std::move(serving));
+    return uos::rt::process::exitStatus();
+  } catch (...) {
+    const uos::rt::UncaughtError error(std::current_exception(), false);
+    std::fprintf(stderr, "%s\n", error.report().c_str());
+    return 1;
+  }
+}
