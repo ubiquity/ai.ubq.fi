@@ -31,6 +31,7 @@ src/provider/venice_handlers.cpp: src/provider/venice.cpp src/chat/stream_transl
 # then confirmed by building through unit.sh.
 
 tests/subscription_pool_test.cpp: src/subscription/types.cpp src/subscription/lease.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
+tests/subscription_claude_code_test.cpp: src/subscription/claude_code.cpp src/subscription/types.cpp src/provider/claude_code_accounts.cpp src/provider/claude_code_credentials.cpp src/provider/claude_code_quota.cpp src/provider/claude_code_usage_schema.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
 tests/anthropic_replay_test.cpp: src/provider/anthropic_replay.cpp
 tests/anthropic_response_wire_test.cpp: src/provider/anthropic_response_wire.cpp
 tests/api_keys_test.cpp: src/api_keys.cpp src/utils.cpp

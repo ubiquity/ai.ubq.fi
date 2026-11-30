@@ -24,6 +24,14 @@
       "ported": true,
       "tests": ["tests/subscription_pool_test.cpp"]
     },
+    "cpp/gateway/src/subscription/claude_code.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/claude_code.hpp",
+      "impl": "cpp/gateway/src/subscription/claude_code.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_claude_code_test.cpp"]
+    },
     "cpp/gateway/src/admin/gemini_quota.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/admin/gemini_quota.hpp",
