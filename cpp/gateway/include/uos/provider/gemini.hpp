@@ -66,7 +66,11 @@ namespace uos::provider::gemini {
   inline bool geminiOperatorOptIn() { return !upstream_auth::followerMode() && rt::env::get(GEMINI_OPT_IN_ENV) == "1"; }
 
   // The CLI state directory that holds the shared OAuth token.
-  std::optional<std::string> geminiStateDirectory();
+  inline std::optional<std::string> geminiStateDirectory() {
+    const auto home = rt::env::get("HOME");
+    if (!home || home->empty()) return std::nullopt;
+    return rt::path::join(*home, ".gemini/antigravity-cli");
+  }
   // Owner-private, parsed credential metadata. Never exposes the token values.
   struct GeminiCredentials {
     std::string path;
@@ -100,6 +104,8 @@ namespace uos::provider::gemini {
     std::function<void()> onLit{};
     bool beenLit = false;
     double timeout_ms = 180'000;
+    /** The projected wire request, for the test seam. */
+    json::object request;
   };
 
   struct GeminiTurn {

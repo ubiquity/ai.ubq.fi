@@ -33,7 +33,7 @@ namespace {
     std::string credential = cliState + "/antigravity-oauth-token";
 
     Fixture() {
-      for (const auto& dir : {package, home, cliState}) rt::fs::mkdirSync(dir, {.recursive = true, .mode = 0700});
+      for (const auto& dir : {package, home, cliState, state, data}) rt::fs::mkdirSync(dir, {.recursive = true, .mode = 0700});
       rt::fs::writeFileSync(credential, "{}", {.flag = "wx", .mode = 0600});
     }
     ~Fixture() { rt::fs::rmSync(root, {.recursive = true, .force = true}); }
@@ -43,13 +43,6 @@ namespace {
     if (!condition) throw std::runtime_error(message);
   }
 
-  rt::Task<int> spawnAndWait(const std::string& file, std::function<void()> confine = {}) {
-    std::vector<std::string> args{file};
-    rt::process::SpawnOptions options{.env = std::vector<std::pair<std::string, std::string>>{}, .confine = std::move(confine)};
-    const auto child = rt::process::spawn(std::move(args), std::move(options));
-    const auto done = child.exited();
-    co_return co_await done.wait();
-  }
 }
 #endif
 

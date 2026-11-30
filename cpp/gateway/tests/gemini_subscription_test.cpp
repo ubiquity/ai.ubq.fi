@@ -86,10 +86,11 @@ namespace {
     std::string state = home + "/.gemini/antigravity-cli";
     std::string path = state + "/antigravity-oauth-token";
 
-    explicit CredentialFixture(double expiresAtMs = 1796040000000, std::string refresh = "refresh-token") {
+    explicit CredentialFixture(std::optional<double> expiresAtMs = std::nullopt, std::string refresh = "refresh-token") {
+      const double expiry = expiresAtMs.value_or(rt::dateNow() + 3'600'000);
       rt::fs::mkdirSync(state, {.recursive = true, .mode = 0700});
       json::object token{{"access_token", "access-token"}, {"token_type", "Bearer"}, {"refresh_token", refresh},
-        {"expiry", rt::Date(expiresAtMs).toISOString()}, {"expires_in", 3599}};
+        {"expiry", rt::Date(expiry).toISOString()}, {"expires_in", 3599}};
       json::object document{{"token", std::move(token)}, {"auth_method", "consumer"}, {"id_token_email", "owner@example.com"}};
       rt::fs::writeFileSync(path, rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
     }
@@ -210,8 +211,7 @@ ASYNC_TEST("Gemini Responses returns the upstream text and reported usage") {
   context.responseTelemetry = uos::openai_telemetry::createResponseTelemetryState();
   std::optional<uos::openai_telemetry::UsageTokens> terminal;
   context.onTerminalUsage = [&terminal](std::optional<uos::openai_telemetry::UsageTokens> usage, bool) { terminal = std::move(usage); };
-  const gemini::GeminiHandlerOptions options{.refreshQuota = false,
-    .runner = [](const gemini::GeminiTurnOptions&) {
+  const gemini::GeminiHandlerOptions options{.runner = [](const gemini::GeminiTurnOptions&) {
       gemini::GeminiTurn turn;
       turn.text = "GEMINI_DIRECT_OK";
       turn.response_id = "upstream-response";
@@ -234,8 +234,7 @@ ASYNC_TEST("Gemini Responses returns the upstream text and reported usage") {
 
 ASYNC_TEST("Gemini Responses streams typed Responses events") {
   rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  const gemini::GeminiHandlerOptions options{.refreshQuota = false,
-    .runner = [](const gemini::GeminiTurnOptions&) {
+  const gemini::GeminiHandlerOptions options{.runner = [](const gemini::GeminiTurnOptions&) {
       gemini::GeminiTurn turn;
       turn.text = "STREAM_DIRECT_OK";
       turn.usage = json::object{{"promptTokenCount", 8}, {"candidatesTokenCount", 3}, {"totalTokenCount", 11}};
@@ -311,8 +310,7 @@ ASYNC_TEST("Gemini returns a native tool call and replays it with the recorded s
 ASYNC_TEST("Gemini replays a signature-less client call with the documented placeholder") {
   rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   std::optional<gemini::GeminiTurnOptions> captured;
-  gemini::GeminiHandlerOptions options{.refreshQuota = false,
-    .runner = [&captured](const gemini::GeminiTurnOptions& value) {
+  gemini::GeminiHandlerOptions options{.runner = [&captured](const gemini::GeminiTurnOptions& value) {
       captured = value;
       gemini::GeminiTurn turn;
       turn.text = "ok";
@@ -336,8 +334,7 @@ ASYNC_TEST("Gemini replays a signature-less client call with the documented plac
 
 ASYNC_TEST("Gemini Chat Completions streams the provider answer and usage") {
   rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  const gemini::GeminiHandlerOptions options{.refreshQuota = false,
-    .runner = [](const gemini::GeminiTurnOptions&) {
+  const gemini::GeminiHandlerOptions options{.runner = [](const gemini::GeminiTurnOptions&) {
       gemini::GeminiTurn turn;
       turn.text = "CHAT_DIRECT_OK";
       turn.usage = json::object{{"promptTokenCount", 6}, {"candidatesTokenCount", 2}, {"totalTokenCount", 8}};
@@ -359,8 +356,8 @@ ASYNC_TEST("Gemini maps prohibited and rate-limited upstream failures") {
   rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
   const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
-  const rt::GlobalFetchOverride limited(rt::Fetch([](rt::RequestInfo, rt::RequestInit) {
-    return rt::Response::json(json::object{{"error", json::object{{"message", "Resource exhausted"}}}}, {.status = 429});
+  const rt::GlobalFetchOverride limited(rt::Fetch([](rt::RequestInfo, rt::RequestInit) -> rt::Task<rt::Response> {
+    co_return rt::Response::json(json::object{{"error", json::object{{"message", "Resource exhausted"}}}}, {.status = 429});
   }));
   AWAIT(limitedResponse, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(limitedResponse.status(), 429);
@@ -370,10 +367,12 @@ ASYNC_TEST("Gemini maps prohibited and rate-limited upstream failures") {
 }
 
 ASYNC_TEST("Gemini refreshes an expired credential and writes the token back") {
-  const CredentialFixture fixture(1000);
+  const CredentialFixture fixture(1000.0);
   rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  rt::env::ScopedOverride clientId{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID", "client.apps.googleusercontent.com"}};
+  rt::env::ScopedOverride clientSecret{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_SECRET", "client-secret"}};
   std::vector<std::string> urls;
-  const rt::GlobalFetchOverride fetch(rt::Fetch([&urls](rt::RequestInfo input, rt::RequestInit init) {
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&urls](rt::RequestInfo input, rt::RequestInit init) -> rt::Task<rt::Response> {
     const std::string url = urlOf(input);
     urls.push_back(url);
     if (url == "https://oauth2.googleapis.com/token") {
@@ -400,16 +399,18 @@ ASYNC_TEST("Gemini refreshes an expired credential and writes the token back") {
 }
 
 ASYNC_TEST("Gemini retries once with a renewed credential after an upstream 401") {
-  const CredentialFixture fixture(1796040000000);
+  const CredentialFixture fixture;
   rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  rt::env::ScopedOverride clientId{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID", "client.apps.googleusercontent.com"}};
+  rt::env::ScopedOverride clientSecret{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_SECRET", "client-secret"}};
   int upstreamCalls = 0;
-  const rt::GlobalFetchOverride fetch(rt::Fetch([&upstreamCalls](rt::RequestInfo input, rt::RequestInit) {
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&upstreamCalls](rt::RequestInfo input, rt::RequestInit) -> rt::Task<rt::Response> {
     const std::string url = urlOf(input);
     if (url == "https://oauth2.googleapis.com/token")
-      return rt::Response::json(json::object{{"access_token", "renewed-token"}, {"expires_in", 3599}});
+      co_return rt::Response::json(json::object{{"access_token", "renewed-token"}, {"expires_in", 3599}});
     ++upstreamCalls;
-    if (upstreamCalls == 1) return rt::Response::json(json::object{{"error", json::object{{"message", "auth"}}}}, {.status = 401});
-    return sse(textStream("RETRIED_OK", "retried-response"));
+    if (upstreamCalls == 1) co_return rt::Response::json(json::object{{"error", json::object{{"message", "auth"}}}}, {.status = 401});
+    co_return sse(textStream("RETRIED_OK", "retried-response"));
   }));
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
   const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};

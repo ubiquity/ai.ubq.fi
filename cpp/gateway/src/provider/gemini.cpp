@@ -108,13 +108,9 @@ namespace uos::provider::gemini {
           }
           continue;
         }
-        if (key == "additionalProperties" || key == "additional_properties" || key == "$schema" || key == "$id" || key == "$ref" ||
-            key == "definitions") {
-          if (key == "$schema" || key == "$id") continue;
-          if (key == "additionalProperties" && value.is_object()) {
-            result[outKey] = sanitizeSchema(value, depth + 1);
-            continue;
-          }
+        if (key == "additionalProperties" || key == "additional_properties" || key == "definitions") continue;
+        if (key == "$schema" || key == "$id") continue;
+        if (key == "$ref") {
           result[outKey] = value;
           continue;
         }
@@ -197,6 +193,29 @@ namespace uos::provider::gemini {
       return json::object{{"functionResponse", std::move(functionResponse)}};
     }
 
+    /** Replay signatures emitted to clients that do not preserve provider fields. */
+    struct SignatureCache {
+      rt::OrderedMap<std::string, std::string> values;
+      std::vector<std::string> order;
+
+      void remember(const std::string& callId, const std::string& signature) {
+        if (callId.empty() || signature.empty()) return;
+        if (!values.has(callId)) order.push_back(callId);
+        values.set(callId, signature);
+        while (order.size() > 512) order.erase(order.begin());
+      }
+      std::optional<std::string> lookup(const std::string& callId) const {
+        if (callId.empty()) return std::nullopt;
+        const std::string* found = values.get(callId);
+        return found ? std::optional<std::string>(*found) : std::nullopt;
+      }
+    };
+
+    SignatureCache& signatureCache() {
+      static SignatureCache cache;
+      return cache;
+    }
+
     struct Accumulator {
       std::optional<std::pair<std::string, std::vector<json::object>>> pending;
       json::array contents;
@@ -248,6 +267,7 @@ namespace uos::provider::gemini {
         arguments ? (arguments->is_string() ? std::string(arguments->get_string()) : rt::jsonStringify(*arguments)) : std::string("{}"),
         textOrEmpty(rt::getString(record, "call_id")), std::nullopt};
       if (const auto signature = rt::getString(record, "thoughtSignature")) call.signature = std::string(*signature);
+      else if (const auto cached = signatureCache().lookup(call.call_id)) call.signature = *cached;
       if (const auto input = rt::getString(record, "input")) call.arguments = std::string(*input);
       if (!call.call_id.empty()) names[call.call_id] = call.name;
       out.part("model", toolCallPart(call));
@@ -366,12 +386,6 @@ namespace uos::provider::gemini {
   }  // namespace
 
   // ---- Credentials ---------------------------------------------------------
-
-  std::optional<std::string> geminiStateDirectory() {
-    const auto home = rt::env::get("HOME");
-    if (!home || home->empty()) return std::nullopt;
-    return rt::path::join(*home, ".gemini/antigravity-cli");
-  }
 
   namespace {
     std::optional<std::string> credentialPath() {
@@ -637,6 +651,7 @@ namespace uos::provider::gemini {
   }  // namespace
 
   rt::Task<GeminiTurn> geminiGenerate(const json::object& request, GeminiTurnOptions options, GeminiRunner runner) {
+    options.request = request;
     if (runner) {
       if (options.onDispatch) options.onDispatch();
       co_return co_await runner(options);
@@ -895,6 +910,7 @@ namespace uos::provider::gemini {
         ids.values.push_back(upstream.empty() ? normalizedId(material, "call_") : upstream);
         const auto signature = rt::getString(call, "signature");
         ids.signatures.push_back(signature ? std::string(*signature) : std::string("skip_thought_signature_validator"));
+        signatureCache().remember(ids.values.back(), ids.signatures.back());
       }
       return ids;
     }
@@ -922,7 +938,10 @@ namespace uos::provider::gemini {
         }
         if (signal.aborted()) rt::rethrow(signal.reason());
         tel::recordAttemptedProvider(context, "gemini");
-        GeminiTurnOptions turnOptions{.model = prepared.model, .reasoning_effort = prepared.reasoning, .signal = signal};
+        GeminiTurnOptions turnOptions{};
+        turnOptions.model = prepared.model;
+        turnOptions.reasoning_effort = prepared.reasoning;
+        turnOptions.signal = signal;
         turnOptions.onDispatch = [context, &dispatch, &admitted] {
           if (dispatch) dispatch->markTransportStarted();
           admitted = true;
@@ -955,9 +974,13 @@ namespace uos::provider::gemini {
     const rt::AbortSignal requestSignal = openai::inferenceSignal(req, usageContext);
     GeminiHandlerOptions options = handlerOptions;
     if (!options.runner && testRunner()) options.runner = testRunner();
-    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
+    if (requestSignal.aborted()) {
+      tel::recordStreamTerminalType(usageContext, "cancelled");
+      co_return http::openaiError(499, "Request was cancelled.", "request_cancelled", {.type = "server_error", .param = std::optional<std::string>{}});
+    }
     const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
     if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
+    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
     std::optional<GeminiTurn> turn;
     rt::Reason failure;
     bool admitted = false;
@@ -1037,9 +1060,13 @@ namespace uos::provider::gemini {
     const rt::AbortSignal requestSignal = openai::inferenceSignal(req, usageContext);
     GeminiHandlerOptions options = handlerOptions;
     if (!options.runner && testRunner()) options.runner = testRunner();
-    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
+    if (requestSignal.aborted()) {
+      tel::recordStreamTerminalType(usageContext, "cancelled");
+      co_return http::openaiError(499, "Request was cancelled.", "request_cancelled", {.type = "server_error", .param = std::optional<std::string>{}});
+    }
     const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
     if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
+    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
     std::optional<GeminiTurn> turn;
     rt::Reason failure;
     bool admitted = false;
