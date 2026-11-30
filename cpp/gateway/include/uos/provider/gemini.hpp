@@ -80,6 +80,17 @@ namespace uos::provider::gemini {
     std::string level;
   };
 
+  /** Header-only family mapping so non-provider modules can canonicalize ids. */
+  inline std::string geminiFamilyForModel(std::string_view model) {
+    const std::string trimmed = rt::trim(model);
+    for (const auto& definition : GEMINI_MODELS) {
+      const std::string base(definition.id);
+      if (trimmed == base) return base;
+      if (trimmed.rfind(base + "-", 0) == 0) return base;
+    }
+    return {};
+  }
+
   /** Resolves a requested model id and reasoning label to one upstream tier. */
   std::optional<GeminiSelection> geminiResolve(std::string_view model, std::string_view level);
   /** Legacy alias retained for routing: resolves with the family default level. */

@@ -67,7 +67,8 @@ namespace uos::models::codex_models_whitelist {
     std::string canonicalWhitelistModelId(std::string id) {
       if (id == deepseek::waterfall::DEEPSEEK_WATERFALL_LEGACY_MODEL_ID) return std::string(deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID);
       // Gemini reasoning tiers are now one model per family; keep stored tier ids useful.
-      if (const auto selection = provider::gemini::geminiResolve(id, "")) return std::string(selection->model->id);
+      const std::string family = provider::gemini::geminiFamilyForModel(id);
+      if (!family.empty()) return family;
       return id;
     }
     std::optional<std::string> modelIdFromRecord(const json::value& model) {
