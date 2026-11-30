@@ -32,7 +32,10 @@
 // console's picker (browser code) serializes staged ids, and the test checks those ids against the server's selection
 // validation. The C++ case runs the server-side assertions over exactly the id lists the TS asserts the picker
 // serializes at each step (its `assert.deepEqual(serialize(), [...])` literals).
+// The static-source cases below pin the shipped capacity and subscription-account rendering contracts that the
+// browser-only TS cases used to execute: no fixed second slot, no not_configured degradation, and a neutral empty row.
 #include "uos/provider/selection.hpp"
+#include "uos/rt/fs.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/test.hpp"
@@ -60,27 +63,70 @@ namespace {
   }
 }
 
-TEST("the provider picker preserves missing subscriptions until the Codex tier is explicitly unchecked") {
+namespace {
+  std::string adminScript() {
+    return rt::fs::readFileSync(rt::path::resolve(rt::path::dirname(__FILE__), "../../../static/admin.js"), "utf8");
+  }
+}
+
+TEST("zero returned Codex capacity sources render a neutral subscription row") {
+  const std::string script = adminScript();
+  EXPECT(script.find("No Codex subscriptions configured") != std::string::npos);
+  EXPECT(script.find("setBadge(providerCapacityBadge, \"unknown\", \"No subscriptions configured\")") != std::string::npos);
+  EXPECT(script.find("renderCodexCapacityEmptyState") != std::string::npos);
+  EXPECT(script.find("if (displayedSources.length === 0)") != std::string::npos);
+}
+
+TEST("not_configured capacity sources never count as unavailable") {
+  const std::string script = adminScript();
+  EXPECT(script.find("source.failure_kind !== \"not_configured\"") != std::string::npos);
+  EXPECT(script.find("failure_kind !== \"not_configured\"") != std::string::npos);
+  const std::size_t start = script.find("const displayedSources =");
+  const std::size_t end = script.find("providerCapacityUpdated.textContent", start);
+  ASSERT(start != std::string::npos);
+  ASSERT(end != std::string::npos);
+  ASSERT(end > start);
+  const std::string badge = script.substr(start, end - start);
+  EXPECT(badge.find("state === \"unavailable\" && source.failure_kind !== \"not_configured\"") != std::string::npos);
+}
+
+TEST("one Codex capacity source cannot synthesize a second slot") {
+  const std::string script = adminScript();
+  EXPECT(script.find("const sources = codexCapacitySourcesForDisplay(rawSources);") != std::string::npos);
+  EXPECT(script.find("sourceForSlot(2)") == std::string::npos);
+  EXPECT(script.find("[sourceForSlot(1), sourceForSlot(2)]") == std::string::npos);
+  EXPECT(script.find("unavailableCodexCapacitySource") == std::string::npos);
+}
+
+TEST("capacity reset markers use returned account slots rather than literal one and two") {
+  const std::string script = adminScript();
+  EXPECT(script.find("for (const slot of [1, 2])") == std::string::npos);
+  EXPECT(script.find("event.slot === 1 || event.slot === 2") == std::string::npos);
+  EXPECT(script.find("Number.isInteger(event.slot)") != std::string::npos);
+  EXPECT(script.find("const previousCodexSources") != std::string::npos);
+}
+
+TEST("the shared account list preserves a removed selection until its provider is unchecked") {
   const std::string removed = "codex:" + std::string(64, 'a');
   const std::string configuredA = "codex:" + std::string(64, 'b');
 
   // load([removed, "surplus"]): saving an untouched restriction keeps the removed subscription.
   serialize({"surplus", removed});
-  // picker.setProviderChecked("surplus", false): a nonempty staged restriction never serializes to the empty no-filter list.
+  // provider.setChecked("surplus", false): a nonempty staged restriction never serializes to the empty no-filter list.
   serialize({removed});
 
-  // load([removed, "surplus"]); picker.setSubscriptionChecked(configuredA, true): narrowing to a configured account keeps the removed one.
+  // load([removed, "surplus"]); account.setChecked(configuredA, true): narrowing to a configured account keeps the removed one.
   serialize({"surplus", configuredA, removed});
 
-  // load([removed, configuredA, "surplus"]); picker.setProviderChecked("codex", false): turning Codex off also removes its missing subscriptions.
+  // load([removed, configuredA, "surplus"]); provider.setChecked("codex", false): turning Codex off also removes its stale account ids.
   serialize({"surplus"});
   const std::optional<selection::ProviderSelection> saved =
     selection::ProviderSelection{.provider_ids = selection::normalizeSelectedProviderIds(serialize({"surplus"})), .updated_at_ms = 1};
   EXPECT_EQ(selection::isProviderEnabled("codex", saved), false);  // the server also sees Codex as disabled
   EXPECT(std::holds_alternative<selection::CodexAccountEligibilityNone>(selection::codexAccountEligibility(saved)));
 
-  // load([removed, "surplus"]); picker.setProviderChecked("codex", true): the Codex umbrella already covers every configured account.
+  // load([removed, "surplus"]); provider.setChecked("codex", true): the Codex umbrella already covers every configured account.
   serialize({"codex", "surplus"});
-  // picker.setProviderChecked("openlux", true): checking every provider is still the no-filter state.
+  // provider.setChecked("openlux", true): checking every provider is still the no-filter state.
   serialize({});
 }

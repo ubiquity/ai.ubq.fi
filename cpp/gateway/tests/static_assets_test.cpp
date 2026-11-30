@@ -568,8 +568,8 @@ TEST("admin analytics view places capacity history before current providers") {
   EXPECT_MATCH(adminHtml, R"re(id="card-provider-capacity">Provider analytics)re", "");
   EXPECT_MATCH(adminHtml, R"re(id="view-tab-analytics"[\s\S]*?>\s*Analytics\s*<)re", "");
   EXPECT_NO_MATCH(adminHtml, R"re(Fifteen-minute capacity, cached-input, and cache-write history)re", "");
-  EXPECT_MATCH(adminHtml, R"re(admin\.css\?v=claude-usage-refresh-20261025)re", "");
-  EXPECT_MATCH(adminHtml, R"re(admin\.js\?v=antigravity-routing-20261125)re", "");
+  EXPECT_MATCH(adminHtml, R"re(admin\.css\?v=unified-subscriptions-20261130)re", "");
+  EXPECT_MATCH(adminHtml, R"re(admin\.js\?v=unified-subscriptions-20261130)re", "");
   EXPECT_MATCH(adminScript, R"re(endpoints\.has\("\/v1\/decisions"\))re", "");
   EXPECT_MATCH(adminScript, R"re(toLocaleString\(undefined,)re", "");
   EXPECT_MATCH(adminScript, R"re(timeZoneName: "short")re", "");
@@ -582,7 +582,7 @@ TEST("admin analytics view places capacity history before current providers") {
   EXPECT_MATCH(expiryFormatter, R"re(timeZoneName: "short")re", "");
   EXPECT_NO_MATCH(expiryFormatter, R"re(dateStyle|timeStyle)re", "");
   EXPECT_MATCH(adminHtml, R"re(admin-supervisor\.css\?v=admin-permissions-20261005)re", "");
-  EXPECT_MATCH(adminScript, R"re(from "\.\/admin-supervisor\.js\?v=20261001-supervisor-v4";)re", "");
+  EXPECT_MATCH(adminScript, R"re(from "\.\/admin-supervisor\.js\?v=unified-subscriptions-20261130";)re", "");
   EXPECT_NO_MATCH(adminScript, R"re(super-admin)re", "");
   EXPECT_NO_MATCH(adminHtml, R"re(removed_provider-failover|debug-routing)re", "");
   EXPECT_NO_MATCH(adminScript, R"re(RemovedProviderFailover|refresh=live)re", "");
@@ -617,6 +617,36 @@ TEST("admin analytics view places capacity history before current providers") {
   EXPECT_MATCH(adminScript, R"re(!adminAccessState\.isAdmin \|\| !hasAdminCredential\(\))re", "");
   EXPECT_MATCH(authScript, R"re(relay_session !== true)re", "");
   EXPECT_MATCH(authScript, R"re(credentials: init\?\.credentials \?\? "include")re", "");
+}
+
+TEST("admin subscriptions use one shared account surface across all providers") {
+  EXPECT_MATCH(adminHtml, R"re(id="subscription-management" data-subscription-management)re", "");
+  EXPECT_MATCH(adminHtml, R"re(id="access-subscriptions" data-auth-subscriptions)re", "");
+  EXPECT_NO_MATCH(adminHtml, R"re(claude-subscription-controls|access-upstream-source|access-claude-source)re", "");
+  EXPECT_MATCH(adminScript, R"re(fetch\(apiUrl\("/admin/subscriptions"\), \{)re", "");
+  EXPECT_MATCH(adminScript, R"re(data-subscription-provider|dataset\.subscriptionProvider)re", "");
+  EXPECT_MATCH(adminScript, R"re(dataset\.subscriptionAccount = "")re", "");
+  EXPECT_MATCH(adminScript, R"re(dataset\.activeMarker)re", "");
+  EXPECT_MATCH(adminScript, R"re(No \$\{meta\.accountLabel\} accounts configured)re", "");
+  EXPECT_MATCH(adminScript, R"re(subscriptionSelectionIdProvider)re", "");
+  const std::string supervisorScript = readText("static/admin-supervisor.js");
+  EXPECT_MATCH(supervisorScript, R"re(rawSelectedProviderIds\.filter)re", "");
+  EXPECT_MATCH(supervisorScript, R"re(liveSubscriptionIds\.has\(id\))re", "");
+  EXPECT_NO_MATCH(supervisorScript, R"re(id\.startsWith\("codex:"\))re", "");
+}
+
+TEST("subscription account rows render zero, one, and many accounts without fake slots") {
+  EXPECT_MATCH(adminScript, R"re(if \(accounts\.length === 0\))re", "");
+  EXPECT_MATCH(adminScript, R"re(No \$\{meta\.accountLabel\} accounts configured)re", "");
+  EXPECT_MATCH(adminScript, R"re(accounts\.length > 1 && !active && account\.disabled !== true)re", "");
+  EXPECT_MATCH(adminScript, R"re(for \(const account of ordered\) list\.append\(subscriptionAccountRow)re", "");
+  EXPECT_MATCH(adminScript, R"re(formatPlural\(accounts\.length, "account"\))re", "");
+  EXPECT_MATCH(adminScript, R"re(account\.can_refresh === true)re", "");
+  EXPECT_MATCH(adminScript, R"re(dataset\.subscriptionAction = "refresh")re", "");
+  EXPECT_MATCH(adminScript, R"re(dataset\.subscriptionAction = "activate")re", "");
+  EXPECT_MATCH(adminScript, R"re(dataset\.subscriptionAction = account\.disabled === true \? "enable" : "disable")re", "");
+  EXPECT_MATCH(adminScript, R"re(dataset\.subscriptionAction = "remove")re", "");
+  EXPECT_NO_MATCH(adminScript, R"re(Codex account 2|\[slot1, slot2\]|second slot)re", "");
 }
 
 TEST("admin error tab opens its view") {
