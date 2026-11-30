@@ -13,6 +13,18 @@
 # An entry that gives a source list overrides the test file's own declaration. src/rt/*.cpp never needs
 # listing (unit.sh links all of it).
 
+# Additional link dependencies shared by the tests that link these production sources.
+src/catalog/index.cpp: src/provider/venice.cpp
+src/catalog/models.cpp: src/provider/venice.cpp
+src/chat/envelope.cpp: src/provider/venice_handlers.cpp
+src/health.cpp: src/provider/venice.cpp
+src/models/catalog.cpp: src/provider/venice.cpp
+src/responses_handler.cpp: src/provider/venice_handlers.cpp
+src/provider/venice.cpp: src/bounded_response_body.cpp
+src/provider/venice_handlers.cpp: src/provider/venice.cpp src/chat/stream_translation.cpp src/http.cpp src/inference_deadline.cpp
+    src/openai.cpp src/openai_telemetry.cpp src/provider/health.cpp src/provider/openrouter_streams.cpp src/provider/stream_relay.cpp
+    src/request_policy.cpp src/responses_failover_stream.cpp src/responses_stream.cpp src/sentinel/upstream_capture.cpp src/upstream_wire.cpp
+
 # ---------------------------------------------------------------------------------------------------------
 # Tests whose leading comment has no usable link declaration. Lists computed on 2026-11-16 as the minimal
 # set of module objects that resolves the test object's undefined symbols (nm over the cached objects),

@@ -6,9 +6,14 @@
 #include "uos/rt/kv.hpp"
 #include "uos/rt/ordered.hpp"
 #include "uos/rt/prelude.hpp"
+#include <memory>
 #include <optional>
 #include <string>
 #include <vector>
+
+namespace uos::provider::venice {
+  struct ModelsSnapshot;
+}
 
 namespace uos::catalog::models {
   json::array claudeCodeCodexModels(const std::vector<provider::claude_code_models::ClaudeCodeModel>& models);
@@ -40,5 +45,6 @@ namespace uos::catalog::models {
   json::array withCerebrasModels(json::array models);
   json::array openRouterCodexModels();
   json::array withOpenRouterModels(json::array models);
+  json::array withVeniceModels(json::array models, const std::shared_ptr<const provider::venice::ModelsSnapshot>& snapshot);
   rt::OrderedSet<std::string> catalogModelIds(const json::array& models);
 }

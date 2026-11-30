@@ -345,6 +345,11 @@ namespace uos::provider::health {
     return recordProviderHealth("lithos", "default", event, status, now, providerRequestId, std::nullopt);
   }
 
+  rt::Promise<void> recordVeniceProviderHealth(ProviderHealthEvent event, std::optional<double> status, std::function<double()> now,
+                                               std::optional<std::string> providerRequestId) {
+    return recordProviderHealth("venice", "default", event, status, now, providerRequestId, std::nullopt);
+  }
+
   rt::Promise<void> recordGeminiProviderHealth(ProviderHealthEvent event, std::optional<double> status, std::function<double()> now,
                                                std::optional<std::string> providerRequestId) {
     return recordProviderHealth("gemini", "default", event, status, now, providerRequestId, std::nullopt);
@@ -377,6 +382,7 @@ namespace uos::provider::health {
 
   rt::Task<ProviderHealthView> getLithosProviderHealth() { return readProviderHealth("lithos", "default", {}); }
   rt::Task<ProviderHealthView> getLithosProviderHealth(std::function<double()> now) { return readProviderHealth("lithos", "default", std::move(now)); }
+  rt::Task<ProviderHealthView> getVeniceProviderHealth() { return readProviderHealth("venice", "default", {}); }
   rt::Task<ProviderHealthView> getGeminiProviderHealth() { return readProviderHealth("gemini", "default", {}); }
   rt::Task<ProviderHealthView> getGeminiProviderHealth(std::function<double()> now) { return readProviderHealth("gemini", "default", std::move(now)); }
 

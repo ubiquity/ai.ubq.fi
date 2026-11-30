@@ -40,7 +40,7 @@ def inventory():
     tests = []
     for test in links.all_tests():
         tests.append(resolve_test(test, registry, vendors))
-    stale = sorted(set(registry) - {item["test"] for item in tests})
+    stale = sorted({path for path in registry if not links.is_source_entry(path)} - {item["test"] for item in tests})
     if stale:
         raise RuntimeError("Stale Links registry entries: " + ", ".join(stale))
     return {"schema": 1, "source_root": str(GATEWAY), "test_count": len(tests), "tests": tests}

@@ -16,6 +16,7 @@ const providerNames = {
   deepseek: "DeepSeek",
   cerebras: "Cerebras",
   openrouter: "OpenRouter",
+  venice: "Venice",
 };
 // Where a row's numbers came from. The catalog reports one source per field
 // group, so a row can honestly read "Codex catalog + OpenRouter".

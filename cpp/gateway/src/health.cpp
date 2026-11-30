@@ -63,6 +63,7 @@
 #include "uos/provider/lithos.hpp"
 #include "uos/provider/metered.hpp"
 #include "uos/provider/openrouter.hpp"
+#include "uos/provider/venice.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/provider/surplus.hpp"
 #include "uos/rt/clock.hpp"
@@ -359,6 +360,7 @@ namespace uos::health {
     auto deepseek = safeHealth(ph::getDeepSeekProviderHealth()); auto lithos = safeHealth(ph::getLithosProviderHealth()); auto metered = safeHealth(ph::getMeteredProviderHealth()); auto openrouter = safeHealth(ph::getOpenRouterProviderHealth()); auto surplus = safeHealth(ph::getSurplusProviderHealth());
     std::optional<rt::Promise<ph::ProviderHealthView>> gemini;
     if (provider::gemini::geminiCliConfigured()) gemini.emplace(safeHealth(ph::getGeminiProviderHealth()));
+    const auto venice = safeHealth(ph::getVeniceProviderHealth());
     rt::Promise<std::optional<metered_quota::MeteredQuotaSnapshot>> quota(cachedQuota());
     auto pending = rt::all(cerebras, claude, codex, deepseek, lithos, metered, openrouter, surplus, quota);
     const auto values = co_await pending.wait(); const auto& codexViews = std::get<2>(values); const auto& meteredQuota = std::get<8>(values);
@@ -376,6 +378,8 @@ namespace uos::health {
       const auto view = co_await gemini->wait();
       result.emplace("gemini", json::object{{"configured", true}, {"health", json::value_from(view)}, {"control", "antigravity-cli"}});
     }
+    const auto veniceView = co_await venice.wait();
+    result.emplace("venice", json::object{{"configured", provider::venice::configured()}, {"health", json::value_from(veniceView)}});
     co_return result;
   }
   rt::Task<rt::Response> handleHealthProviders() { return handleHealthProviders(PassiveProviderHealthOptions{}); }

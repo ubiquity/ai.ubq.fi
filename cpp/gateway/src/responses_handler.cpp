@@ -9,6 +9,8 @@
 #include "uos/provider/cerebras_responses.hpp"
 #include "uos/provider/openrouter_handlers.hpp"
 #include "uos/provider/openrouter_request_controls.hpp"
+#include "uos/provider/venice.hpp"
+#include "uos/provider/venice_handlers.hpp"
 #include "uos/deepseek/handlers.hpp"
 #include "uos/deepseek/waterfall_handler.hpp"
 #include "uos/deepseek/waterfall.hpp"
@@ -415,6 +417,14 @@ namespace {
     const auto invalid = reqs::validateResponsesRequestFields(rawRecord, rawRecord, extensions ? &*extensions : nullptr); if (invalid) co_return *invalid;
     const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
     const auto requested = rt::trim(rt::getString(rawRecord, "model").value_or(""));
+    if (provider::venice::isVeniceModel(requested)) {
+      auto selecting = provider::selection::loadProviderSelectionCached();
+      const auto selection = co_await std::move(selecting);
+      const bool enabled = provider::selection::isProviderEnabled(provider::venice::PROVIDER_ID, selection);
+      auto task = provider::venice::handleTextRequest(req, std::move(rawRecord), requested,
+        provider::venice::Endpoint::responses, enabled, dispatch);
+      co_return co_await std::move(task);
+    }
     if (provider::gemini::isGeminiModel(requested) && provider::gemini::geminiOperatorOptIn()) {
       auto selectionTask = provider::selection::loadProviderSelectionCached();
       const auto selection = co_await std::move(selectionTask);
