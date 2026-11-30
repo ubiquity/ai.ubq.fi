@@ -1,5 +1,21 @@
 {
   "modules": {
+    "cpp/gateway/src/subscription/types.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/types.hpp",
+      "impl": "cpp/gateway/src/subscription/types.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_pool_test.cpp"]
+    },
+    "cpp/gateway/src/subscription/lease.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/lease.hpp",
+      "impl": "cpp/gateway/src/subscription/lease.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_pool_test.cpp"]
+    },
     "cpp/gateway/src/admin/gemini_quota.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/admin/gemini_quota.hpp",
@@ -5715,8 +5731,8 @@
   },
   "summary": {
     "loc": 112949,
-    "modules": 325,
+    "modules": 327,
     "ported_loc": 112949,
-    "ported_modules": 325
+    "ported_modules": 327
   }
 }
