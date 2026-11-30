@@ -152,7 +152,7 @@ rt::Task<rt::Response> handleAdminCodexAuth(rt::Request req) {
       rt::Promise<rt::KvEntryMaybe<>> p(database->get(auth::CODEX_AUTH_POOL_KV_KEY)); rt::Promise<rt::KvEntryMaybe<>> s(database->get(auth::CODEX_MODELS_KV_KEY)); rt::Promise<rt::KvEntryMaybe<>> r(database->get(runtime_config::RUNTIME_CONFIG_V2_KEY));
       auto all = co_await rt::all(p, s, r).wait(); const auto& pe = std::get<0>(all); const auto& se = std::get<1>(all); const auto& re = std::get<2>(all);
       auto nextPool = auth::upsertCodexAuthAccount(auth::parseCodexAuthPool(rt::storedJsonView(pe.value)), validatedAuth);
-      if (!nextPool) co_return error(409, "Codex auth pool already contains two accounts; upload an auth.json for an existing account to rotate it", "codex_auth_pool_full");
+      if (!nextPool) co_return error(409, "Codex auth pool account limit reached; upload an auth.json for an existing account to rotate it", "codex_auth_pool_full");
       auto previous = storedSnapshot(se.value); auto next = snapshot ? std::optional(cm::mergeCodexModelPromptCacheCapabilities(*snapshot, previous)) : previous;
       if (!next) co_return error(409, "Cannot store rate-limited Codex auth without an existing model catalog", "codex_catalog_required");
       std::optional<runtime_config::RuntimeConfigV2> nextRuntime;

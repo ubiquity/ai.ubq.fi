@@ -576,6 +576,10 @@ namespace uos::provider::claude_code_accounts {
     };
   }
 
+  // Deterministic wire order: v, accounts, active_account_id, active_reason,
+  // updated_at_ms, then the additive active_generation/active_transition_reason
+  // fields only when they carry information. Credentials emit kind, secret,
+  // hint, label, source, updated_at_ms in that order.
   void tag_invoke(const json::value_from_tag&, json::value& out, const ClaudeCodeAccountStore& value) {
     Writer writer;
     writer.required("v", value.v)

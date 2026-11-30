@@ -235,8 +235,8 @@ namespace uos::authority::native_codex_capacity {
 
     std::optional<CodexCapacityRoutingObservation> parseStoredCapacityObservation(const json::value* value) {
       const std::optional<double> rawSlot = rt::getNumber(member(value, "slot"));
-      const std::optional<double> slot =
-        isRecord(value) && rawSlot && rt::Number::isInteger(*rawSlot) && *rawSlot >= 0 && *rawSlot <= 1 ? rawSlot : std::nullopt;
+      const std::optional<double> slot = isRecord(value) && rawSlot && rt::Number::isInteger(*rawSlot) && *rawSlot >= 0 &&
+          *rawSlot < CODEX_CAPACITY_ROUTING_MAX_ACCOUNTS ? rawSlot : std::nullopt;
       if (!isRecord(value) || !slot) return std::nullopt;
       const json::value* accountIdHash = member(value, "account_id_hash");
       if (accountIdHash == nullptr || !accountIdHash->is_string() || accountIdHash->get_string().empty()) return std::nullopt;
@@ -641,7 +641,9 @@ namespace uos::authority::native_codex_capacity {
   CodexRoutingSlot releaseQuotaClassProbe(const CodexRoutingSlot& slot, std::string_view quotaClassKey, std::optional<std::string_view>) {
     const CodexRoutingSlot classAwareSlot = withLegacyQuotaClassMap(slot);
     const auto claimed = slot.probe_lease ? slot.probe_lease->quota_class.toOptional() : std::nullopt;
-    const bool namedClaim = claimed && isCodexCapacityModelScope(*claimed);
+    // The lease owns the exact quota scope it was issued for, whether that is a
+    // named model window or an ordinary quota class such as spark/standard.
+    const bool namedClaim = claimed && (isCodexCapacityModelScope(*claimed) || isQuotaClassKey(*claimed));
     const auto key = namedClaim ? *claimed : quotaBlockKeyForClass(classAwareSlot, quotaClassKey).value_or(std::string(quotaClassKey));
     const auto* block = namedClaim && classAwareSlot.quota_blocks_by_class ? classAwareSlot.quota_blocks_by_class->get(key) : nullptr;
     const auto classBlock = namedClaim ? std::nullopt : quotaBlockForClass(classAwareSlot, quotaClassKey);

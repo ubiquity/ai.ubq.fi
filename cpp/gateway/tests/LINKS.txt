@@ -15,10 +15,16 @@
 
 # Additional link dependencies shared by the tests that link these production sources.
 src/catalog/index.cpp: src/provider/venice.cpp src/provider/gemini.cpp
-src/provider/gemini.cpp: src/subscription/gemini.cpp src/admin/gemini_quota.cpp src/api_key_policy.cpp src/chat/stream_translation.cpp src/codex/banked_reset_claim.cpp src/codex/banked_reset_pool.cpp src/codex/banked_reset_submission.cpp src/codex/responses_operations.cpp src/codex/responses_runners.cpp src/codex/responses_state.cpp src/deepseek/responses_payload.cpp src/deepseek/responses_stream.cpp src/openai.cpp src/provider/lithos_models.cpp src/responses_request.cpp src/sentinel/upstream_capture.cpp src/upstream_wire.cpp
+src/provider/gemini.cpp: src/subscription/gemini.cpp src/admin/gemini_quota.cpp src/api_key_policy.cpp src/chat/stream_translation.cpp src/codex/banked_reset_claim.cpp src/codex/banked_reset_pool.cpp src/codex/banked_reset_submission.cpp src/codex/responses_operations.cpp src/codex/responses_runners.cpp src/codex/responses_state.cpp src/deepseek/responses.cpp src/deepseek/responses_payload.cpp src/deepseek/responses_stream.cpp src/openai.cpp src/provider/lithos_models.cpp src/responses_request.cpp src/sentinel/upstream_capture.cpp src/upstream_wire.cpp
 src/openai.cpp: src/inference_deadline.cpp src/openai_schema.cpp
 src/responses_request.cpp: src/codex/index.cpp src/deepseek/flash_aliases.cpp src/paid_fallback/health.cpp src/provider/openrouter_request_controls.cpp src/request.cpp
-src/api_key_policy.cpp: src/api_keys.cpp
+src/api_key_policy.cpp: src/api_keys.cpp src/authority/native_api_key.cpp src/authority/native_api_key_policy.cpp src/authority/native_paid_policy.cpp
+src/deepseek/responses_payload.cpp: src/deepseek/responses.cpp
+src/deepseek/responses_stream.cpp: src/deepseek/responses.cpp
+src/paid_fallback/health.cpp: src/paid_fallback/index.cpp
+src/paid_fallback/index.cpp: src/authority/native_paid_contracts.cpp src/paid_fallback/ledger_admission.cpp src/paid_fallback/ledger_backfill.cpp src/paid_fallback/ledger_settlement.cpp src/paid_fallback/ledger_state.cpp
+src/paid_fallback/ledger_backfill.cpp: src/authority/native_paid.cpp
+src/paid_fallback/ledger_settlement.cpp: src/authority/native_paid.cpp
 src/subscription/gemini.cpp: src/subscription/types.cpp src/subscription/lease.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
 src/catalog/models.cpp: src/provider/venice.cpp
 src/chat/envelope.cpp: src/provider/venice_handlers.cpp

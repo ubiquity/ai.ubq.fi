@@ -743,8 +743,9 @@ namespace {
       out.as_object()[key] = std::move(member);
       return out;
     };
-    json::array rejected{variant("slot", 3), variant("slot", 0.5), variant("account_id_hash", ""), variant("state", "bogus"), variant("snapshot_at_ms", -1),
-                         variant("windows", nullptr), json::value("not-an-observation")};
+    json::array rejected{variant("slot", uos::authority::native_codex_capacity::CODEX_CAPACITY_ROUTING_MAX_ACCOUNTS), variant("slot", 0.5),
+                         variant("account_id_hash", ""), variant("state", "bogus"), variant("snapshot_at_ms", -1), variant("windows", nullptr),
+                         json::value("not-an-observation")};
     // an observation missing any required field is dropped rather than guessed at
     EXPECT(capacity_routing::parseStoredCapacityObservationStore(storeOf(1, rejected)).empty());
 
@@ -1044,22 +1045,27 @@ namespace {
 
   rt::Task<void> recordStoresHashesScenario(std::shared_ptr<ScriptedKv> kv) {
     const CodexAuthState one = account("one");
-    const CodexAuthPoolState pool = poolOf({one, account("two")});
-    std::vector<CodexCapacityRoutingObservationInput> firstInputs{observationInputOf(0, "one")};
+    const CodexAuthState three = account("three");
+    // DECISIONS.md 2026-11-30 multi-subscription pools: capacity observations
+    // retain the real account slot beyond the retired second-slot cap.
+    const CodexAuthPoolState pool = poolOf({one, account("two"), three, account("four")});
+    std::vector<CodexCapacityRoutingObservationInput> firstInputs{observationInputOf(3, "three")};
     auto recording = record(std::move(firstInputs), NOW_MS);
     co_await std::move(recording);
     const json::array stored = storedObservationsOf(*kv);
     ASSERT_EQ(stored.size(), std::size_t{1});
-    EXPECT_EQ(rt::getNumber(stored[0], "slot"), std::optional<double>(0));
-    auto hashing = accountHashOf(one);
-    const std::string oneHash = co_await std::move(hashing);
-    EXPECT_EQ(rt::getString(stored[0], "account_id_hash"), std::optional<std::string_view>(oneHash));  // the durable row is bound to the opaque account hash
+    EXPECT_EQ(rt::getNumber(stored[0], "slot"), std::optional<double>(3));  // slots are no longer capped at the retired second account
+    auto hashing = accountHashOf(three);
+    const std::string threeHash = co_await std::move(hashing);
+    EXPECT_EQ(rt::getString(stored[0], "account_id_hash"), std::optional<std::string_view>(threeHash));  // the durable row is bound to the opaque account hash
     const rt::KvValue* storeRow = kv->values.get(keyOf(routing_state::CODEX_CAPACITY_ROUTING_OBSERVATION_KV_KEY));
     ASSERT(storeRow != nullptr);
-    EXPECT_EQ(rt::includes(rt::jsonStringify(storeRow->toJson()), "one"), false);  // the raw account id never reaches the durable row
+    EXPECT_EQ(rt::includes(rt::jsonStringify(storeRow->toJson()), "three"), false);  // the raw account id never reaches the durable row
 
     const std::size_t writesAfterFirst = kv->writes.size();
-    std::vector<CodexCapacityRoutingObservationInput> rejected{observationInputOf(3, "one"), observationInputOf(0.5, "one"), observationInputOf(0, "   ")};
+    std::vector<CodexCapacityRoutingObservationInput> rejected{
+      observationInputOf(uos::authority::native_codex_capacity::CODEX_CAPACITY_ROUTING_MAX_ACCOUNTS, "one"), observationInputOf(0.5, "one"),
+      observationInputOf(0, "   ")};
     CodexCapacityRoutingObservationInput negative = observationInputOf(0, "one");
     negative.snapshot_at_ms = -1;
     rejected.push_back(negative);
@@ -1074,6 +1080,7 @@ namespace {
     auto loading = loadObservations(pool, true);
     const std::vector<CodexCapacityRoutingObservation> merged = co_await std::move(loading);
     ASSERT_EQ(merged.size(), std::size_t{1});  // a later read sees exactly the one accepted observation
+    EXPECT_EQ(merged[0].slot, 3.0);
     EXPECT_EQ(std::optional<std::string_view>(merged[0].account_id_hash), rt::getString(stored[0], "account_id_hash"));
   }
 

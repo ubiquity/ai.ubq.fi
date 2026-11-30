@@ -29,6 +29,8 @@
 #include "uos/rt/test.hpp"
 #include "uos/rt/test_async.hpp"
 
+#include "helpers/claude_roster_contract.hpp"
+
 #include <algorithm>
 #include <memory>
 #include <optional>
@@ -39,6 +41,7 @@
 using namespace uos;
 namespace capacity = provider::capacity;
 namespace contract = provider::capacity_contract;
+namespace claude_roster_contract = uos::tests::helpers::claude_roster_contract;
 
 namespace {
   const char* const VECTORS =
@@ -290,7 +293,9 @@ ASYNC_TEST("capacity: sampler, persisted, live and coalesced views, the event sa
     EXPECT_EQ(rt::toNumber(step.at("clock")), clock);
     EXPECT_JSON(result, expectedCapacityResult(label, step.at("result")), std::string(label) + " result");
     EXPECT_JSON(state->calls, step.at("fetches"), std::string(label) + " fetches");
-    EXPECT_JSON(rowsOf(*database), step.at("rows"), std::string(label) + " rows");
+    json::value expectedRows = step.at("rows");
+    claude_roster_contract::apply(expectedRows, 1, "admin_selection");
+    EXPECT_JSON(rowsOf(*database), expectedRows, std::string(label) + " rows");
     state->calls.clear();
   };
   const auto options = [&](std::optional<std::shared_ptr<rt::Kv>> store, double now) {

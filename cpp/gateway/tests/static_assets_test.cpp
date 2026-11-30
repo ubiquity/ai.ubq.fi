@@ -492,8 +492,8 @@ TEST("published guidance documents endpoint-specific output caps and repository-
 
   EXPECT_NO_MATCH(readmeText, R"re(cd lib\/ai\.ubq\.fi)re", "");
   EXPECT_MATCH(readmeText, R"re(git rev-parse --show-toplevel)re", "");
-  EXPECT_MATCH(llmsFullText, R"re(scripts\/upload-codex-auth\.ts)re", "");
-  EXPECT_MATCH(llmsFullText, R"re(bun run upload:auth --url https:\/\/ai\.ubq\.fi --auth-json ~\/\.codex\/auth\.json)re", "");
+  EXPECT_MATCH(llmsFullText, R"re(POST \/admin\/subscriptions\/\{provider\}\/accounts)re", "");
+  EXPECT_MATCH(llmsFullText, R"re(Upload a fresh `auth\.json` through the admin flow)re", "");
 }
 
 TEST("admin console every rendered tab declares an access requirement") {
@@ -872,7 +872,7 @@ TEST("published agent contracts distinguish bodyless catalog revalidation and co
   EXPECT_UNDEFINED(at(notModified, {"content"}));
   EXPECT_MATCH(text(at(notModified, {"description"})), R"re(no response body; reuse the cached catalog)re", "i");
   EXPECT_MATCH(developerText, R"re(matching If-None-Match request to GET \/v1\/models\?client_version=X\.Y\.Z can return 304 Not Modified with no body)re", "i");
-  EXPECT_MATCH(llmsFullText, R"re(matching `If-None-Match` requests receive `304 Not Modified`\s+with no body)re", "i");
+  EXPECT_MATCH(llmsFullText, R"re(matching `If-None-Match`\s+requests receive `304 Not Modified`\s+with no body)re", "i");
 
   for (const std::string* published : {&openApiText, &llmsFullText}) {
     EXPECT_NO_MATCH(*published, R"re(RFC 9449)re", "");
