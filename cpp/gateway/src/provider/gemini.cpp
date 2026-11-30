@@ -829,6 +829,18 @@ namespace uos::provider::gemini {
     }
   }  // namespace
 
+  rt::Task<bool> refreshGeminiSubscriptionAccount(std::string account_hash, rt::AbortSignal signal) {
+    auto store = co_await currentKv();
+    if (!store) throw GeminiError(503, "gemini_account_unavailable", "The Gemini subscription store is unavailable.");
+    auto loading = subscription::gemini::findGeminiSubscription(
+      store, subscription::gemini::geminiSubscriptionEnvironment(), account_hash, rt::dateNow());
+    const auto current = co_await std::move(loading);
+    if (!current) co_return false;
+    const auto access = co_await selectedAccess(*current, signal, true);
+    if (access.account_invalid) co_return false;
+    co_return access.refreshed;
+  }
+
   rt::Task<rt::Response> geminiCall(std::string_view method, json::object body, const rt::AbortSignal& signal) {
     if (!geminiOperatorOptIn())
       throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");

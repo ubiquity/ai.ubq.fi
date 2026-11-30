@@ -10,6 +10,7 @@
 #include "uos/admin/chart_source_proxy.hpp"
 #include "uos/admin/capacity_observation_sync.hpp"
 #include "uos/admin/sentinel_incident.hpp"
+#include "uos/admin/subscriptions.hpp"
 #include "uos/agent_messages.hpp"
 #include "uos/auth/passkeys.hpp"
 #include "uos/auth/passport.hpp"
@@ -103,6 +104,7 @@ namespace uos::handler::index {
         {{"POST"}, "/admin/providers/codex/banked-resets/consume", [](rt::Request req, AdminRouteContext) { return ::uos::admin::codex_reset::handleAdminCodexResetConsume(req); }},
         {{"GET"}, "/admin/providers/gemini/quota", [](rt::Request, AdminRouteContext) { return ::uos::admin::gemini_quota::handleAdminGeminiQuota(); }},
         {{"POST"}, "/admin/providers/gemini/quota/refresh", [](rt::Request req, AdminRouteContext) { return ::uos::admin::gemini_quota::handleAdminGeminiQuotaRefresh(req); }},
+        {{"GET"}, "/admin/subscriptions", [](rt::Request, AdminRouteContext) { return ::uos::admin::subscriptions::handleAdminSubscriptions(); }},
         {{"GET"}, "/admin/providers/selection", [](rt::Request, AdminRouteContext) { return ::uos::admin::index::handleAdminProviderSelectionGet(); }},
         {{"POST"}, "/admin/providers/selection", [](rt::Request req, AdminRouteContext) { return ::uos::admin::index::handleAdminProviderSelectionSet(req); }},
         {{"GET"}, "/admin/providers/capacity", [](rt::Request req, AdminRouteContext) { return ::uos::admin::chart_source_proxy::proxyAdminChartSource(req, rt::Promise<rt::Response>(::uos::provider::capacity::handleProviderCapacity(req))); }},
@@ -227,6 +229,39 @@ namespace uos::handler::index {
         rt::Promise<rt::Response> pending(route->run(req, context));
         auto response = co_await pending.wait();
         co_return response;
+      }
+      static const rt::Regex subscriptionPattern(R"(^/admin/subscriptions/([^/]+)/accounts(?:/([^/]+)(?:/(activate|enabled|refresh))?)?$)");
+      if (path == "/admin/subscriptions" || path.starts_with("/admin/subscriptions/")) {
+        rt::Promise<auth::index::AdminAuthResult> authPending(auth::index::authenticateAdmin(req));
+        auto auth = co_await authPending.wait();
+        if (const auto* rejected = std::get_if<auth::index::AdminAuthResultNotOk>(&auth)) co_return rejected->response;
+        const auto match = subscriptionPattern.exec(path);
+        if (!match) co_return ::uos::http::json(404, json::object{{"error", "unknown_provider"}}, rt::Headers{{"Cache-Control", "no-store"}});
+        std::string providerId;
+        std::optional<std::string> accountId;
+        std::optional<std::string> actionId;
+        const bool hasAccount = (*match)[2].has_value();
+        try {
+          providerId = rt::decodeURIComponent(*(*match)[1]);
+          if ((*match)[2]) accountId = rt::decodeURIComponent(*(*match)[2]);
+          if ((*match)[3]) actionId = rt::decodeURIComponent(*(*match)[3]);
+        } catch (...) {
+          co_return ::uos::http::json(404, json::object{{"error", hasAccount ? "unknown_account" : "unknown_provider"}},
+                                      rt::Headers{{"Cache-Control", "no-store"}});
+        }
+        if (!accountId) {
+          if (req.method() == "POST") co_return co_await ::uos::admin::subscriptions::handleAdminSubscriptionsAdd(req, providerId);
+          co_return ::uos::http::json(404, json::object{{"error", "unknown_provider"}}, rt::Headers{{"Cache-Control", "no-store"}});
+        }
+        if (!actionId) {
+          if (req.method() == "DELETE") co_return co_await ::uos::admin::subscriptions::handleAdminSubscriptionsDelete(providerId, *accountId);
+          co_return ::uos::http::json(404, json::object{{"error", "unknown_provider"}}, rt::Headers{{"Cache-Control", "no-store"}});
+        }
+        if (req.method() != "POST") co_return ::uos::http::json(404, json::object{{"error", "unknown_provider"}}, rt::Headers{{"Cache-Control", "no-store"}});
+        if (*actionId == "activate") co_return co_await ::uos::admin::subscriptions::handleAdminSubscriptionsActivate(providerId, *accountId);
+        if (*actionId == "enabled") co_return co_await ::uos::admin::subscriptions::handleAdminSubscriptionsEnabled(req, providerId, *accountId);
+        if (*actionId == "refresh") co_return co_await ::uos::admin::subscriptions::handleAdminSubscriptionsRefresh(req, providerId, *accountId);
+        co_return ::uos::http::json(404, json::object{{"error", "unknown_provider"}}, rt::Headers{{"Cache-Control", "no-store"}});
       }
       static const rt::Regex pattern(R"(^/admin/providers/codex/(\d+)/recheck$)");
       const auto recheckMatch = pattern.exec(path);

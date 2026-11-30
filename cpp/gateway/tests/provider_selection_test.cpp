@@ -394,21 +394,21 @@ ASYNC_TEST("admin provider picker reports the roster, catalog counts, and the sa
   EXPECT_EQ(response.status(), 200); EXPECT_EQ(response.headers().get("cache-control"), "no-store"); AWAIT(body, response.json());
   json::array rows{
     json::object{{"id", "codex"}, {"model_count", 1}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
-    json::object{{"id", "claude_code"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}},
+    json::object{{"id", "claude_code"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}},
     json::object{{"id", "gemini"}, {"label", "Google Antigravity (Gemini)"},
       {"detail", "Gemini 4 Neon and Gemini 3.8 Flash with Codex tool execution through the Antigravity subscription."},
       {"model_count", 0}, {"status", "unavailable"}, {"configured", false},
-      {"setup_status", "disabled"}, {"selectable", true}, {"endpoints", json::array{}}},
-    json::object{{"id", "surplus"}, {"model_count", 2}, {"status", "available"}, {"configured", true}},
-    json::object{{"id", "openlux"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}},
-    json::object{{"id", "deepseek"}, {"model_count", 1}, {"status", "available"}, {"configured", true}},
-    json::object{{"id", "cerebras"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}},
-    json::object{{"id", "lithos"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}}
+      {"setup_status", "disabled"}, {"selectable", true}, {"endpoints", json::array{}}, {"subscriptions", json::array{}}},
+    json::object{{"id", "surplus"}, {"model_count", 2}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
+    json::object{{"id", "openlux"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}},
+    json::object{{"id", "deepseek"}, {"model_count", 1}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
+    json::object{{"id", "cerebras"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}},
+    json::object{{"id", "lithos"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}}
   };
   const bool routerReady = uos::provider::openrouter::readOpenRouterApiKey().has_value(), gatewayReady = uos::deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
-  rows.push_back(json::object{{"id", "openrouter"}, {"model_count", 0}, {"status", routerReady ? "available" : "unavailable"}, {"configured", routerReady}});
-  rows.push_back(json::object{{"id", "venice"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}});
-  rows.push_back(json::object{{"id", std::string(presentation::GATEWAY_PROVIDER_ID)}, {"model_count", 0}, {"status", gatewayReady ? "available" : "unavailable"}, {"configured", gatewayReady}});
+  rows.push_back(json::object{{"id", "openrouter"}, {"model_count", 0}, {"status", routerReady ? "available" : "unavailable"}, {"configured", routerReady}, {"subscriptions", json::array{}}});
+  rows.push_back(json::object{{"id", "venice"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}});
+  rows.push_back(json::object{{"id", std::string(presentation::GATEWAY_PROVIDER_ID)}, {"model_count", 0}, {"status", gatewayReady ? "available" : "unavailable"}, {"configured", gatewayReady}, {"subscriptions", json::array{}}});
   json::array expected;
   for (const auto& row : rows) {
     const auto id = std::string(*rt::getString(row, "id"));
@@ -519,10 +519,12 @@ ASYNC_TEST("admin provider picker lists each configured Codex subscription under
   const std::string firstAccount = "account-one", secondAccount = "account-two";
   AWAIT(firstHash, sel::codexSubscriptionHash(firstAccount)); AWAIT(secondHash, sel::codexSubscriptionHash(secondAccount));
   EXPECT_JSON(codex->at("subscriptions"), (json::array{
-    json::object{{"id", sel::codexSubscriptionSelectionId(firstHash)}, {"label", "first@example.com"}, {"slot", 1}},
-    json::object{{"id", sel::codexSubscriptionSelectionId(secondHash)}, {"label", "Codex account 2"}, {"slot", 2}}}), "opaque subscription roster");
+    json::object{{"id", sel::codexSubscriptionSelectionId(firstHash)}, {"label", "Codex account 1"}, {"state", "active"}, {"active", true}, {"slot", 1}},
+    json::object{{"id", sel::codexSubscriptionSelectionId(secondHash)}, {"label", "Codex account 2"}, {"state", "standby"}, {"active", false}, {"slot", 2}}}), "opaque subscription roster");
   for (const auto& provider : providers) {
-    EXPECT(!rt::get(provider, "subscriptions") || rt::getString(provider, "id") == "codex");
+    const auto* subscriptions = rt::getArray(provider, "subscriptions");
+    EXPECT(subscriptions != nullptr);
+    EXPECT(rt::getString(provider, "id") != "codex" || (subscriptions != nullptr && subscriptions->size() == 2u));
     EXPECT(!rt::includes(rt::jsonStringify(provider), "account-one"));
   }
   const auto secondId = std::string(*rt::getString(codex->at("subscriptions").as_array()[1], "id"));
