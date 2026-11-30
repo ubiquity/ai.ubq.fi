@@ -98,14 +98,28 @@ namespace {
   };
 }
 
-TEST("Gemini advertises every supported Neon and Flash tier with its exact upstream level") {
-  EXPECT_EQ(gemini::GEMINI_MODELS.size(), std::size_t(7));
+TEST("Gemini exposes one model per family with selectable reasoning levels") {
+  EXPECT_EQ(gemini::GEMINI_MODELS.size(), std::size_t(2));
   for (const auto& definition : gemini::GEMINI_MODELS) {
-    EXPECT_EQ(gemini::geminiUpstreamModelFor(definition.id), std::optional<std::string>(definition.id));
-    EXPECT(!definition.thinking_level.empty());
+    EXPECT(!definition.levels.empty());
+    EXPECT(gemini::geminiReasoningLevel(definition, definition.default_level) != nullptr);
+    EXPECT_EQ(gemini::geminiUpstreamModelFor(definition.id),
+      std::optional<std::string>(std::string(definition.id) + "-" + std::string(definition.default_level)));
   }
-  EXPECT(!gemini::geminiUpstreamModelFor("gemini-4-neon"));
-  EXPECT(!gemini::geminiUpstreamModelFor("gemini-2.5-pro"));
+  const auto high = gemini::geminiResolve("gemini-4-neon", "high");
+  ASSERT(high.has_value());
+  EXPECT_EQ(high->level, "high");
+  const auto xhigh = gemini::geminiResolve("gemini-4-neon", "xhigh");
+  ASSERT(xhigh.has_value());
+  EXPECT_EQ(xhigh->level, "xhigh");
+  // Legacy tier ids still resolve, and unavailable levels clamp to the family default.
+  const auto legacy = gemini::geminiResolve("gemini-3.8-flash-low", "");
+  ASSERT(legacy.has_value());
+  EXPECT_EQ(legacy->level, "low");
+  const auto clamped = gemini::geminiResolve("gemini-3.8-flash", "xhigh");
+  ASSERT(clamped.has_value());
+  EXPECT_EQ(clamped->level, "medium");
+  EXPECT(!gemini::isGeminiModel("gemini-2.5-pro"));
 }
 
 TEST("Gemini requires the exact operator opt-in and an owner-private credential") {
@@ -138,7 +152,7 @@ TEST("Gemini strips JSON Schema keywords the endpoint rejects and keeps declared
     turn.text = "ok";
     return rt::fulfilledTask(turn);
   };
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"},
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"},
     {"tools", json::array{json::object{{"type", "function"}, {"name", "exec_command"},
       {"parameters", json::object{{"$schema", "https://json-schema.org/draft/2020-12/schema"}, {"type", "object"},
         {"properties", json::object{{"cmd", json::object{{"type", "string"}}}}}, {"required", json::array{"cmd"}},
@@ -147,7 +161,7 @@ TEST("Gemini strips JSON Schema keywords the endpoint rejects and keeps declared
   rt::Loop loop;
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
   rt::blockOn(loop, [&]() -> rt::Task<void> {
-    AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, options));
+    AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, options));
     EXPECT_EQ(response.status(), 200);
     co_return;
   }());
@@ -219,8 +233,8 @@ ASYNC_TEST("Gemini Responses returns the upstream text and reported usage") {
       return rt::fulfilledTask(turn);
     }};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "Reply exactly GEMINI_DIRECT_OK."}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", &context, options));
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "Reply exactly GEMINI_DIRECT_OK."}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", &context, options));
   EXPECT_EQ(response.status(), 200);
   EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("gemini"));
   EXPECT_EQ(response.headers().get("x-uos-provider-request-id"), std::optional<std::string>("upstream-response"));
@@ -241,8 +255,8 @@ ASYNC_TEST("Gemini Responses streams typed Responses events") {
       return rt::fulfilledTask(turn);
     }};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-4-neon-medium"}, {"input", "stream"}, {"stream", true}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-medium", nullptr, options));
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "stream"}, {"stream", true}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, options));
   EXPECT_EQ(response.status(), 200);
   AWAIT(body, response.text());
   EXPECT(body.find("response.output_text.delta") != std::string::npos);
@@ -268,8 +282,8 @@ ASYNC_TEST("Gemini returns a native tool call and replays it with the recorded s
     {"parameters", json::object{{"type", "object"}, {"properties", json::object{{"cmd", json::object{{"type", "string"}}}}}, {"required", json::array{"cmd"}}}}}};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
   gemini::GeminiHandlerOptions options{.runner = runner, .refreshQuota = false};
-  const json::object firstRaw{{"model", "gemini-4-neon-high"}, {"input", "Run the fixture tool."}, {"tools", tools}};
-  AWAIT(first, gemini::handleGeminiResponses(request, firstRaw, "gemini-4-neon-high", nullptr, options));
+  const json::object firstRaw{{"model", "gemini-4-neon"}, {"input", "Run the fixture tool."}, {"tools", tools}};
+  AWAIT(first, gemini::handleGeminiResponses(request, firstRaw, "gemini-4-neon", nullptr, options));
   EXPECT_EQ(first.status(), 200);
   AWAIT(firstBody, first.json());
   const auto* output = rt::getArray(firstBody, "output");
@@ -282,11 +296,11 @@ ASYNC_TEST("Gemini returns a native tool call and replays it with the recorded s
   EXPECT_EQ(rt::getString(*call, "thoughtSignature"), "signature-abc");
   const auto callId = rt::getString(*call, "call_id").value_or("");
   ASSERT(!callId.empty());
-  const json::object secondRaw{{"model", "gemini-4-neon-high"}, {"tools", tools}, {"input", json::array{
+  const json::object secondRaw{{"model", "gemini-4-neon"}, {"tools", tools}, {"input", json::array{
     json::object{{"type", "message"}, {"role", "user"}, {"content", json::array{json::object{{"type", "input_text"}, {"text", "Run the fixture tool."}}}}},
     json::object{{"type", "function_call"}, {"call_id", callId}, {"name", "exec_command"}, {"arguments", R"({"cmd":"printf TOOL_OK"})"}},
     json::object{{"type", "function_call_output"}, {"call_id", callId}, {"output", "TOOL_OK"}}}}};
-  AWAIT(second, gemini::handleGeminiResponses(request, secondRaw, "gemini-4-neon-high", nullptr, options));
+  AWAIT(second, gemini::handleGeminiResponses(request, secondRaw, "gemini-4-neon", nullptr, options));
   EXPECT_EQ(second.status(), 200);
   AWAIT(secondBody, second.json());
   EXPECT(rt::jsonStringify(secondBody).find("TOOL_DONE") != std::string::npos);
@@ -318,11 +332,11 @@ ASYNC_TEST("Gemini replays a signature-less client call with the documented plac
     }};
   const json::array tools{json::object{{"type", "function"}, {"name", "exec_command"}, {"parameters", json::object{{"type", "object"}}}}};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"tools", tools}, {"input", json::array{
+  const json::object raw{{"model", "gemini-4-neon"}, {"tools", tools}, {"input", json::array{
     json::object{{"type", "message"}, {"role", "user"}, {"content", json::array{json::object{{"type", "input_text"}, {"text", "run"}}}}},
     json::object{{"type", "function_call"}, {"call_id", "call_1"}, {"name", "exec_command"}, {"arguments", R"({"cmd":"true"})"}},
     json::object{{"type", "function_call_output"}, {"call_id", "call_1"}, {"output", "done"}}}}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, options));
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, options));
   EXPECT_EQ(response.status(), 200);
   ASSERT(captured.has_value());
   const auto* contents = rt::getArray(captured->request, "contents");
@@ -341,9 +355,9 @@ ASYNC_TEST("Gemini Chat Completions streams the provider answer and usage") {
       return rt::fulfilledTask(turn);
     }};
   const rt::Request request("https://ai.ubq.fi/v1/chat/completions", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"messages", json::array{json::object{{"role", "user"}, {"content", "hi"}}}},
+  const json::object raw{{"model", "gemini-3.8-flash"}, {"messages", json::array{json::object{{"role", "user"}, {"content", "hi"}}}},
     {"stream", true}, {"stream_options", json::object{{"include_usage", true}}}};
-  AWAIT(response, gemini::handleGeminiChatCompletions(request, raw, "gemini-3.8-flash-low", nullptr, options));
+  AWAIT(response, gemini::handleGeminiChatCompletions(request, raw, "gemini-3.8-flash", nullptr, options));
   EXPECT_EQ(response.status(), 200);
   AWAIT(body, response.text());
   EXPECT(body.find("CHAT_DIRECT_OK") != std::string::npos);
@@ -355,11 +369,11 @@ ASYNC_TEST("Gemini maps prohibited and rate-limited upstream failures") {
   const CredentialFixture fixture;
   rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
   const rt::GlobalFetchOverride limited(rt::Fetch([](rt::RequestInfo, rt::RequestInit) -> rt::Task<rt::Response> {
     co_return rt::Response::json(json::object{{"error", json::object{{"message", "Resource exhausted"}}}}, {.status = 429});
   }));
-  AWAIT(limitedResponse, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
+  AWAIT(limitedResponse, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(limitedResponse.status(), 429);
   AWAIT(limitedBody, limitedResponse.json());
   EXPECT_EQ(rt::getString(*rt::get(limitedBody, "error"), "code"), "gemini_rate_limited");
@@ -384,8 +398,8 @@ ASYNC_TEST("Gemini refreshes an expired credential and writes the token back") {
     co_return sse(textStream("REFRESHED_OK", "refreshed-response"));
   }));
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 200);
   AWAIT(body, response.json());
   EXPECT(rt::jsonStringify(body).find("REFRESHED_OK") != std::string::npos);
@@ -413,8 +427,8 @@ ASYNC_TEST("Gemini retries once with a renewed credential after an upstream 401"
     co_return sse(textStream("RETRIED_OK", "retried-response"));
   }));
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 200);
   AWAIT(body, response.json());
   EXPECT(rt::jsonStringify(body).find("RETRIED_OK") != std::string::npos);
@@ -426,8 +440,8 @@ ASYNC_TEST("Gemini maps an already-cancelled request to 499") {
   const rt::AbortController controller;
   controller.abort();
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST", .signal = controller.signal()});
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 499);
 }
 
@@ -435,8 +449,8 @@ ASYNC_TEST("Gemini fails closed without the operator opt-in") {
   const CredentialFixture fixture;
   rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 503);
   AWAIT(body, response.json());
   EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "gemini_disabled");
@@ -450,4 +464,35 @@ ASYNC_TEST("Gemini rejects an unknown model before dispatching") {
   EXPECT_EQ(response.status(), 400);
   AWAIT(body, response.json());
   EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "gemini_model_unknown");
+}
+
+ASYNC_TEST("Gemini selects the upstream tier from the requested reasoning effort") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  std::vector<gemini::GeminiTurnOptions> calls;
+  gemini::GeminiRunner runner = [&calls](const gemini::GeminiTurnOptions& options) {
+    calls.push_back(options);
+    gemini::GeminiTurn turn;
+    turn.text = "ok";
+    return rt::fulfilledTask(turn);
+  };
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  gemini::GeminiHandlerOptions options{.runner = runner, .refreshQuota = false};
+  const json::object responses{{"model", "gemini-4-neon"}, {"input", "hi"},
+    {"reasoning", json::object{{"effort", "xhigh"}}}};
+  AWAIT(first, gemini::handleGeminiResponses(request, responses, "gemini-4-neon", nullptr, options));
+  EXPECT_EQ(first.status(), 200);
+  ASSERT(calls.size() == 1);
+  EXPECT_EQ(calls[0].model, "gemini-4-neon-xhigh");
+  const auto* config = rt::getObject(calls[0].request, "generationConfig");
+  ASSERT(config);
+  const auto* thinking = rt::getObject(*config, "thinkingConfig");
+  ASSERT(thinking);
+  EXPECT_EQ(rt::getString(*thinking, "thinkingLevel"), "XHIGH");
+
+  const json::object chat{{"model", "gemini-3.8-flash"}, {"messages", json::array{json::object{{"role", "user"}, {"content", "hi"}}}},
+    {"reasoning_effort", "high"}};
+  AWAIT(second, gemini::handleGeminiChatCompletions(request, chat, "gemini-3.8-flash", nullptr, options));
+  EXPECT_EQ(second.status(), 200);
+  ASSERT(calls.size() == 2);
+  EXPECT_EQ(calls[1].model, "gemini-3.8-flash-high");
 }

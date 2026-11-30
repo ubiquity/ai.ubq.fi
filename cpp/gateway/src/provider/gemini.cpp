@@ -5,6 +5,7 @@
 
 #include "uos/admin/gemini_quota.hpp"
 #include "uos/api_key_policy.hpp"
+#include "uos/defaults.hpp"
 #include "uos/deepseek/responses_payload.hpp"
 #include "uos/deepseek/responses_stream.hpp"
 #include "uos/http.hpp"
@@ -751,12 +752,36 @@ namespace uos::provider::gemini {
 
   void setGeminiRunnerForTest(GeminiRunner runner) { testRunner() = std::move(runner); }
 
-  std::optional<std::string> geminiUpstreamModelFor(std::string_view model) {
+  std::optional<GeminiSelection> geminiResolve(std::string_view model, std::string_view level) {
     const std::string trimmed = rt::trim(model);
-    return geminiModelDefinition(trimmed) ? std::optional<std::string>(std::move(trimmed)) : std::nullopt;
+    for (const auto& definition : GEMINI_MODELS) {
+      std::string resolved;
+      const std::string base(definition.id);
+      if (trimmed == base) {
+        resolved = rt::trim(level);
+      } else if (trimmed.rfind(base + "-", 0) == 0) {
+        // Legacy tier-specific ids stay resolvable while clients migrate.
+        resolved = rt::slice(trimmed, base.size() + 1, trimmed.size());
+      } else {
+        continue;
+      }
+      if (resolved.empty()) resolved = std::string(definition.default_level);
+      if (geminiReasoningLevel(definition, resolved)) return GeminiSelection{&definition, std::move(resolved)};
+      if (resolved == "none" || resolved == "minimal") return GeminiSelection{&definition, "low"};
+      if (resolved == "max" || resolved == "ultra")
+        return GeminiSelection{&definition, std::string(definition.levels.back().id)};
+      return GeminiSelection{&definition, std::string(definition.default_level)};
+    }
+    return std::nullopt;
   }
 
-  bool isGeminiModel(std::string_view model) { return geminiUpstreamModelFor(model).has_value(); }
+  std::optional<std::string> geminiUpstreamModelFor(std::string_view model) {
+    const auto selection = geminiResolve(model, "");
+    if (!selection) return std::nullopt;
+    return std::string(selection->model->id) + "-" + selection->level;
+  }
+
+  bool isGeminiModel(std::string_view model) { return geminiResolve(model, "").has_value(); }
 
   namespace {
     std::string normalizedId(std::string_view raw, std::string_view prefix) {
@@ -856,8 +881,8 @@ namespace uos::provider::gemini {
     };
 
     json::object buildRequest(const json::array& contents, const json::array& declarations,
-      const GeminiModelDefinition& definition, const std::optional<std::string>& schema, const std::optional<std::string>& instructions,
-      std::optional<double> maxOutputTokens) {
+      const GeminiModelDefinition& definition, std::string_view wireLevel, const std::optional<std::string>& schema,
+      const std::optional<std::string>& instructions, std::optional<double> maxOutputTokens) {
       json::array instructionParts;
       instructionParts.push_back(json::object{{"text", std::string(MODEL_INSTRUCTIONS)}});
       if (instructions && !rt::trim(*instructions).empty()) instructionParts.push_back(json::object{{"text", *instructions}});
@@ -867,7 +892,7 @@ namespace uos::provider::gemini {
       if (!declarations.empty()) request["tools"] = json::array{json::object{{"functionDeclarations", declarations}}};
       json::object config;
       config["maxOutputTokens"] = rt::makeNumber(rt::Math::min(maxOutputTokens.value_or(definition.max_output_tokens), definition.max_output_tokens));
-      config["thinkingConfig"] = json::object{{"includeThoughts", true}, {"thinkingLevel", definition.thinking_level}};
+      config["thinkingConfig"] = json::object{{"includeThoughts", true}, {"thinkingLevel", wireLevel}};
       if (schema) {
         config["responseMimeType"] = "application/json";
         config["responseSchema"] = rt::jsonParse(*schema);
@@ -876,18 +901,30 @@ namespace uos::provider::gemini {
       return request;
     }
 
-    Prepared prepareCommon(const json::object& rawRecord, const GeminiModelDefinition& definition, bool responses) {
+    std::optional<std::string> requestedReasoningLevel(const json::object& rawRecord, bool responses) {
+      const json::value* value = nullptr;
+      if (responses) {
+        if (const auto* reasoning = rt::getObject(rawRecord, "reasoning")) value = rt::get(*reasoning, "effort");
+      } else {
+        value = rt::get(rawRecord, "reasoning_effort");
+      }
+      if (!value) return std::nullopt;
+      const auto normalized = defaults::normalizeReasoningEffort(*value);
+      return normalized ? std::optional<std::string>(*normalized) : std::nullopt;
+    }
+
+    Prepared prepareCommon(const json::object& rawRecord, const GeminiSelection& selection, bool responses) {
       const auto parsedStream = request_policy::parseStreamField(rt::get(rawRecord, "stream"));
       if (const auto* failure = std::get_if<request_policy::ParseFieldNotOk>(&parsedStream))
         throw GeminiError(400, "gemini_invalid_stream", failure->message);
       Prepared prepared{};
-      prepared.model = std::string(definition.id);
+      prepared.model = std::string(selection.model->id) + "-" + selection.level;
       prepared.stream = std::get<request_policy::ParseStreamFieldOk>(parsedStream).value;
       const auto streamOptions = request_policy::parseChatStreamOptions(rt::get(rawRecord, "stream_options"));
       if (const auto* failure = std::get_if<request_policy::ParseFieldNotOk>(&streamOptions))
         throw GeminiError(400, "gemini_invalid_stream_options", failure->message);
       prepared.includeUsage = responses || std::get<request_policy::ParseChatStreamOptionsOk>(streamOptions).includeUsage;
-      prepared.reasoning = std::string(definition.reasoning_effort);
+      prepared.reasoning = selection.level;
       return prepared;
     }
   }  // namespace
@@ -978,8 +1015,9 @@ namespace uos::provider::gemini {
       tel::recordStreamTerminalType(usageContext, "cancelled");
       co_return http::openaiError(499, "Request was cancelled.", "request_cancelled", {.type = "server_error", .param = std::optional<std::string>{}});
     }
-    const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
-    if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
+    const auto selection = geminiResolve(modelRaw, requestedReasoningLevel(rawRecord, false).value_or(""));
+    if (!selection)
+      co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
     if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
     std::optional<GeminiTurn> turn;
     rt::Reason failure;
@@ -988,14 +1026,15 @@ namespace uos::provider::gemini {
     bool includeUsage = false;
     std::string reasoning;
     try {
-      auto prepared = prepareCommon(rawRecord, *definition, false);
+      auto prepared = prepareCommon(rawRecord, *selection, false);
       streamRequested = prepared.stream;
       includeUsage = prepared.includeUsage;
       reasoning = prepared.reasoning;
       const auto parts = projectChat(rawRecord);
       const auto declarations = declarationsFor(rawRecord);
       const auto schema = jsonSchemaForChat(rawRecord);
-      prepared.request = buildRequest(parts.contents, declarations, *definition, schema, parts.instructions,
+      const auto* level = geminiReasoningLevel(*selection->model, selection->level);
+      prepared.request = buildRequest(parts.contents, declarations, *selection->model, level->wire, schema, parts.instructions,
         rt::getNumber(rt::get(rawRecord, "max_completion_tokens")));
       if (usageContext && usageContext->responseTelemetry) {
         usageContext->responseTelemetry->provider = "gemini";
@@ -1064,8 +1103,9 @@ namespace uos::provider::gemini {
       tel::recordStreamTerminalType(usageContext, "cancelled");
       co_return http::openaiError(499, "Request was cancelled.", "request_cancelled", {.type = "server_error", .param = std::optional<std::string>{}});
     }
-    const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
-    if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
+    const auto selection = geminiResolve(modelRaw, requestedReasoningLevel(rawRecord, true).value_or(""));
+    if (!selection)
+      co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
     if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
     std::optional<GeminiTurn> turn;
     rt::Reason failure;
@@ -1073,7 +1113,7 @@ namespace uos::provider::gemini {
     bool streamRequested = false;
     std::string reasoning;
     try {
-      auto prepared = prepareCommon(rawRecord, *definition, true);
+      auto prepared = prepareCommon(rawRecord, *selection, true);
       streamRequested = prepared.stream;
       reasoning = prepared.reasoning;
       const auto input = ::uos::responses_request::normalizeResponsesInput(rt::get(rawRecord, "input"));
@@ -1082,7 +1122,8 @@ namespace uos::provider::gemini {
         std::get<::uos::responses_request::ResponsesStepOk<std::vector<::uos::types::ResponseInputItem>>>(input).value);
       const auto declarations = declarationsFor(rawRecord);
       const auto schema = jsonSchemaForResponses(rawRecord);
-      prepared.request = buildRequest(parts.contents, declarations, *definition, schema, parts.instructions,
+      const auto* level = geminiReasoningLevel(*selection->model, selection->level);
+      prepared.request = buildRequest(parts.contents, declarations, *selection->model, level->wire, schema, parts.instructions,
         rt::getNumber(rt::get(rawRecord, "max_output_tokens")));
       if (usageContext && usageContext->responseTelemetry) {
         usageContext->responseTelemetry->provider = "gemini";

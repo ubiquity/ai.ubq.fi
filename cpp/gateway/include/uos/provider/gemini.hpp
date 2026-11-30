@@ -16,29 +16,38 @@
 
 #include <array>
 #include <functional>
+#include <span>
 #include <optional>
 #include <string>
 #include <string_view>
 #include <vector>
 
 namespace uos::provider::gemini {
+  struct GeminiReasoningLevel {
+    std::string_view id;
+    std::string_view wire;
+  };
+
+  inline constexpr std::array<GeminiReasoningLevel, 4> GEMINI_NEON_LEVELS{{
+    {"low", "LOW"}, {"medium", "MEDIUM"}, {"high", "HIGH"}, {"xhigh", "XHIGH"},
+  }};
+  inline constexpr std::array<GeminiReasoningLevel, 3> GEMINI_FLASH_LEVELS{{
+    {"low", "LOW"}, {"medium", "MEDIUM"}, {"high", "HIGH"},
+  }};
+
   struct GeminiModelDefinition {
     std::string_view id;
     std::string_view display_name;
-    std::string_view reasoning_effort;
-    std::string_view thinking_level;
     double context_window_tokens;
     double max_output_tokens;
+    std::string_view default_level;
+    std::span<const GeminiReasoningLevel> levels;
   };
 
-  inline constexpr std::array<GeminiModelDefinition, 7> GEMINI_MODELS{{
-    {"gemini-4-neon-low", "Gemini 4 Neon (Low)", "low", "LOW", 524'288, 262'144},
-    {"gemini-4-neon-medium", "Gemini 4 Neon (Medium)", "medium", "MEDIUM", 524'288, 262'144},
-    {"gemini-4-neon-high", "Gemini 4 Neon (High)", "high", "HIGH", 524'288, 262'144},
-    {"gemini-4-neon-xhigh", "Gemini 4 Neon (XHigh)", "xhigh", "XHIGH", 524'288, 262'144},
-    {"gemini-3.8-flash-high", "Gemini 3.8 Flash (High)", "high", "HIGH", 1'048'576, 65'536},
-    {"gemini-3.8-flash-medium", "Gemini 3.8 Flash (Medium)", "medium", "MEDIUM", 1'048'576, 65'536},
-    {"gemini-3.8-flash-low", "Gemini 3.8 Flash (Low)", "low", "LOW", 1'048'576, 65'536},
+  // One client model per family; the reasoning level selects the upstream tier.
+  inline constexpr std::array<GeminiModelDefinition, 2> GEMINI_MODELS{{
+    {"gemini-4-neon", "Gemini 4 Neon", 524'288, 262'144, "medium", GEMINI_NEON_LEVELS},
+    {"gemini-3.8-flash", "Gemini 3.8 Flash", 1'048'576, 65'536, "medium", GEMINI_FLASH_LEVELS},
   }};
   inline constexpr std::string_view GEMINI_PROVIDER_ID = "gemini";
   inline constexpr std::string_view GEMINI_OPT_IN_ENV = "UOS_GATEWAY_ENABLE_ANTIGRAVITY";
@@ -61,6 +70,19 @@ namespace uos::provider::gemini {
     return nullptr;
   }
 
+  inline const GeminiReasoningLevel* geminiReasoningLevel(const GeminiModelDefinition& model, std::string_view level) {
+    for (const auto& candidate : model.levels) if (candidate.id == level) return &candidate;
+    return nullptr;
+  }
+
+  struct GeminiSelection {
+    const GeminiModelDefinition* model;
+    std::string level;
+  };
+
+  /** Resolves a requested model id and reasoning label to one upstream tier. */
+  std::optional<GeminiSelection> geminiResolve(std::string_view model, std::string_view level);
+  /** Legacy alias retained for routing: resolves with the family default level. */
   std::optional<std::string> geminiUpstreamModelFor(std::string_view model);
   bool isGeminiModel(std::string_view model);
   inline bool geminiOperatorOptIn() { return !upstream_auth::followerMode() && rt::env::get(GEMINI_OPT_IN_ENV) == "1"; }
