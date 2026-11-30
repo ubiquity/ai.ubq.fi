@@ -13,6 +13,7 @@
 #include "uos/rt/nullable.hpp"
 #include "uos/rt/prelude.hpp"
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <string>
@@ -29,6 +30,8 @@ namespace uos::provider::claude_code_accounts {
     std::string evidence_generation;
     claude_code_credentials::ClaudeCodeResolvedCredential credential;
     std::optional<claude_code_credentials::ClaudeCodeWorkspaceState> workspace;  // ... | null
+    /** Operator pause. A disabled account never serves and never holds the active pointer. */
+    bool disabled = false;
     friend bool operator==(const ClaudeCodeAccountBinding&, const ClaudeCodeAccountBinding&) = default;
   };
 
@@ -38,6 +41,10 @@ namespace uos::provider::claude_code_accounts {
     std::optional<std::string> active_account_id;  // string | null
     std::string active_reason;
     double updated_at_ms;
+    /** Monotonic fencing counter, incremented whenever active_account_id changes. */
+    std::uint64_t active_generation = 0;
+    /** Standardized transition reason; empty for records written before the field existed. */
+    std::string active_transition_reason;
     friend bool operator==(const ClaudeCodeAccountStore&, const ClaudeCodeAccountStore&) = default;
   };
 
@@ -90,6 +97,8 @@ namespace uos::provider::claude_code_accounts {
     rt::Nullable<claude_code_credentials::ClaudeCodeWorkspaceState> workspace{};
     std::optional<bool> activate{};
     std::optional<ClaudeCodeAccountBinding> expected{};
+    /** Omitted preserves the existing disabled state; a new account defaults to enabled. */
+    std::optional<bool> disabled{};
   };
 
   // Throws the TS's Error messages ("Claude account was not found", "Claude account changed before
@@ -106,6 +115,13 @@ namespace uos::provider::claude_code_accounts {
   // the TS).
   rt::Task<bool> removeClaudeCodeAccount(std::shared_ptr<rt::Kv> kv);
   rt::Task<bool> removeClaudeCodeAccount(std::shared_ptr<rt::Kv> kv, std::optional<std::string> accountId);
+
+  /**
+   * CAS-toggle an account's operator pause. Disabling the active account promotes
+   * the first remaining enabled account, or clears the active pointer when none
+   * remain. Returns false only when the account does not exist.
+   */
+  rt::Task<bool> setClaudeCodeAccountDisabled(std::shared_ptr<rt::Kv> kv, std::string accountId, bool disabled);
 
   // ---- JSON conversions of the stored roster records (members in declaration order) --------
   void tag_invoke(const json::value_from_tag&, json::value& out, const ClaudeCodeAccountBinding& value);
