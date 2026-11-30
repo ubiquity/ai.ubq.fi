@@ -162,14 +162,29 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
       markProvidersUnavailable();
       return;
     }
-    const selectedProviderIds = Array.isArray(selection?.data?.selection?.provider_ids)
+    const rawSelectedProviderIds = Array.isArray(selection?.data?.selection?.provider_ids)
       ? selection.data.selection.provider_ids
           .filter((id) => typeof id === "string" && id.trim().length > 0)
           .map((id) => id.trim())
       : [];
+    const liveProviderIds = new Set(entries.map((entry) => entry.id).filter((id) => typeof id === "string"));
+    const liveSubscriptionIds = new Set(
+      entries.flatMap((entry) =>
+        Array.isArray(entry?.subscriptions)
+          ? entry.subscriptions.map((subscription) => subscription?.id).filter((id) => typeof id === "string")
+          : []
+      )
+    );
+    // A saved account id that is not in the live roster is not a routing
+    // selection: the account list owns its neutral "removed account" reference.
+    const selectedProviderIds = rawSelectedProviderIds.filter(
+      (id) => liveProviderIds.has(id) || liveSubscriptionIds.has(id)
+    );
     // An empty (including blank-only) selection is deliberately no filter:
     // every provider remains routable, just as it does on the inference path.
-    const filterActive = selection?.data?.filter_active === true && selectedProviderIds.length > 0;
+    // The raw list decides whether a filter exists, while only live ids can
+    // make any provider's badge say "Routing selected".
+    const filterActive = selection?.data?.filter_active === true && rawSelectedProviderIds.length > 0;
     const rows = entries.map((entry) => {
       const health =
         typeof entry?.health_key === "string" && entry.health_key ? healthSnapshot?.[entry.health_key] : null;
@@ -177,10 +192,15 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
       if (health) configured = health.configured !== false;
       else if (healthUnavailable) configured = entry.configured !== false;
       const state = health ? (typeof health.state === "string" ? health.state : health.health?.state) : null;
+      const liveEntrySubscriptionIds = new Set(
+        Array.isArray(entry?.subscriptions)
+          ? entry.subscriptions.map((subscription) => subscription?.id).filter((id) => typeof id === "string")
+          : []
+      );
       const routingEnabled =
         !filterActive ||
         selectedProviderIds.includes(entry.id) ||
-        (entry.id === "codex" && selectedProviderIds.some((id) => id.startsWith("codex:")));
+        [...liveEntrySubscriptionIds].some((id) => selectedProviderIds.includes(id));
       const row = document.createElement("div");
       row.dataset.providerEntry = "";
       row.dataset.providerId = entry.id;

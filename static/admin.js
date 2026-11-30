@@ -24,7 +24,7 @@ import { createAdminSnapshotCache } from "./admin-cache.js?v=admin-indexeddb-cac
 import { bindForegroundRefresh } from "./foreground-refresh.js";
 import { setReasoningPlaceholder, updateReasoningSelectForModel } from "./reasoning-select.js";
 import { toast } from "./toast.js?v=passport-design-20260922";
-import { createSupervisorView } from "./admin-supervisor.js?v=20261001-supervisor-v4";
+import { createSupervisorView } from "./admin-supervisor.js?v=unified-subscriptions-20261130";
 const STORAGE_KEYS = {
   rememberToken: AUTH_STORAGE_KEYS.rememberToken,
   token: AUTH_STORAGE_KEYS.token,
@@ -280,21 +280,9 @@ const geminiQuotaBuckets = mustGet("gemini-quota-buckets");
 const geminiQuotaStatus = mustGet("gemini-quota-status");
 const geminiQuotaRefresh = mustGet("gemini-quota-refresh");
 const providerCapacityLedger = mustGet("provider-capacity-ledger");
-const claudeSubscriptionControls = mustGet("claude-subscription-controls");
-const claudeCredentialSummary = mustGet("claude-credential-summary");
-const claudeCredentialInput = mustGet("claude-credential-input");
-const claudeWorkspaceInput = mustGet("claude-workspace-input");
-const claudeCredentialSave = mustGet("claude-credential-save");
-const claudeWorkspaceSave = mustGet("claude-workspace-save");
-const claudeCredentialClear = mustGet("claude-credential-clear");
-const claudeQuotaClear = mustGet("claude-quota-clear");
-const claudeSubscriptionStatus = mustGet("claude-subscription-status");
-const claudeAccountSelect = mustGet("claude-account-select");
-const claudeAccountActivate = mustGet("claude-account-activate");
-const claudeAccountLabel = mustGet("claude-account-label");
-const claudeAccessInput = mustGet("claude-access-input");
-const claudeAccessSource = mustGet("claude-access-source");
-const claudeAccessSave = mustGet("claude-access-save");
+const subscriptionManagement = mustGet("subscription-management");
+const accessSubscriptions = mustGet("access-subscriptions");
+const accessSubscriptionsUpdated = mustGet("access-subscriptions-updated");
 
 let currentKeyView = "active";
 let currentAdminView = "loading";
@@ -357,11 +345,6 @@ const accessApiKeys = mustGet("access-api-keys");
 const accessGithubRepos = mustGet("access-github-repos");
 const accessGithubQueue = mustGet("access-github-queue");
 const accessKernelPubkeys = mustGet("access-kernel-pubkeys");
-const accessUpstreamSource = mustGet("access-upstream-source");
-const accessUpstreamExpiry = mustGet("access-upstream-expiry");
-const accessClaudeSource = mustGet("access-claude-source");
-const accessClaudeHealth = mustGet("access-claude-health");
-const accessClaudeWorkspace = mustGet("access-claude-workspace");
 
 const defaultsModelSelect = mustGet("defaults-model");
 const defaultsReasoningSelect = mustGet("defaults-reasoning");
@@ -1151,6 +1134,15 @@ const renderGeminiQuotaBucket = ([id, bucket], snapshot) => {
 };
 
 const renderGeminiQuota = (snapshot) => {
+  if (latestSubscriptions && subscriptionAccounts("gemini").length === 0) {
+    geminiQuotaCard.hidden = true;
+    geminiQuotaRefresh.hidden = true;
+    geminiQuotaStatus.hidden = true;
+    geminiQuotaStatus.textContent = "";
+    geminiQuotaDetails.textContent = "";
+    geminiQuotaBuckets.replaceChildren();
+    return;
+  }
   const observed = snapshot?.status === "observed";
   const buckets = observed ? Object.entries(snapshot.quota) : [];
   const refreshSupported = snapshot?.refresh_supported === true;
@@ -1193,6 +1185,10 @@ const clearGeminiQuota = () => {
 
 const loadGeminiQuota = async (options = {}) => {
   if (geminiQuotaRequest || !adminAccessState.isAdmin || !hasAdminCredential()) return;
+  if (latestSubscriptions && subscriptionAccounts("gemini").length === 0) {
+    renderGeminiQuota(null);
+    return;
+  }
   const refresh = options.refresh === true;
   const request = new AbortController();
   geminiQuotaRequest = request;
@@ -1671,18 +1667,21 @@ const renderClaudeCapacitySource = (source) => {
   if (typeof source.account_id === "string") row.dataset.capacityAccountId = source.account_id;
   row.setAttribute("role", "listitem");
 
-  const account = (latestClaudeSubscription?.accounts ?? []).find(
-    (entry) => entry.account_id === source.account_id && entry.account_cohort_id === source.account_cohort_id
-  );
+  const account = typeof source.account_id === "string" ? subscriptionAccountById("claude_code", source.account_id) : null;
+  const legacyAccount = Array.isArray(latestClaudeAdminState?.accounts)
+    ? latestClaudeAdminState.accounts.find((entry) => entry.account_id === source.account_id)
+    : null;
   const provider = account
     ? {
         ...account,
-        enabled: latestClaudeSubscription.enabled,
-        principal_allowlist_configured: latestClaudeSubscription.principal_allowlist_configured,
+        enabled: latestClaudeAdminState?.enabled,
+        principal_allowlist_configured: latestClaudeAdminState?.principal_allowlist_configured,
+        credential: legacyAccount?.credential,
+        workspace: legacyAccount?.workspace,
       }
     : source.account_id
       ? null
-      : (latestClaudeSubscription ?? latestProviderHealth?.claude_code);
+      : (latestClaudeAdminState ?? latestProviderHealth?.claude_code);
 
   const header = document.createElement("header");
   const title = document.createElement("h3");
@@ -1727,8 +1726,25 @@ const renderClaudeCapacitySource = (source) => {
 
 const claudeCapacitySourcesForDisplay = (claude, claudeAccounts) =>
   (Array.isArray(claudeAccounts) ? claudeAccounts : [claude]).filter(
-    (source) => source && typeof source === "object" && source.source === "claude_code"
+    (source) =>
+      source &&
+      typeof source === "object" &&
+      source.source === "claude_code" &&
+      source.failure_kind !== "not_configured"
   );
+
+const codexCapacitySourcesForDisplay = (rawSources) =>
+  (Array.isArray(rawSources) ? rawSources : []).filter(
+    (source) => source && source.source === "codex" && source.failure_kind !== "not_configured"
+  );
+
+const renderCodexCapacityEmptyState = () => {
+  const empty = document.createElement("p");
+  empty.dataset.capacityEmpty = "codex";
+  empty.setAttribute("role", "listitem");
+  empty.textContent = "No Codex subscriptions configured";
+  return empty;
+};
 
 const renderProviderCapacityList = (sources, claude = null, claudeAccounts = null) => {
   const expanded = new Map(
@@ -1738,13 +1754,14 @@ const renderProviderCapacityList = (sources, claude = null, claudeAccounts = nul
     ])
   );
   providerCapacityList.replaceChildren();
-  for (const source of sources) {
-    const row = renderCodexCapacitySource(source, providerForCodexSlot(source.slot));
-    row.dataset.capacityKey = `codex:${source.slot}:${source.account_cohort_id ?? "unknown"}`;
-    providerCapacityList.appendChild(row);
+  if (!Array.isArray(sources) || sources.length === 0) providerCapacityList.append(renderCodexCapacityEmptyState());
+  else {
+    for (const source of sources) {
+      const row = renderCodexCapacitySource(source, providerForCodexSlot(source.slot));
+      row.dataset.capacityKey = `codex:${source.slot}:${source.account_cohort_id ?? "unknown"}`;
+      providerCapacityList.appendChild(row);
+    }
   }
-  // New servers supply every configured account. Old servers retain the single
-  // active row fallback; never append that projection a second time.
   for (const source of claudeCapacitySourcesForDisplay(claude, claudeAccounts)) {
     const row = renderClaudeCapacitySource(source);
     row.dataset.capacityKey = `claude_code:${source.account_id ?? "legacy"}`;
@@ -1755,15 +1772,6 @@ const renderProviderCapacityList = (sources, claude = null, claudeAccounts = nul
     if (details) details.open = expanded.get(row.dataset.capacityKey) === true;
   }
 };
-
-const unavailableCodexCapacitySource = (slot) => ({
-  source: "codex",
-  slot,
-  state: "unavailable",
-  source_observed_at_ms: null,
-  snapshot_at_ms: null,
-  windows: { primary: null, secondary: null },
-});
 
 const CAPACITY_CHART_SVG_NS = "http://www.w3.org/2000/svg";
 const CAPACITY_CHART_MIN_DAYS = 7;
@@ -1880,15 +1888,21 @@ const claudeHistoryAccountId = (snapshot) => {
       ? active.account_id
       : "";
   }
-  const activeId = latestClaudeSubscription?.active_account_id;
-  if (typeof activeId !== "string" || !activeId) return "";
-  const account = latestClaudeSubscription.accounts?.find((entry) => entry.account_id === activeId);
+  const claudeProvider = subscriptionProviderData("claude_code");
+  const account =
+    subscriptionAccounts("claude_code").find((entry) => entry.active === true) ??
+    subscriptionAccounts("claude_code").find((entry) => entry.account_hash === claudeProvider?.active_account_hash);
   if (!account) return "";
+  const legacyAccount = Array.isArray(latestClaudeAdminState?.accounts)
+    ? latestClaudeAdminState.accounts.find((entry) => entry.account_id === account.account_id)
+    : null;
+  if (!legacyAccount) return "";
   return !Array.isArray(snapshot?.claude_accounts) ||
     snapshot.claude_accounts.some(
-      (entry) => entry.account_id === activeId && entry.account_cohort_id === account.account_cohort_id
+      (entry) =>
+        entry.account_id === account.account_id && entry.account_cohort_id === legacyAccount.account_cohort_id
     )
-    ? activeId
+    ? account.account_id
     : "";
 };
 
@@ -2533,9 +2547,14 @@ const capacityChartInferredRateLimitResetMarkers = (history, displayWindow, down
       capacityChartDowntimeEventBetween(downtimeTimes, previous.sampled_at_ms, current.sampled_at_ms)
     )
       continue;
-    for (const slot of [1, 2]) {
-      const previousSource = previous.sources?.find((source) => source?.source === "codex" && source.slot === slot);
-      const currentSource = current.sources?.find((source) => source?.source === "codex" && source.slot === slot);
+    const previousCodexSources = (Array.isArray(previous.sources) ? previous.sources : []).filter(
+      (source) => source?.source === "codex"
+    );
+    for (const previousSource of previousCodexSources) {
+      const slot = previousSource.slot;
+      const currentSource = current.sources?.find(
+        (source) => source?.source === "codex" && source.slot === slot
+      );
       if (
         !previousSource ||
         !currentSource ||
@@ -2605,7 +2624,8 @@ const capacityChartRateLimitResetMarkers = (events, history, displayWindow, down
     const capacityGain = event?.capacity_gain_percentage_points;
     return (
       event?.provider === "openai" &&
-      (event.slot === 1 || event.slot === 2) &&
+      Number.isInteger(event.slot) &&
+      event.slot > 0 &&
       (event.window === "primary" || event.window === "secondary") &&
       typeof observedAtMs === "number" &&
       Number.isFinite(observedAtMs) &&
@@ -2652,7 +2672,8 @@ const capacityChartRateLimitResetMarkers = (events, history, displayWindow, down
     const observedAtMs = event?.observed_at_ms;
     if (
       event?.provider !== "openai" ||
-      (event.slot !== 1 && event.slot !== 2) ||
+      !Number.isInteger(event.slot) ||
+      event.slot <= 0 ||
       (event.window !== "primary" && event.window !== "secondary") ||
       typeof observedAtMs !== "number" ||
       !Number.isFinite(observedAtMs) ||
@@ -3497,10 +3518,7 @@ const renderProviderCapacityLedger = (snapshot) => {
 
 const renderProviderCapacity = (snapshot, fiveXxBuckets = []) => {
   const rawSources = Array.isArray(snapshot?.sources) ? snapshot.sources : [];
-  const sourceForSlot = (slot) =>
-    rawSources.find((source) => source?.source === "codex" && source.slot === slot) ??
-    unavailableCodexCapacitySource(slot);
-  const sources = [sourceForSlot(1), sourceForSlot(2)];
+  const sources = codexCapacitySourcesForDisplay(rawSources);
   const claude = snapshot?.claude && typeof snapshot.claude === "object" ? snapshot.claude : null;
   const claudeAccounts = Array.isArray(snapshot?.claude_accounts) ? snapshot.claude_accounts : null;
   latestProviderCapacityChartState = { snapshot, sources, claude, claudeAccounts, fiveXxBuckets };
@@ -3508,10 +3526,15 @@ const renderProviderCapacity = (snapshot, fiveXxBuckets = []) => {
   renderProviderCapacityList(sources, claude, claudeAccounts);
 
   const displayedSources = [...sources, ...claudeCapacitySourcesForDisplay(claude, claudeAccounts)];
-  const unavailableCount = displayedSources.filter((source) => source.state === "unavailable").length;
+  const unavailableSources = displayedSources.filter(
+    (source) => source.state === "unavailable" && source.failure_kind !== "not_configured"
+  );
+  const unavailableCount = unavailableSources.length;
   const staleCount = displayedSources.filter((source) => source.state === "stale").length;
   const cacheAnalyticsUnavailable = snapshot?.prompt_cache?.status !== "ready";
-  if (unavailableCount === displayedSources.length) {
+  if (displayedSources.length === 0) {
+    setBadge(providerCapacityBadge, "unknown", "No subscriptions configured");
+  } else if (unavailableCount === displayedSources.length) {
     setBadge(providerCapacityBadge, "unknown", "Quota unavailable");
   } else if (unavailableCount > 0) {
     setBadge(providerCapacityBadge, "unknown", `Partial quota · ${unavailableCount} unavailable`);
@@ -3595,17 +3618,57 @@ const scheduleProviderCapacityChartResize = () => {
 
 globalThis.addEventListener("resize", scheduleProviderCapacityChartResize);
 
-/**
- * Credential actions live in the existing Claude provider entry. Reusing the
- * same controls across roster renders preserves drafts and their listeners;
- * quota and health diagnostics stay in the shared Analytics and Kernel views.
- */
-let latestClaudeSubscription = null;
-let claudeSubscriptionBusy = false;
-let selectedClaudeAccountId = null;
-let claudeAccessDirty = false;
-const claudeAccountDrafts = new Map();
+const SUBSCRIPTION_PROVIDERS = [
+  { id: "codex", label: "Codex", accountLabel: "Codex" },
+  { id: "claude_code", label: "Claude Code", accountLabel: "Claude Code" },
+  { id: "gemini", label: "Google Antigravity (Gemini)", accountLabel: "Antigravity" },
+];
+const SUBSCRIPTION_PROVIDER_BY_ID = new Map(SUBSCRIPTION_PROVIDERS.map((provider) => [provider.id, provider]));
 
+const subscriptionProviderMeta = (providerId) =>
+  SUBSCRIPTION_PROVIDER_BY_ID.get(providerId) ?? {
+    id: providerId,
+    label: providerId,
+    accountLabel: providerId,
+  };
+
+let latestSubscriptions = null;
+let latestClaudeAdminState = null;
+let subscriptionsLoading = false;
+let subscriptionsLoadedAt = 0;
+let subscriptionsLoadId = 0;
+let subscriptionsError = "";
+let subscriptionsController = null;
+let claudeAdminLoading = false;
+let claudeAdminLoadId = 0;
+let claudeAccessDirty = false;
+let claudeAccessDraft = "";
+const subscriptionBusy = new Set();
+const subscriptionAddOpen = new Set();
+let claudeAccessOpen = false;
+
+const subscriptionProviderData = (providerId) => latestSubscriptions?.providers?.[providerId] ?? null;
+const subscriptionAccounts = (providerId) => {
+  const accounts = subscriptionProviderData(providerId)?.accounts;
+  return Array.isArray(accounts)
+    ? accounts.filter((account) => account && typeof account === "object" && typeof account.account_id === "string")
+    : [];
+};
+const subscriptionAccountById = (providerId, accountId) =>
+  subscriptionAccounts(providerId).find((account) => account.account_id === accountId) ?? null;
+const subscriptionAccountLabel = (providerId, account) => {
+  const label = typeof account?.label === "string" ? account.label.trim() : "";
+  if (label) return label;
+  const id = typeof account?.account_id === "string" ? account.account_id : "";
+  return id ? `${subscriptionProviderMeta(providerId).accountLabel} ${id.slice(0, 8)}` : subscriptionProviderMeta(providerId).accountLabel;
+};
+const subscriptionSelectionIdProvider = (selectionId) => {
+  if (typeof selectionId !== "string") return "";
+  for (const provider of SUBSCRIPTION_PROVIDERS) {
+    if (selectionId.startsWith(`${provider.id}:`)) return provider.id;
+  }
+  return "";
+};
 const claudeCredentialSourceLabel = (source) => {
   if (source === "kv") return "Stored in KV";
   if (source === "CLAUDE_API_KEY") return "Environment · CLAUDE_API_KEY";
@@ -3613,255 +3676,934 @@ const claudeCredentialSourceLabel = (source) => {
   return source ? String(source) : "Not configured";
 };
 
-const selectedClaudeAccount = () =>
-  latestClaudeSubscription?.accounts?.find((account) => account.account_id === selectedClaudeAccountId) ?? null;
-const claudeAccountTarget = () =>
-  selectedClaudeAccountId
-    ? { account_id: selectedClaudeAccountId }
-    : selectedClaudeAccountId === ""
-      ? { create_new: true, activate: false }
-      : {};
-
-const setClaudeSubscriptionBusy = (busy) => {
-  claudeSubscriptionBusy = busy;
-  const blocked = busy || !latestClaudeSubscription;
-  for (const button of [
-    claudeCredentialSave,
-    claudeWorkspaceSave,
-    claudeCredentialClear,
-    claudeQuotaClear,
-    claudeAccountActivate,
-    claudeAccessSave,
-  ])
-    button.disabled = blocked;
-  claudeAccountSelect.disabled = blocked || !Array.isArray(latestClaudeSubscription?.accounts);
-  const account = selectedClaudeAccount();
-  const legacy = !Array.isArray(latestClaudeSubscription?.accounts);
-  claudeAccountActivate.disabled = blocked || !account || account.active;
-  claudeCredentialSave.disabled = blocked || (!legacy && Boolean(selectedClaudeAccountId) && !account);
-  claudeWorkspaceSave.disabled = blocked || (!account && !legacy);
-  claudeCredentialClear.disabled = blocked || (!account && !legacy);
-  claudeQuotaClear.disabled = blocked || (!account && !legacy);
-  claudeAccessSave.disabled = blocked || !latestClaudeSubscription?.access;
-  claudeAccessInput.disabled = blocked || !latestClaudeSubscription?.access;
+const subscriptionStatePresentation = (state) => {
+  if (state === "active") return { state: "ok", label: "Active" };
+  if (state === "standby") return { state: "unknown", label: "Standby" };
+  if (state === "exhausted") return { state: "warning", label: "Exhausted" };
+  if (state === "invalid") return { state: "bad", label: "Needs re-auth" };
+  if (state === "expired") return { state: "bad", label: "Expired" };
+  if (state === "disabled") return { state: "unknown", label: "Disabled" };
+  return { state: "unknown", label: "Unknown" };
+};
+const subscriptionProviderPresentation = (provider) => {
+  const accounts = Array.isArray(provider?.accounts) ? provider.accounts : [];
+  if (accounts.length === 0) return { state: "unknown", label: "Not configured" };
+  if (
+    accounts.some((account) => account?.active === true && account?.state === "active") ||
+    (accounts.length === 1 &&
+      accounts[0]?.disabled !== true &&
+      accounts[0]?.state !== "disabled" &&
+      accounts[0]?.state !== "invalid" &&
+      accounts[0]?.state !== "expired" &&
+      accounts[0]?.state !== "exhausted")
+  )
+    return { state: "ok", label: "Active" };
+  if (accounts.every((account) => account?.disabled === true)) return { state: "unknown", label: "Disabled" };
+  if (accounts.some((account) => account?.state === "invalid")) return { state: "bad", label: "Needs re-auth" };
+  if (accounts.some((account) => account?.state === "expired")) return { state: "bad", label: "Expired" };
+  if (accounts.some((account) => account?.state === "exhausted")) return { state: "warning", label: "Exhausted" };
+  return { state: "unknown", label: "Standby" };
+};
+const subscriptionDisplayActive = (account, accounts) =>
+  account?.active === true ||
+  (accounts.length === 1 &&
+    account?.disabled !== true &&
+    account?.state !== "disabled" &&
+    account?.state !== "invalid" &&
+    account?.state !== "expired" &&
+    account?.state !== "exhausted");
+const subscriptionDisplayState = (account, accounts) => {
+  if (subscriptionDisplayActive(account, accounts)) return "active";
+  return typeof account?.state === "string" ? account.state : "standby";
 };
 
-const renderClaudeSubscriptionControls = () => {
-  if (!latestClaudeSubscription) {
-    claudeCredentialSummary.textContent = "Credential status unavailable.";
-    setClaudeSubscriptionBusy(claudeSubscriptionBusy);
+const subscriptionFact = (label, value) => {
+  if (value === null || value === undefined || value === "") return null;
+  const fact = document.createElement("span");
+  fact.dataset.subscriptionFact = "";
+  fact.textContent = `${label} ${value}`;
+  return fact;
+};
+
+const appendSubscriptionFact = (container, label, value) => {
+  const fact = subscriptionFact(label, value);
+  if (fact) container.append(fact);
+};
+
+const renderAccessSubscriptions = () => {
+  if (!accessSubscriptions) return;
+  accessSubscriptions.replaceChildren();
+  if (!latestSubscriptions) {
+    const empty = document.createElement("p");
+    empty.dataset.empty = "access-subscriptions";
+    empty.textContent = subscriptionsError || "Subscription accounts are not loaded.";
+    accessSubscriptions.append(empty);
+    if (accessSubscriptionsUpdated)
+      accessSubscriptionsUpdated.textContent = subscriptionsError ? "Unavailable" : "Not loaded";
     return;
   }
-  const accounts = Array.isArray(latestClaudeSubscription.accounts) ? latestClaudeSubscription.accounts : null;
-  if (accounts && selectedClaudeAccountId === null)
-    selectedClaudeAccountId = latestClaudeSubscription.active_account_id ?? accounts[0]?.account_id ?? "";
-  const options = [];
-  for (const account of accounts ?? []) {
-    const option = document.createElement("option");
-    option.value = account.account_id;
-    option.textContent = `${account.label || account.account_id}${account.active ? " · active" : ""}`;
-    options.push(option);
+  for (const meta of SUBSCRIPTION_PROVIDERS) {
+    const provider = subscriptionProviderData(meta.id);
+    const accounts = subscriptionAccounts(meta.id);
+    const active = accounts.find((account) => subscriptionDisplayActive(account, accounts)) ?? null;
+    const row = document.createElement("div");
+    row.dataset.accessSubscription = meta.id;
+    row.setAttribute("role", "listitem");
+    const head = document.createElement("div");
+    head.dataset.authMeta = "";
+    const label = document.createElement("span");
+    label.dataset.authLabel = "";
+    label.textContent = meta.label;
+    const count = document.createElement("span");
+    count.dataset.authValue = "";
+    count.textContent = formatPlural(accounts.length, "account");
+    head.append(label, count);
+    const detail = document.createElement("div");
+    detail.dataset.accessSubscriptionDetail = "";
+    const summary = document.createElement("span");
+    summary.textContent = accounts.length
+      ? active
+        ? `Active: ${subscriptionAccountLabel(meta.id, active)}`
+        : `No active account · ${subscriptionAccountLabel(meta.id, accounts[0])}`
+      : `No ${meta.accountLabel} accounts configured`;
+    const badge = document.createElement("span");
+    badge.dataset.badge = "";
+    const presentation = subscriptionProviderPresentation(provider);
+    setBadge(badge, presentation.state, presentation.label);
+    detail.append(summary, badge);
+    row.append(head, detail);
+    accessSubscriptions.append(row);
   }
-  if (selectedClaudeAccountId && !accounts?.some((account) => account.account_id === selectedClaudeAccountId)) {
-    const removed = document.createElement("option");
-    removed.value = selectedClaudeAccountId;
-    removed.textContent = "Account no longer present — choose another account";
-    options.push(removed);
-  }
-  const newOption = document.createElement("option");
-  newOption.value = "";
-  newOption.textContent = accounts ? "Add account" : "Current credential (legacy server)";
-  options.push(newOption);
-  claudeAccountSelect.replaceChildren(...options);
-  claudeAccountSelect.value = selectedClaudeAccountId ?? "";
-  const selected = selectedClaudeAccount();
-  const credential = accounts ? selected?.credential : latestClaudeSubscription.credential;
-  const workspace = accounts ? selected?.workspace : latestClaudeSubscription.workspace;
-  claudeCredentialSummary.textContent = credential
-    ? `${claudeCredentialSourceLabel(credential.source)} · ${credential.kind === "api_key" ? "Console API key" : "OAuth subscription"} · ${credential.hint ?? "Configured"}${workspace?.id ? ` · Workspace ${workspace.id}` : ""}${selected?.active ? ` · Active: ${latestClaudeSubscription.active_reason ?? "selected"}` : ""}`
-    : selectedClaudeAccountId === ""
-      ? "New local account; import does not activate it or grant access."
-      : "No credential configured.";
-  const access = latestClaudeSubscription.access;
-  if (!claudeAccessDirty)
-    claudeAccessInput.value = Array.isArray(access?.allowed_key_ids) ? access.allowed_key_ids.join("\n") : "";
-  claudeAccessSource.textContent = access
-    ? `Access source: ${access.source === "kv" ? "stored policy" : "environment"} · ${access.allowed_key_ids?.length ?? 0} allowed key IDs. Empty denies everyone.`
-    : "Access policy unavailable on this server.";
-  setClaudeSubscriptionBusy(claudeSubscriptionBusy);
-};
-
-const loadClaudeSubscription = async () => {
-  if (!adminAccessState.isAdmin || !hasAdminCredential()) return;
-  const token = getAdminToken();
-  const target = apiUrl("/admin/providers/claude-code/auth");
-  try {
-    const response = await fetch(target, { cache: "no-store", headers: { Authorization: "Bearer " + token } });
-    const payload = await response.json().catch(() => null);
-    if (token !== getAdminToken() || target !== apiUrl("/admin/providers/claude-code/auth") || !response.ok || !payload)
-      return;
-    latestClaudeSubscription = payload.data ?? null;
-    renderClaudeSubscriptionControls();
-  } catch {
-    // Retain drafts and the last actual status during a transient read failure.
+  if (accessSubscriptionsUpdated) {
+    const generated = latestSubscriptions.generated_at_ms;
+    accessSubscriptionsUpdated.textContent =
+      typeof generated === "number" && Number.isFinite(generated)
+        ? `Updated ${formatDate(generated)}`
+        : subscriptionsError || "Loaded";
   }
 };
 
-const mutateClaudeSubscription = async (method, path, body, pending, success, applied = null) => {
-  if (claudeSubscriptionBusy) return;
-  const token = getAdminToken();
-  const target = apiUrl(path);
-  setClaudeSubscriptionBusy(true);
-  claudeSubscriptionStatus.textContent = pending;
+const applySubscriptionAccountResponse = (providerId, account) => {
+  if (!latestSubscriptions || typeof latestSubscriptions !== "object") {
+    latestSubscriptions = { providers: {}, generated_at_ms: Date.now() };
+  }
+  if (!latestSubscriptions.providers || typeof latestSubscriptions.providers !== "object") {
+    latestSubscriptions.providers = {};
+  }
+  if (!latestSubscriptions.providers[providerId] || typeof latestSubscriptions.providers[providerId] !== "object") {
+    latestSubscriptions.providers[providerId] = { accounts: [], active_account_hash: null, generation: 0 };
+  }
+  const provider = latestSubscriptions.providers[providerId];
+  if (!Array.isArray(provider.accounts)) provider.accounts = [];
+  if (!account || typeof account.account_id !== "string") return;
+  const index = provider.accounts.findIndex((entry) => entry?.account_id === account.account_id);
+  if (index >= 0) provider.accounts[index] = { ...provider.accounts[index], ...account };
+  else provider.accounts.push(account);
+  if (account.active === true) {
+    provider.active_account_hash = account.account_hash ?? null;
+    for (const entry of provider.accounts) {
+      if (entry === account || entry.account_id === account.account_id) continue;
+      if (entry.active === true || entry.state === "active") {
+        entry.active = false;
+        if (entry.state === "active") entry.state = entry.disabled === true ? "disabled" : "standby";
+      }
+    }
+  }
+  latestSubscriptions.generated_at_ms = Date.now();
+};
+
+const removeSubscriptionAccountLocal = (providerId, account) => {
+  const provider = subscriptionProviderData(providerId);
+  if (!provider || !Array.isArray(provider.accounts) || !account) return;
+  const removedId = account.account_id;
+  const removedHash = account.account_hash;
+  const removedSelectionId = account.selection_id;
+  provider.accounts = provider.accounts.filter((entry) => entry?.account_id !== removedId);
+  if (provider.active_account_hash === removedHash) {
+    const promoted =
+      provider.accounts.find((entry) => entry?.disabled !== true && entry?.state !== "disabled") ?? null;
+    provider.active_account_hash = promoted?.account_hash ?? null;
+    for (const entry of provider.accounts) {
+      entry.active = promoted !== null && entry.account_id === promoted.account_id;
+      if (entry.active && entry.state === "standby") entry.state = "active";
+    }
+  }
+  if (typeof removedSelectionId === "string" && removedSelectionId) {
+    providerSelection.delete(removedSelectionId);
+    providersSavedSelection.delete(removedSelectionId);
+  }
+  latestSubscriptions.generated_at_ms = Date.now();
+};
+
+const applySubscriptionEnabledResponse = (providerId, account) => {
+  applySubscriptionAccountResponse(providerId, account);
+  if (!account || account.disabled !== true || account.active !== true) return;
+  const provider = subscriptionProviderData(providerId);
+  if (!provider || !Array.isArray(provider.accounts)) return;
+  const current = provider.accounts.find((entry) => entry?.account_id === account.account_id);
+  if (current) {
+    current.active = false;
+    if (current.state === "active") current.state = "disabled";
+  }
+  const promoted = provider.accounts.find((entry) => entry?.account_id !== account.account_id && entry?.disabled !== true) ?? null;
+  provider.active_account_hash = promoted?.account_hash ?? null;
+  for (const entry of provider.accounts) {
+    entry.active = promoted !== null && entry.account_id === promoted.account_id;
+    if (entry.active && entry.state === "standby") entry.state = "active";
+  }
+};
+
+const subscriptionOperationPath = (providerId, accountId = "", suffix = "") =>
+  `/admin/subscriptions/${encodeURIComponent(providerId)}/accounts${accountId ? `/${encodeURIComponent(accountId)}` : ""}${suffix}`;
+
+const runSubscriptionMutation = async ({
+  providerId,
+  accountId = "",
+  suffix = "",
+  method = "POST",
+  body = null,
+  busyKey,
+  success,
+  onApplied,
+}) => {
+  const key = busyKey || `${providerId}:${accountId || "add"}`;
+  if (subscriptionBusy.has(key)) return null;
+  subscriptionBusy.add(key);
   try {
-    const response = await fetch(target, {
+    const token = getAdminToken();
+    const response = await fetch(apiUrl(subscriptionOperationPath(providerId, accountId, suffix)), {
       method,
-      headers: { Authorization: "Bearer " + token, ...(body ? { "Content-Type": "application/json" } : {}) },
+      headers: {
+        Authorization: `Bearer ${token}`,
+        ...(body ? { "Content-Type": "application/json" } : {}),
+      },
       ...(body ? { body: JSON.stringify(body) } : {}),
+      cache: "no-store",
     });
     const payload = await response.json().catch(() => null);
-    if (token !== getAdminToken() || target !== apiUrl(path)) return;
-    if (!response.ok) throw new Error(payload?.error?.message || "Claude account action failed");
-    if (payload?.data?.accounts || payload?.data?.credential) latestClaudeSubscription = payload.data;
-    if (applied) applied(payload);
-    renderClaudeSubscriptionControls();
-    claudeSubscriptionStatus.textContent = success;
+    if (!response.ok) {
+      throw new Error(payload?.error?.message || payload?.error || `HTTP ${response.status}`);
+    }
+    if (!adminAccessState.isAdmin || token !== getAdminToken()) return null;
+    if (onApplied) onApplied(payload);
+    if (success) toast.success(success);
+    renderSubscriptionManagement();
+    renderAccessSubscriptions();
+    if (providerSelectionLoadedAt > 0) renderProvidersPicker();
+    if (method === "DELETE" && providerSelectionLoadedAt > 0 && !providersHasUnsavedChanges())
+      void loadProviderSelection({ force: true });
+    void loadSubscriptions({ force: true });
+    return payload;
   } catch (error) {
-    claudeSubscriptionStatus.textContent = "";
-    toast.error("Claude action failed", { description: error.message });
+    toast.error("Subscription action failed", { description: error.message });
+    return null;
   } finally {
-    setClaudeSubscriptionBusy(false);
-    void loadClaudeSubscription();
+    subscriptionBusy.delete(key);
+    renderSubscriptionManagement();
   }
 };
 
-const saveClaudeCredential = async () => {
-  if (!latestClaudeSubscription) return;
-  const credential = claudeCredentialInput.value.trim();
-  if (!credential) {
-    toast.error("Credential required", { description: "Paste an Anthropic API key or Claude Code OAuth token first." });
+const loadClaudeAdminState = async () => {
+  if (claudeAdminLoading || !adminAccessState.isAdmin || !hasAdminCredential()) return false;
+  const token = getAdminToken();
+  const target = apiUrl("/admin/providers/claude-code/auth");
+  const loadId = ++claudeAdminLoadId;
+  claudeAdminLoading = true;
+  try {
+    const response = await fetch(target, {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    const payload = await response.json().catch(() => null);
+    if (
+      loadId !== claudeAdminLoadId ||
+      token !== getAdminToken() ||
+      target !== apiUrl("/admin/providers/claude-code/auth")
+    )
+      return false;
+    if (response.ok && payload?.data && typeof payload.data === "object") {
+      latestClaudeAdminState = payload.data;
+      renderSubscriptionManagement();
+      return true;
+    }
+    return false;
+  } catch {
+    return false;
+  } finally {
+    if (loadId === claudeAdminLoadId) claudeAdminLoading = false;
+  }
+};
+
+const loadSubscriptions = async ({ force = false } = {}) => {
+  if (subscriptionsLoading && !force) return false;
+  const token = getAdminToken();
+  if (!adminAccessState.isAdmin || (!token && !hasAdminCredential())) {
+    latestSubscriptions = null;
+    subscriptionsError = "Sign in to load subscription accounts.";
+    renderAccessSubscriptions();
+    renderSubscriptionManagement();
+    return false;
+  }
+  if (subscriptionsController) subscriptionsController.abort();
+  const request = new AbortController();
+  subscriptionsController = request;
+  const loadId = ++subscriptionsLoadId;
+  subscriptionsLoading = true;
+  subscriptionsError = "";
+  if (!latestSubscriptions) {
+    accessSubscriptionsUpdated.textContent = "Loading...";
+    renderAccessSubscriptions();
+    renderSubscriptionManagement();
+  }
+  try {
+    const response = await fetch(apiUrl("/admin/subscriptions"), {
+      cache: "no-store",
+      headers: { Authorization: `Bearer ${token}` },
+      signal: request.signal,
+    });
+    const payload = await response.json().catch(() => null);
+    if (loadId !== subscriptionsLoadId || request.signal.aborted || token !== getAdminToken()) return false;
+    if (!response.ok || !payload || typeof payload.providers !== "object" || !payload.providers) {
+      throw new Error(payload?.error?.message || payload?.error || `HTTP ${response.status}`);
+    }
+    latestSubscriptions = payload;
+    subscriptionsLoadedAt = Date.now();
+    subscriptionsError = "";
+    renderAccessSubscriptions();
+    renderSubscriptionManagement();
+    if (providerSelectionLoadedAt > 0) renderProvidersPicker();
+    if (currentAdminView === "analytics" && subscriptionAccounts("gemini").length === 0) renderGeminiQuota(null);
+    if (subscriptionManagement && currentAdminView === "providers") void loadClaudeAdminState();
+    return true;
+  } catch (error) {
+    if (loadId !== subscriptionsLoadId || request.signal.aborted) return false;
+    subscriptionsError = error?.message || "Subscription accounts are unavailable.";
+    renderAccessSubscriptions();
+    renderSubscriptionManagement();
+    return false;
+  } finally {
+    if (subscriptionsController === request) subscriptionsController = null;
+    if (loadId === subscriptionsLoadId) subscriptionsLoading = false;
+  }
+};
+
+const subscriptionAddForm = (providerId) => {
+  const meta = subscriptionProviderMeta(providerId);
+  const details = document.createElement("details");
+  details.dataset.subscriptionAdd = providerId;
+  details.open = subscriptionAddOpen.has(providerId);
+  const summary = document.createElement("summary");
+  summary.textContent = `Add ${meta.accountLabel} account`;
+  const form = document.createElement("form");
+  form.dataset.subscriptionAddForm = providerId;
+  form.autocomplete = "off";
+  const grid = document.createElement("div");
+  grid.dataset.subscriptionForm = "";
+
+  const field = (labelText, input, help) => {
+    const wrapper = document.createElement("label");
+    wrapper.dataset.field = "";
+    const label = document.createElement("span");
+    label.dataset.label = "";
+    label.textContent = labelText;
+    wrapper.append(label, input);
+    if (help) {
+      const note = document.createElement("small");
+      note.dataset.fieldHelp = "";
+      note.textContent = help;
+      wrapper.append(note);
+    }
+    return wrapper;
+  };
+  const textInput = (name, { type = "text", placeholder = "", autocomplete = "off" } = {}) => {
+    const input = document.createElement("input");
+    input.name = name;
+    input.type = type;
+    input.placeholder = placeholder;
+    input.autocomplete = autocomplete;
+    input.spellcheck = false;
+    if (type === "password") input.inputMode = "text";
+    return input;
+  };
+
+  if (providerId === "codex") {
+    const auth = document.createElement("textarea");
+    auth.name = "auth_json";
+    auth.rows = 4;
+    auth.autocomplete = "off";
+    auth.spellcheck = false;
+    auth.required = true;
+    auth.placeholder = '{ "tokens": { "access_token": "...", "refresh_token": "...", "account_id": "..." } }';
+    grid.append(
+      field(
+        "Codex auth.json",
+        auth,
+        "Paste a fresh auth.json. It is sent directly to the gateway and is never placed in the browser snapshot cache."
+      )
+    );
+  } else if (providerId === "claude_code") {
+    grid.append(
+      field(
+        "Credential",
+        textInput("credential", { type: "password", placeholder: "sk-ant-..." }),
+        "An Anthropic Console API key or Claude Code OAuth token. Import does not grant access."
+      ),
+      field("Local label (optional)", textInput("label", { placeholder: "Team account" })),
+      field("Workspace id (optional)", textInput("workspace_id", { placeholder: "wrkspc_..." }))
+    );
+  } else if (providerId === "gemini") {
+    grid.append(
+      field(
+        "Access token",
+        textInput("access_token", { type: "password" }),
+        "The Antigravity access token is stored server-side and never returned in account views."
+      ),
+      field("Refresh token (optional)", textInput("refresh_token", { type: "password" })),
+      field("Expiry (optional)", textInput("expiry_ms", { placeholder: "Unix milliseconds" })),
+      field("Local label (optional)", textInput("label", { placeholder: "Antigravity account" }))
+    );
+  }
+
+  const actions = document.createElement("div");
+  actions.dataset.actionRow = "";
+  const submit = document.createElement("button");
+  submit.type = "submit";
+  submit.dataset.variant = "primary";
+  submit.textContent = "Add account";
+  actions.append(submit);
+  form.append(grid, actions);
+  details.append(summary, form);
+  return details;
+};
+
+const claudeAccessPolicy = () => {
+  const details = document.createElement("details");
+  details.dataset.subscriptionAccessPolicy = "";
+  details.open = claudeAccessOpen || claudeAccessDirty;
+  const summary = document.createElement("summary");
+  summary.textContent = "Access policy";
+  const body = document.createElement("div");
+  body.dataset.subscriptionAccessBody = "";
+  const help = document.createElement("p");
+  help.dataset.fieldHelp = "";
+  help.textContent =
+    "Allowed API key IDs are global to Claude Code. Empty denies everyone; saving clears the staged draft.";
+  const input = document.createElement("textarea");
+  input.rows = 3;
+  input.dataset.claudeAccessInput = "";
+  input.autocomplete = "off";
+  input.spellcheck = false;
+  input.placeholder = "One non-secret key ID per line";
+  const access = latestClaudeAdminState?.access;
+  input.value = claudeAccessDirty
+    ? claudeAccessDraft
+    : Array.isArray(access?.allowed_key_ids)
+      ? access.allowed_key_ids.join("\n")
+      : "";
+  const source = document.createElement("p");
+  source.dataset.fieldHelp = "";
+  source.textContent = access
+    ? `Access source: ${access.source === "kv" ? "stored policy" : "environment"} · ${
+        access.allowed_key_ids?.length ?? 0
+      } allowed key IDs.`
+    : latestClaudeAdminState
+      ? "Access policy unavailable on this server."
+      : "Access policy loading.";
+  const actions = document.createElement("div");
+  actions.dataset.actionRow = "";
+  const save = document.createElement("button");
+  save.type = "button";
+  save.dataset.subscriptionAction = "save-claude-access";
+  save.textContent = "Save access";
+  save.disabled = !access || subscriptionBusy.has("claude_code:access");
+  actions.append(save);
+  body.append(help, input, source, actions);
+  details.append(summary, body);
+  return details;
+};
+
+const subscriptionAccountRow = (providerId, account, accounts) => {
+  const row = document.createElement("div");
+  row.dataset.subscriptionAccount = "";
+  row.dataset.accountId = account.account_id;
+  row.dataset.accountHash = account.account_hash ?? "";
+  const active = subscriptionDisplayActive(account, accounts);
+  const state = subscriptionDisplayState(account, accounts);
+  row.dataset.state = state;
+  row.dataset.active = active ? "true" : "false";
+  row.setAttribute("role", "listitem");
+
+  const head = document.createElement("div");
+  head.dataset.subscriptionAccountHead = "";
+  const identity = document.createElement("div");
+  identity.dataset.subscriptionIdentity = "";
+  const title = document.createElement("strong");
+  title.textContent = subscriptionAccountLabel(providerId, account);
+  if (active) {
+    const marker = document.createElement("span");
+    marker.dataset.activeMarker = "";
+    marker.setAttribute("aria-label", "Active account");
+    marker.title = "Active account";
+    marker.textContent = "●";
+    title.prepend(marker);
+  }
+  const hint = document.createElement("span");
+  hint.dataset.subscriptionHint = "";
+  hint.textContent = account.hint ? `Masked key ${account.hint}` : "Masked credential not reported";
+  identity.append(title, hint);
+  const stateBadge = document.createElement("span");
+  stateBadge.dataset.badge = "";
+  if (active) stateBadge.dataset.activeMarker = "";
+  const presentation = subscriptionStatePresentation(state);
+  setBadge(stateBadge, presentation.state, presentation.label);
+  head.append(identity, stateBadge);
+
+  const facts = document.createElement("div");
+  facts.dataset.subscriptionFacts = "";
+  const optionalDate = (value) =>
+    typeof value === "number" && Number.isFinite(value) && value > 0 ? formatDate(value) : "";
+  appendSubscriptionFact(facts, "Expires", optionalDate(account.expires_at_ms));
+  appendSubscriptionFact(facts, "Retry", optionalDate(account.retry_at_ms));
+  appendSubscriptionFact(facts, "Workspace", account.workspace_id);
+  appendSubscriptionFact(facts, "Reason", account.reason);
+  appendSubscriptionFact(facts, "Source", account.source);
+  appendSubscriptionFact(facts, "Updated", optionalDate(account.updated_at_ms));
+
+  const actions = document.createElement("div");
+  actions.dataset.subscriptionActions = "";
+  const route = document.createElement("label");
+  route.dataset.check = "";
+  const routeLabel = document.createElement("span");
+  routeLabel.textContent = "Routing";
+  const routeInput = document.createElement("input");
+  routeInput.type = "checkbox";
+  routeInput.dataset.subscriptionRoute = account.selection_id;
+  const inherited = providerSelection.has(providerId);
+  routeInput.checked = inherited || providerSelection.has(account.selection_id);
+  routeInput.disabled = subscriptionBusy.has(`${providerId}:routing`);
+  routeInput.setAttribute("aria-label", `Route to ${subscriptionAccountLabel(providerId, account)}`);
+  route.append(routeLabel, routeInput);
+  if (inherited) {
+    const note = document.createElement("small");
+    note.textContent = "All accounts";
+    route.append(note);
+  }
+  actions.append(route);
+
+  if (account.can_refresh === true) {
+    const refresh = document.createElement("button");
+    refresh.type = "button";
+    refresh.dataset.subscriptionAction = "refresh";
+    refresh.dataset.providerId = providerId;
+    refresh.dataset.accountId = account.account_id;
+    refresh.textContent = "Refresh";
+    refresh.disabled = subscriptionBusy.has(`${providerId}:${account.account_id}:refresh`);
+    actions.append(refresh);
+  }
+  if (accounts.length > 1 && !active && account.disabled !== true) {
+    const activate = document.createElement("button");
+    activate.type = "button";
+    activate.dataset.subscriptionAction = "activate";
+    activate.dataset.providerId = providerId;
+    activate.dataset.accountId = account.account_id;
+    activate.dataset.accountHash = account.account_hash ?? "";
+    activate.textContent = "Make active";
+    activate.disabled = subscriptionBusy.has(`${providerId}:${account.account_id}:activate`);
+    actions.append(activate);
+  }
+  const disabled = document.createElement("button");
+  disabled.type = "button";
+  disabled.dataset.subscriptionAction = account.disabled === true ? "enable" : "disable";
+  disabled.dataset.providerId = providerId;
+  disabled.dataset.accountId = account.account_id;
+  disabled.dataset.accountHash = account.account_hash ?? "";
+  disabled.textContent = account.disabled === true ? "Enable" : "Disable";
+  disabled.disabled = subscriptionBusy.has(`${providerId}:${account.account_id}:enabled`);
+  actions.append(disabled);
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.dataset.subscriptionAction = "remove";
+  remove.dataset.providerId = providerId;
+  remove.dataset.accountId = account.account_id;
+  remove.dataset.accountLabel = subscriptionAccountLabel(providerId, account);
+  remove.textContent = "Remove";
+  remove.disabled = subscriptionBusy.has(`${providerId}:${account.account_id}:remove`);
+  actions.append(remove);
+  if (providerId === "claude_code") {
+    const clearGuards = document.createElement("button");
+    clearGuards.type = "button";
+    clearGuards.dataset.subscriptionAction = "clear-guards";
+    clearGuards.dataset.providerId = providerId;
+    clearGuards.dataset.accountId = account.account_id;
+    clearGuards.textContent = "Clear guards";
+    clearGuards.disabled = subscriptionBusy.has(`${providerId}:${account.account_id}:clear-guards`);
+    actions.append(clearGuards);
+  }
+
+  row.append(head, facts, actions);
+  return row;
+};
+
+const subscriptionStaleRow = (providerId, selectionId) => {
+  const row = document.createElement("div");
+  row.dataset.subscriptionStale = providerId;
+  row.dataset.selectionId = selectionId;
+  row.setAttribute("role", "listitem");
+  const body = document.createElement("div");
+  body.dataset.subscriptionIdentity = "";
+  const title = document.createElement("strong");
+  title.textContent = "Removed account";
+  const hint = document.createElement("span");
+  hint.dataset.subscriptionHint = "";
+  hint.textContent = `Saved routing reference ${selectionId}`;
+  body.append(title, hint);
+  const badge = document.createElement("span");
+  badge.dataset.badge = "";
+  setBadge(badge, "unknown", "Removed");
+  const actions = document.createElement("div");
+  actions.dataset.subscriptionActions = "";
+  const remove = document.createElement("button");
+  remove.type = "button";
+  remove.dataset.removeStaleSelection = selectionId;
+  remove.textContent = "Remove from selection";
+  actions.append(remove);
+  row.append(body, badge, actions);
+  return row;
+};
+
+const renderSubscriptionManagement = () => {
+  if (!subscriptionManagement) return;
+  const openAdd = new Set(
+    Array.from(subscriptionManagement.querySelectorAll("details[data-subscription-add][open]"))
+      .map((details) => details.dataset.subscriptionAdd)
+      .filter(Boolean)
+  );
+  for (const providerId of openAdd) subscriptionAddOpen.add(providerId);
+  const accessOpen = subscriptionManagement.querySelector("details[data-subscription-access-policy]")?.open === true;
+  if (claudeAccessDirty || accessOpen) claudeAccessOpen = true;
+  subscriptionManagement.replaceChildren();
+  if (!latestSubscriptions) {
+    const empty = document.createElement("p");
+    empty.dataset.empty = "subscriptions";
+    empty.textContent =
+      subscriptionsError || (adminAccessState.isAdmin ? "Loading subscription accounts…" : "Sign in to manage subscriptions.");
+    subscriptionManagement.append(empty);
     return;
   }
-  const target = claudeAccountTarget();
-  if (target.account_id && !selectedClaudeAccount()) return;
-  const workspaceId = claudeWorkspaceInput.value.trim();
-  const label = claudeAccountLabel.value.trim();
-  const body = {
-    ...target,
-    credential,
-    ...(workspaceId ? { workspace_id: workspaceId } : {}),
-    ...(label ? { label } : {}),
-  };
-  await mutateClaudeSubscription(
-    "POST",
-    "/admin/providers/claude-code/auth",
-    body,
-    "Validating account credential…",
-    "Credential stored; access policy unchanged.",
-    () => {
-      claudeCredentialInput.value = "";
-      const draft = claudeAccountDrafts.get(selectedClaudeAccountId ?? "legacy");
-      if (draft) draft.credential = "";
+  for (const meta of SUBSCRIPTION_PROVIDERS) {
+    const provider = subscriptionProviderData(meta.id);
+    const accounts = subscriptionAccounts(meta.id);
+    const section = document.createElement("section");
+    section.dataset.subscriptionProvider = meta.id;
+    const header = document.createElement("header");
+    const heading = document.createElement("div");
+    heading.dataset.subscriptionHeading = "";
+    const title = document.createElement("h3");
+    title.textContent = meta.label;
+    const badges = document.createElement("div");
+    badges.dataset.subscriptionBadges = "";
+    const count = document.createElement("span");
+    count.dataset.badge = "";
+    count.dataset.subscriptionCount = "";
+    setBadge(count, "unknown", formatPlural(accounts.length, "account"));
+    const expected = document.createElement("span");
+    expected.dataset.badge = "";
+    expected.dataset.subscriptionExpected = "";
+    const expectedState = subscriptionProviderPresentation(provider);
+    setBadge(expected, expectedState.state, expectedState.label);
+    badges.append(count, expected);
+    heading.append(title, badges);
+    header.append(heading);
+    const add = document.createElement("div");
+    add.dataset.subscriptionAddWrap = "";
+    add.append(subscriptionAddForm(meta.id));
+    header.append(add);
+
+    const list = document.createElement("div");
+    list.dataset.subscriptionAccounts = "";
+    list.setAttribute("role", "list");
+    if (accounts.length === 0) {
+      const empty = document.createElement("p");
+      empty.dataset.subscriptionEmpty = meta.id;
+      empty.textContent = `No ${meta.accountLabel} accounts configured`;
+      empty.setAttribute("role", "listitem");
+      list.append(empty);
+    } else {
+      const ordered = [...accounts].sort(
+        (left, right) =>
+          Number(subscriptionDisplayActive(right, accounts) === true) -
+            Number(subscriptionDisplayActive(left, accounts) === true) ||
+          subscriptionAccountLabel(meta.id, left).localeCompare(subscriptionAccountLabel(meta.id, right))
+      );
+      for (const account of ordered) list.append(subscriptionAccountRow(meta.id, account, accounts));
     }
-  );
-};
-const saveClaudeWorkspace = async () => {
-  if (Array.isArray(latestClaudeSubscription?.accounts) && !selectedClaudeAccount()) return;
-  await mutateClaudeSubscription(
-    "POST",
-    "/admin/providers/claude-code/auth",
-    { ...claudeAccountTarget(), workspace_id: claudeWorkspaceInput.value.trim() || null },
-    "Validating workspace…",
-    "Workspace selection saved.",
-    () => {
-      claudeWorkspaceInput.value = "";
-      const draft = claudeAccountDrafts.get(selectedClaudeAccountId ?? "legacy");
-      if (draft) draft.workspace = "";
-    }
-  );
-};
-const clearClaudeCredential = async () => {
-  if (Array.isArray(latestClaudeSubscription?.accounts) && !selectedClaudeAccount()) return;
-  const query = selectedClaudeAccountId ? `?account_id=${encodeURIComponent(selectedClaudeAccountId)}` : "";
-  await mutateClaudeSubscription(
-    "DELETE",
-    "/admin/providers/claude-code/auth" + query,
-    null,
-    "Removing stored account credential…",
-    "Stored account removed; retained history is unchanged."
-  );
-};
-const clearClaudeQuotaGuards = async () => {
-  const account = selectedClaudeAccount();
-  if (Array.isArray(latestClaudeSubscription?.accounts) && !account) return;
-  const body = account ? { account_id: account.account_id, account_cohort_id: account.account_cohort_id } : null;
-  await mutateClaudeSubscription(
-    "POST",
-    "/admin/providers/claude-code/quota/clear",
-    body,
-    "Clearing this account's guards…",
-    "Guards cleared; observed utilization is not reset."
-  );
+    const liveIds = new Set(accounts.map((account) => account.selection_id).filter(Boolean));
+    const stale = new Set(
+      [...providerSelection].filter(
+        (selectionId) => subscriptionSelectionIdProvider(selectionId) === meta.id && !liveIds.has(selectionId)
+      )
+    );
+    for (const selectionId of [...stale].sort()) list.append(subscriptionStaleRow(meta.id, selectionId));
+
+    section.append(header, list);
+    if (meta.id === "claude_code") section.append(claudeAccessPolicy());
+    subscriptionManagement.append(section);
+  }
 };
 
-claudeCredentialSave.addEventListener("click", () => void saveClaudeCredential());
-claudeWorkspaceSave.addEventListener("click", () => void saveClaudeWorkspace());
-claudeCredentialClear.addEventListener("click", () => void clearClaudeCredential());
-claudeQuotaClear.addEventListener("click", () => void clearClaudeQuotaGuards());
-claudeAccountSelect.addEventListener("change", () => {
-  claudeAccountDrafts.set(selectedClaudeAccountId ?? "legacy", {
-    credential: claudeCredentialInput.value,
-    workspace: claudeWorkspaceInput.value,
-    label: claudeAccountLabel.value,
-  });
-  selectedClaudeAccountId = claudeAccountSelect.value;
-  const draft = claudeAccountDrafts.get(selectedClaudeAccountId);
-  claudeCredentialInput.value = draft?.credential ?? "";
-  claudeWorkspaceInput.value = draft?.workspace ?? "";
-  claudeAccountLabel.value = draft?.label ?? selectedClaudeAccount()?.label ?? "";
-  claudeSubscriptionStatus.textContent = "";
-  renderClaudeSubscriptionControls();
-});
-claudeAccountActivate.addEventListener("click", () => {
-  const account = selectedClaudeAccount();
-  if (account)
-    void mutateClaudeSubscription(
-      "POST",
-      "/admin/providers/claude-code/accounts/active",
-      { account_id: account.account_id },
-      "Selecting active account…",
-      "Active account selected; access policy unchanged."
-    );
-});
-claudeAccessInput.addEventListener("input", () => {
-  claudeAccessDirty = true;
-});
-claudeAccessSave.addEventListener("click", () => {
+const saveClaudeAccessPolicy = async () => {
+  if (subscriptionBusy.has("claude_code:access")) return;
+  const input = subscriptionManagement.querySelector("[data-claude-access-input]");
+  if (input instanceof HTMLTextAreaElement) claudeAccessDraft = input.value;
   const allowedKeyIds = [
     ...new Set(
-      claudeAccessInput.value
+      claudeAccessDraft
         .split(/[\n,]/)
         .map((value) => value.trim())
         .filter(Boolean)
     ),
   ];
-  void mutateClaudeSubscription(
-    "POST",
-    "/admin/providers/claude-code/access",
-    { allowed_key_ids: allowedKeyIds },
-    "Saving explicit access policy…",
-    allowedKeyIds.length ? "Access policy saved." : "Access policy saved: everyone denied.",
-    (payload) => {
-      if (Array.isArray(payload?.data?.allowed_key_ids))
-        latestClaudeSubscription = { ...latestClaudeSubscription, access: payload.data };
-      claudeAccessDirty = false;
+  subscriptionBusy.add("claude_code:access");
+  renderSubscriptionManagement();
+  try {
+    const response = await fetch(apiUrl("/admin/providers/claude-code/access"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getAdminToken()}` },
+      body: JSON.stringify({ allowed_key_ids: allowedKeyIds }),
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(payload?.error?.message || `HTTP ${response.status}`);
+    latestClaudeAdminState = {
+      ...(latestClaudeAdminState && typeof latestClaudeAdminState === "object" ? latestClaudeAdminState : {}),
+      access: payload?.data ?? { source: "kv", allowed_key_ids: allowedKeyIds },
+    };
+    claudeAccessDirty = false;
+    claudeAccessDraft = "";
+    toast.success(allowedKeyIds.length ? "Access policy saved." : "Access policy saved: everyone denied.");
+  } catch (error) {
+    toast.error("Access policy save failed", { description: error.message });
+  } finally {
+    subscriptionBusy.delete("claude_code:access");
+    renderSubscriptionManagement();
+  }
+};
+
+const clearClaudeSubscriptionGuards = async (accountId) => {
+  const key = `claude_code:${accountId}:clear-guards`;
+  if (subscriptionBusy.has(key)) return;
+  const legacyAccount = Array.isArray(latestClaudeAdminState?.accounts)
+    ? latestClaudeAdminState.accounts.find((entry) => entry?.account_id === accountId)
+    : null;
+  const accountCohortId = legacyAccount?.account_cohort_id;
+  if (typeof accountCohortId !== "string" || !accountCohortId) {
+    toast.error("Clear guards unavailable", {
+      description: "Refresh the Claude account metadata so its generation is known.",
+    });
+    return;
+  }
+  subscriptionBusy.add(key);
+  renderSubscriptionManagement();
+  try {
+    const response = await fetch(apiUrl("/admin/providers/claude-code/quota/clear"), {
+      method: "POST",
+      headers: { "Content-Type": "application/json", Authorization: `Bearer ${getAdminToken()}` },
+      body: JSON.stringify({ account_id: accountId, account_cohort_id: accountCohortId }),
+    });
+    const payload = await response.json().catch(() => null);
+    if (!response.ok) throw new Error(payload?.error?.message || `HTTP ${response.status}`);
+    toast.success("Guards cleared; observed utilization is not reset.");
+    void loadSubscriptions({ force: true });
+  } catch (error) {
+    toast.error("Clear guards failed", { description: error.message });
+  } finally {
+    subscriptionBusy.delete(key);
+    renderSubscriptionManagement();
+  }
+};
+
+subscriptionManagement.addEventListener("toggle", (event) => {
+  const details = event.target;
+  if (!(details instanceof HTMLDetailsElement)) return;
+  if (details.dataset.subscriptionAdd) {
+    if (details.open) subscriptionAddOpen.add(details.dataset.subscriptionAdd);
+    else subscriptionAddOpen.delete(details.dataset.subscriptionAdd);
+  }
+  if (details.dataset.subscriptionAccessPolicy !== undefined) claudeAccessOpen = details.open;
+}, true);
+
+subscriptionManagement.addEventListener("input", (event) => {
+  const input = event.target;
+  if (input instanceof HTMLTextAreaElement && input.dataset.claudeAccessInput !== undefined) {
+    claudeAccessDirty = true;
+    claudeAccessDraft = input.value;
+  }
+});
+
+subscriptionManagement.addEventListener("change", (event) => {
+  const input = event.target;
+  if (!(input instanceof HTMLInputElement) || typeof input.dataset.subscriptionRoute !== "string") return;
+  const selectionId = input.dataset.subscriptionRoute;
+  const providerId = subscriptionSelectionIdProvider(selectionId);
+  if (!providerId) return;
+  if (typeof setSubscriptionChecked === "function") {
+    markProviderSelectionEdited();
+    setSubscriptionChecked(selectionId, input.checked);
+    renderProvidersPicker();
+    renderSubscriptionManagement();
+  }
+});
+
+subscriptionManagement.addEventListener("click", (event) => {
+  const button = event.target instanceof Element ? event.target.closest("button") : null;
+  if (!button) return;
+  if (button.dataset.removeStaleSelection) {
+    const selectionId = button.dataset.removeStaleSelection;
+    // Keep the saved copy until the POST succeeds so this is a real unsaved
+    // removal, not a local no-op that leaves the stale id on the server.
+    providerSelection.delete(selectionId);
+    markProviderSelectionEdited();
+    renderProvidersPicker();
+    renderSubscriptionManagement();
+    if (typeof saveProviderSelection === "function") void saveProviderSelection({ allowClear: true });
+    return;
+  }
+  const action = button.dataset.subscriptionAction;
+  if (!action) return;
+  if (action === "save-claude-access") {
+    void saveClaudeAccessPolicy();
+    return;
+  }
+  const providerId = button.dataset.providerId;
+  const accountId = button.dataset.accountId;
+  if (!providerId || !accountId) return;
+  const account = subscriptionAccountById(providerId, accountId);
+  if (!account) return;
+  if (action === "refresh") {
+    void runSubscriptionMutation({
+      providerId,
+      accountId,
+      suffix: "/refresh",
+      busyKey: `${providerId}:${accountId}:refresh`,
+      success: "Account refreshed.",
+    });
+    return;
+  }
+  if (action === "activate") {
+    void runSubscriptionMutation({
+      providerId,
+      accountId,
+      suffix: "/activate",
+      busyKey: `${providerId}:${accountId}:activate`,
+      success: "Active account selected.",
+      onApplied: (payload) => applySubscriptionAccountResponse(providerId, payload?.account),
+    });
+    return;
+  }
+  if (action === "disable" || action === "enable") {
+    const disabled = action === "disable";
+    void runSubscriptionMutation({
+      providerId,
+      accountId,
+      suffix: "/enabled",
+      busyKey: `${providerId}:${accountId}:enabled`,
+      body: { disabled },
+      success: disabled ? "Account disabled." : "Account enabled.",
+      onApplied: (payload) => applySubscriptionEnabledResponse(providerId, payload?.account),
+    });
+    return;
+  }
+  if (action === "remove") {
+    const label = button.dataset.accountLabel || subscriptionAccountLabel(providerId, account);
+    if (!globalThis.confirm(`Remove ${label}? Its credential is removed from the gateway.`)) return;
+    void runSubscriptionMutation({
+      providerId,
+      accountId,
+      method: "DELETE",
+      busyKey: `${providerId}:${accountId}:remove`,
+      success: "Account removed.",
+      onApplied: () => removeSubscriptionAccountLocal(providerId, account),
+    });
+    return;
+  }
+  if (action === "clear-guards") {
+    void clearClaudeSubscriptionGuards(accountId);
+  }
+});
+
+subscriptionManagement.addEventListener("submit", (event) => {
+  const form = event.target;
+  if (!(form instanceof HTMLFormElement) || !form.dataset.subscriptionAddForm) return;
+  event.preventDefault();
+  const providerId = form.dataset.subscriptionAddForm;
+  const data = new FormData(form);
+  const field = (name) => String(data.get(name) ?? "").trim();
+  let body;
+  let busyKey;
+  if (providerId === "codex") {
+    let auth;
+    try {
+      auth = JSON.parse(field("auth_json"));
+    } catch {
+      toast.error("Invalid Codex auth.json", { description: "Paste the complete JSON object." });
+      return;
     }
-  );
+    if (!auth || typeof auth !== "object" || Array.isArray(auth)) {
+      toast.error("Invalid Codex auth.json", { description: "The auth payload must be a JSON object." });
+      return;
+    }
+    body = { auth };
+    busyKey = "codex:add";
+  } else if (providerId === "claude_code") {
+    const credential = field("credential");
+    if (!credential) {
+      toast.error("Credential required", { description: "Paste a Claude Code OAuth token or Anthropic API key." });
+      return;
+    }
+    body = { credential };
+    if (field("label")) body.label = field("label");
+    if (field("workspace_id")) body.workspace_id = field("workspace_id");
+    busyKey = "claude_code:add";
+  } else if (providerId === "gemini") {
+    const accessToken = field("access_token");
+    if (!accessToken) {
+      toast.error("Access token required", { description: "Paste an Antigravity access token." });
+      return;
+    }
+    body = { access_token: accessToken };
+    if (field("refresh_token")) body.refresh_token = field("refresh_token");
+    if (field("label")) body.label = field("label");
+    if (field("expiry_ms")) {
+      const expiry = Number(field("expiry_ms"));
+      if (!Number.isFinite(expiry) || expiry <= 0) {
+        toast.error("Invalid expiry", { description: "Expiry must be Unix milliseconds." });
+        return;
+      }
+      body.expiry_ms = expiry;
+    }
+    busyKey = "gemini:add";
+  } else {
+    return;
+  }
+  const submit = form.querySelector('button[type="submit"]');
+  if (submit instanceof HTMLButtonElement) submit.disabled = true;
+  void runSubscriptionMutation({
+    providerId,
+    busyKey,
+    body,
+    success: "Account saved.",
+    onApplied: (payload) => {
+      applySubscriptionAccountResponse(providerId, payload?.account);
+      form.reset();
+      subscriptionAddOpen.delete(providerId);
+    },
+  }).finally(() => {
+    if (submit instanceof HTMLButtonElement) submit.disabled = false;
+  });
 });
 
 const loadProviders = async () => {
   if (providersLoading) return;
-  void loadClaudeSubscription();
+  void loadClaudeAdminState();
   const token = getAdminToken();
   if (!adminAccessState.isAdmin || !hasAdminCredential()) {
     return;
@@ -4192,74 +4934,12 @@ const updateAccessPubkeysSummary = () => {
   setAccessValue(accessKernelPubkeys, formatPlural(kernelPubKeys.length, "key"));
 };
 
-let accessUpstreamLoading = false;
-let accessUpstreamLoadedAt = 0;
-const refreshAccessUpstreamSummary = async () => {
-  if (accessUpstreamLoading) return;
-  const token = getAdminToken();
-  if (!token && !hasAdminCredential()) {
-    setAccessValue(accessUpstreamSource, "Missing token");
-    setAccessValue(accessUpstreamExpiry, "Missing token");
-    setAccessValue(accessClaudeSource, "Missing token");
-    setAccessValue(accessClaudeHealth, "Missing token");
-    setAccessValue(accessClaudeWorkspace, "Missing token");
-    return;
-  }
-  accessUpstreamLoading = true;
-  if (!accessUpstreamLoadedAt) {
-    setAccessValue(accessUpstreamSource, "Loading...");
-    setAccessValue(accessUpstreamExpiry, "Loading...");
-    setAccessValue(accessClaudeSource, "Loading...");
-    setAccessValue(accessClaudeHealth, "Loading...");
-    setAccessValue(accessClaudeWorkspace, "Loading...");
-  }
-  try {
-    const res = await fetch(apiUrl("/health/providers"), {
-      cache: "no-store",
-      headers: { Authorization: `Bearer ${token}` },
-    });
-    const data = await res.json().catch(() => null);
-    const source = data?.codex?.source ?? "unknown";
-    const expirations = Array.isArray(data?.codex?.accounts)
-      ? data.codex.accounts.map((account) => account?.access_token_exp_ms).filter((value) => typeof value === "number")
-      : [];
-    const expMs = expirations.length ? Math.min(...expirations) : null;
-    // The Claude subscription tile mirrors the Codex tile from the same passive
-    // snapshot: where the credential came from, the tier's health, and the
-    // workspace it names.
-    const claude = data?.claude_code && typeof data.claude_code === "object" ? data.claude_code : null;
-    const claudeSource = claude?.credential?.source ?? (claude?.configured ? "configured" : "none");
-    const claudeHealth = typeof claude?.health?.state === "string" ? claude.health.state : "unknown";
-    setAccessValue(accessClaudeSource, claudeSource === "none" ? "None" : String(claudeSource));
-    setAccessValue(accessClaudeHealth, claudeHealth);
-    setAccessValue(accessClaudeWorkspace, claude?.workspace?.id ?? "Not selected");
-    if (!res.ok) {
-      if (accessUpstreamLoadedAt) return;
-      setAccessValue(accessUpstreamSource, source === "none" ? "None" : source);
-      setAccessValue(accessUpstreamExpiry, data?.error ?? "Unavailable");
-      return;
-    }
-    setAccessValue(accessUpstreamSource, source === "none" ? "None" : source);
-    setAccessValue(accessUpstreamExpiry, typeof expMs === "number" ? formatDate(expMs) : "Unknown");
-    accessUpstreamLoadedAt = Date.now();
-  } catch {
-    if (accessUpstreamLoadedAt) return;
-    setAccessValue(accessUpstreamSource, "Offline");
-    setAccessValue(accessUpstreamExpiry, "Offline");
-    setAccessValue(accessClaudeSource, "Offline");
-    setAccessValue(accessClaudeHealth, "Offline");
-    setAccessValue(accessClaudeWorkspace, "Offline");
-  } finally {
-    accessUpstreamLoading = false;
-  }
-};
-
 const refreshAccessOverview = async () => {
   updateAccessApiKeysSummary();
   updateAccessGithubSummary();
   updateAccessPubkeysSummary();
   await Promise.all([
-    refreshAccessUpstreamSummary(),
+    loadSubscriptions(),
     keysLoadedAt ? Promise.resolve() : refreshKeys(),
     kernelPubKeysLoadedAt ? Promise.resolve() : refreshKernelPubKeys(),
   ]);
@@ -8238,8 +8918,8 @@ const startAdminPrefetch = () => {
     },
     {
       key: "upstream",
-      load: refreshAccessUpstreamSummary,
-      ready: () => accessUpstreamLoadedAt > 0,
+      load: loadSubscriptions,
+      ready: () => subscriptionsLoadedAt > 0,
     },
     {
       key: "providers",
@@ -8325,6 +9005,8 @@ const loadAdminView = (view) => {
     // snapshot is loaded here too; it is prefetched on sign-in either way.
     void loadProviders();
     void loadProviderSelection();
+    void loadSubscriptions();
+    void loadClaudeAdminState();
   }
   if (view === "errors" && (!errorsLoadedAt || Date.now() - errorsLoadedAt >= 10_000)) {
     void loadAdminErrors();
@@ -8337,7 +9019,21 @@ const setAdminAccessState = (next) => {
     isAdmin: next?.isAdmin === true,
     isSuperAdmin: next?.isSuperAdmin === true,
   };
-  if (!adminAccessState.isAdmin) clearGeminiQuota();
+  if (!adminAccessState.isAdmin) {
+    clearGeminiQuota();
+    subscriptionsController?.abort();
+    subscriptionsController = null;
+    subscriptionsLoading = false;
+    subscriptionsLoadId += 1;
+    claudeAdminLoadId += 1;
+    claudeAdminLoading = false;
+    latestSubscriptions = null;
+    latestClaudeAdminState = null;
+    subscriptionsLoadedAt = 0;
+    subscriptionsError = "";
+    renderAccessSubscriptions();
+    renderSubscriptionManagement();
+  }
   document.body.dataset.authScope = adminAccessState.isAdmin ? "admin" : "none";
   updateLoadingAuthStatus();
   syncLoadingGate();
@@ -10006,38 +10702,52 @@ const renderProviderTierFilters = () => {
   updateProviderTierFilterChips();
 };
 
-/** One configured Codex subscription, as the API reports it. */
-const providersSubscriptionsFor = (entry) =>
-  Array.isArray(entry?.subscriptions)
-    ? entry.subscriptions.filter((subscription) => typeof subscription?.id === "string" && subscription.id)
-    : [];
-
-const providerSubscriptions = () => providersSubscriptionsFor(providerRosterEntry("codex"));
-
-/**
- * The Codex tier has two selection shapes: the `codex` umbrella means every
- * configured subscription, and individual subscription ids mean exactly those.
- * The staged set never holds both, so the panel (and the saved list) is always
- * unambiguous.
- */
-const providerSubscriptionSelected = (subscriptionId) =>
-  providerSelection.has("codex") || providerSelection.has(subscriptionId);
-
-/** A tier is active when its own id is checked, or when any of its subscriptions is. */
-const isProviderChecked = (providerId, selection = providerSelection) =>
-  providerId === "codex"
-    ? selection.has("codex") || providerSubscriptions().some((subscription) => selection.has(subscription.id))
-    : selection.has(providerId);
-
-const providerCodexSelection = () => {
-  const subscriptions = providerSubscriptions();
-  const selected = subscriptions.filter((subscription) => providerSubscriptionSelected(subscription.id)).length;
-  return { subscriptions, selected, total: subscriptions.length, all: providerSelection.has("codex") };
+/** One configured subscription, merged from the provider roster and the unified account view. */
+const providersSubscriptionsFor = (entry) => {
+  const providerId = typeof entry?.id === "string" ? entry.id : "";
+  const records = new Map();
+  for (const subscription of Array.isArray(entry?.subscriptions) ? entry.subscriptions : []) {
+    if (typeof subscription?.id !== "string" || !subscription.id) continue;
+    records.set(subscription.id, { ...subscription });
+  }
+  for (const account of subscriptionAccounts(providerId)) {
+    if (typeof account.selection_id !== "string" || !account.selection_id) continue;
+    const previous = records.get(account.selection_id) ?? {};
+    records.set(account.selection_id, {
+      ...previous,
+      id: account.selection_id,
+      label: account.label || previous.label || account.selection_id,
+      state: account.state,
+      active: account.active,
+    });
+  }
+  return [...records.values()];
 };
+
+const providerSubscriptions = (providerId = "codex") => providersSubscriptionsFor(providerRosterEntry(providerId));
+
+const isProviderChecked = (providerId, selection = providerSelection) =>
+  selection.has(providerId) || providerSubscriptions(providerId).some((subscription) => selection.has(subscription.id));
+
+const providerSubscriptionSelection = (providerId, selection = providerSelection) => {
+  const subscriptions = providerSubscriptions(providerId);
+  const all = selection.has(providerId);
+  const selected = all
+    ? subscriptions.length
+    : subscriptions.filter((subscription) => selection.has(subscription.id)).length;
+  return { subscriptions, selected, total: subscriptions.length, all };
+};
+
+const providerCodexSelection = () => providerSubscriptionSelection("codex");
 
 /** Staged ids that the loaded roster no longer describes: retired providers, gone subscriptions. */
 const providersMissingSelectionIds = () => {
-  const known = new Set([...providersRosterIds(), ...providerSubscriptions().map((subscription) => subscription.id)]);
+  const known = new Set([
+    ...providersRosterIds(),
+    ...SUBSCRIPTION_PROVIDERS.flatMap((provider) =>
+      providerSubscriptions(provider.id).map((subscription) => subscription.id)
+    ),
+  ]);
   return [...providerSelection].filter((id) => !known.has(id)).sort();
 };
 
@@ -10063,13 +10773,13 @@ const providersHasActiveTier = () => providersSelectableIds().some((id) => isPro
  * Selected ids in roster order, then the narrowed subscriptions, then staged
  * ids the roster no longer describes. An empty list clears the filter, so only
  * collapse to it when every provider is checked and there are no setup blocks.
- * A missing id is part of the operator's restriction until "Remove missing" drops it, so it is never
- * silently left out: a selection of only missing ids would otherwise serialize
- * to the empty list and re-enable every provider. The `codex` umbrella already
- * covers every configured subscription, so a missing subscription beside it is
- * not sent, exactly as the API would absorb it.
+ * A removed account id stays staged until the shared account list's explicit
+ * removal action, so it is never silently dropped from an untouched save. An
+ * umbrella covers every configured subscription, so a stale account beside its
+ * provider is not sent, exactly as the API would absorb it.
  */
 const providersSelectedIds = () => {
+  // An empty list clears the filter, so preserve a deliberate restriction.
   if (
     providersSelectionIsEmpty() ||
     providerRoster.every(
@@ -10077,14 +10787,19 @@ const providersSelectedIds = () => {
     )
   ) return [];
   const selected = providersRosterIds().filter((id) => providerSelection.has(id));
-  const umbrella = providerSelection.has("codex");
-  for (const subscription of providerSubscriptions()) {
-    if (providerSubscriptionSelected(subscription.id) && !umbrella) {
-      selected.push(subscription.id);
+  const umbrellas = new Set(SUBSCRIPTION_PROVIDERS.map((provider) => provider.id).filter((id) => providerSelection.has(id)));
+  for (const provider of SUBSCRIPTION_PROVIDERS) {
+    if (umbrellas.has(provider.id)) continue;
+    for (const subscription of providerSubscriptions(provider.id)) {
+      if (providerSelection.has(subscription.id)) selected.push(subscription.id);
     }
   }
+  // Missing subscription ids stay staged until the account list's explicit
+  // "Remove from selection" action. Unknown non-subscription ids are preserved too.
   for (const id of providersMissingSelectionIds()) {
-    if (!(umbrella && id.startsWith("codex:"))) selected.push(id);
+    const providerId = subscriptionSelectionIdProvider(id);
+    if (providerId && umbrellas.has(providerId)) continue;
+    selected.push(id);
   }
   return selected;
 };
@@ -10153,15 +10868,16 @@ const providerHealthFor = (entry) => {
 };
 
 const providerRoutingText = (id, checked) => {
-  if (checked !== providersSavedSelection.has(id)) return checked ? "Allow routing on save" : "Block routing on save";
+  if (checked !== isProviderChecked(id, providersSavedSelection))
+    return checked ? "Allow routing on save" : "Block routing on save";
   return checked ? "Routing allowed" : "Routing blocked";
 };
 
 const buildProviderOption = (entry) => {
   const id = entry.id;
-  const codex = id === "codex" ? providerCodexSelection() : null;
-  const checked = codex ? codex.all : providerSelection.has(id);
-  const partial = codex !== null && !codex.all && codex.selected > 0;
+  const subscriptions = providerSubscriptionSelection(id);
+  const checked = subscriptions.total > 0 ? subscriptions.all || subscriptions.selected > 0 : providerSelection.has(id);
+  const partial = subscriptions.total > 0 && !subscriptions.all && subscriptions.selected > 0;
   const option = document.createElement("label");
   option.dataset.providerOption = "";
   option.dataset.providerId = id;
@@ -10218,11 +10934,11 @@ const buildProviderOption = (entry) => {
     facts.push(`${formatNumber(Number(entry.model_count ?? 0))} catalog models`, ...(entry.endpoints ?? []));
     if (entry.status && entry.status !== "available") facts.push("Catalog unavailable");
   }
-  if (codex?.total) {
+  if (subscriptions.total) {
     facts.push(
-      codex.all
-        ? `${formatNumber(codex.total)} subscriptions`
-        : `${formatNumber(codex.selected)} of ${formatNumber(codex.total)} subscriptions`
+      subscriptions.all
+        ? `${formatNumber(subscriptions.total)} subscriptions`
+        : `${formatNumber(subscriptions.selected)} of ${formatNumber(subscriptions.total)} subscriptions`
     );
   } else if (health?.accountCount) facts.push(`${formatNumber(health.accountCount)} accounts`);
   const meta = document.createElement("span");
@@ -10240,58 +10956,11 @@ const buildProviderOption = (entry) => {
   return option;
 };
 
-/**
- * The subscription rows under the Codex provider. Checking one narrows the tier
- * to that account; the parent row keeps the tier itself switched on.
- */
-const buildProviderSubscriptions = (entry) => {
-  const list = document.createElement("div");
-  list.dataset.providerSubscriptions = "";
-  list.setAttribute("role", "group");
-  list.setAttribute("aria-label", `${entry.label} subscriptions`);
-  for (const subscription of providersSubscriptionsFor(entry)) {
-    const selected = providerSubscriptionSelected(subscription.id);
-    const row = document.createElement("label");
-    row.dataset.providerSubscription = "";
-    row.dataset.subscriptionId = subscription.id;
-    row.dataset.checked = selected ? "true" : "false";
-    if (providerSelection.has("codex")) row.dataset.inherited = "true";
-
-    const checkbox = document.createElement("input");
-    checkbox.type = "checkbox";
-    checkbox.dataset.providerSubscriptionToggle = subscription.id;
-    checkbox.checked = selected;
-
-    const body = document.createElement("span");
-    body.dataset.providerSubscriptionBody = "";
-    const name = document.createElement("span");
-    name.dataset.providerSubscriptionName = "";
-    name.textContent = subscription.label ?? subscription.id;
-    const meta = document.createElement("span");
-    meta.dataset.providerSubscriptionMeta = "";
-    const health =
-      latestProviderHealth?.codex?.accounts?.find?.((account) => account?.slot === subscription.slot) ?? null;
-    const facts = [`slot ${formatNumber(Number(subscription.slot ?? 0))}`];
-    if (health?.access_token_expired === true) facts.push("token expired");
-    else if (health?.refresh_recommended === true) facts.push("refresh due");
-    meta.textContent = facts.join(" · ");
-    body.append(name, meta);
-    row.append(checkbox, body);
-    list.append(row);
-  }
-  return list;
-};
-
 const buildProviderEntry = (entry) => {
   const container = document.createElement("div");
   container.dataset.providerEntry = "";
   container.dataset.providerId = entry.id;
   container.append(buildProviderOption(entry));
-  if (providersSubscriptionsFor(entry).length) container.append(buildProviderSubscriptions(entry));
-  if (entry.id === "claude_code") {
-    claudeSubscriptionControls.hidden = false;
-    container.append(claudeSubscriptionControls);
-  }
   return container;
 };
 
@@ -10315,17 +10984,22 @@ const invalidateProviderSelection = (message) => {
   providersVisibleIds = new Set();
   providerSelectionLoadedAt = 0;
   providerSelectionSaveError = "";
-  latestClaudeSubscription = null;
-  selectedClaudeAccountId = null;
-  claudeAccountDrafts.clear();
+  latestSubscriptions = null;
+  latestClaudeAdminState = null;
+  subscriptionsLoadedAt = 0;
+  subscriptionsError = "Sign in to load subscription accounts.";
+  subscriptionsController?.abort();
+  subscriptionsController = null;
+  subscriptionsLoading = false;
+  subscriptionsLoadId += 1;
+  claudeAdminLoadId += 1;
+  claudeAdminLoading = false;
+  subscriptionAddOpen.clear();
   claudeAccessDirty = false;
-  claudeAccessInput.value = "";
-  claudeAccountLabel.value = "";
-  claudeCredentialInput.value = "";
-  claudeWorkspaceInput.value = "";
-  claudeSubscriptionStatus.textContent = "";
-  claudeSubscriptionControls.querySelector("details").open = false;
-  renderClaudeSubscriptionControls();
+  claudeAccessDraft = "";
+  claudeAccessOpen = false;
+  renderAccessSubscriptions();
+  renderSubscriptionManagement();
   setProvidersSelectionBadge("unknown", "Not loaded");
   renderProvidersMessage(message);
   renderModelProviderFilters();
@@ -10341,16 +11015,6 @@ const providersEmptyWarning = () =>
 const providersRoutingWarnings = () => {
   const warnings = [];
   if (providersSelectionIsEmpty()) return warnings;
-  const missing = providersMissingSelectionIds();
-  if (missing.length) {
-    warnings.push(
-      `${formatNumber(missing.length)} saved ${
-        missing.length === 1 ? "subscription is" : "subscriptions are"
-      } no longer configured, so ${
-        missing.length === 1 ? "it" : "they"
-      } cannot serve; remove the missing entries to keep the selection honest.`
-    );
-  }
   const codex = providerCodexSelection();
   if (!providerSelection.has("codex") && codex.total && codex.selected > 0) {
     warnings.push(
@@ -10359,12 +11023,10 @@ const providersRoutingWarnings = () => {
       )} subscriptions; the other accounts stay unused.`
     );
   }
-  // A missing subscription can still enable Codex in routing, so do not
-  // promise paid fallback while the saved selection contains one.
-  if (!isProviderChecked("codex") && missing.length === 0) {
+  if (!isProviderChecked("codex")) {
     warnings.push("Codex is off; Codex subscription capacity stays unused.");
   }
-  if (!providerSelection.has("surplus") && !providerSelection.has("openlux")) {
+  if (!isProviderChecked("surplus") && !isProviderChecked("openlux")) {
     warnings.push("Both paid tiers are off; no paid fallback is available after subscription routing.");
   }
   return warnings;
@@ -10373,8 +11035,11 @@ const providersRoutingWarnings = () => {
 const providersHealthWarning = () => {
   const missing = providerRoster.filter(
     (entry) =>
-      entry.selectable !== false && !providerIntegrationUnavailable(entry) &&
-      isProviderChecked(entry.id) && providerHealthFor(entry)?.configured === false
+      entry.selectable !== false &&
+      !providerIntegrationUnavailable(entry) &&
+      isProviderChecked(entry.id) &&
+      providerHealthFor(entry)?.configured === false &&
+      !(SUBSCRIPTION_PROVIDER_BY_ID.has(entry.id) && providerSubscriptions(entry.id).length === 0)
   );
   if (!missing.length) return "";
   const labels = missing.map((entry) => entry.label ?? entry.id);
@@ -10388,7 +11053,7 @@ const providersHealthWarning = () => {
 const updateProvidersStatus = () => {
   const selectableIds = providersSelectableIds();
   const total = selectableIds.length;
-  const selected = providerSelection.size;
+  const selected = selectableIds.filter((id) => isProviderChecked(id)).length;
   const visibleCount = providersVisibleIds.size;
   const visibleSelectableIds = selectableIds.filter((id) => providersVisibleIds.has(id));
   const visibleSelectableCount = visibleSelectableIds.length;
@@ -10399,7 +11064,6 @@ const updateProvidersStatus = () => {
   const visibleFull = visibleSelectableIds.filter((id) => providerSelection.has(id)).length;
   const unsaved = providersHasUnsavedChanges();
   const saving = providerSelectionSaving;
-  const missingSelectionIds = providersMissingSelectionIds();
   const filterActive = unsaved ? providersSelectedIds().length > 0 : providersSavedFilterActive;
 
   const codex = providerCodexSelection();
@@ -10418,8 +11082,6 @@ const updateProvidersStatus = () => {
   } else if (!filterActive) {
     providersSummary.textContent = "No provider filter is saved. The gateway can route to any configured provider.";
   } else {
-    // A restriction naming only missing subscriptions leaves no tier active;
-    // the routing warnings below say why.
     const allowedList = allowedLabels.length ? ` · ${allowedLabels.join(", ")}` : "";
     providersSummary.textContent =
       `${formatNumber(allowedLabels.length)} of ${formatNumber(total)} providers allowed${allowedList}.` +
@@ -10450,14 +11112,12 @@ const updateProvidersStatus = () => {
   providersUncheckAllBtn.textContent = scoped
     ? `Uncheck ${formatNumber(visibleSelectableCount)} shown`
     : `Uncheck all ${formatNumber(visibleSelectableCount)}`;
-  providersDropMissingBtn.disabled = saving || missingSelectionIds.length === 0;
-  providersDropMissingBtn.textContent = missingSelectionIds.length
-    ? `Remove ${formatNumber(missingSelectionIds.length)} missing`
-    : "Remove missing";
-  providersDropMissingBtn.hidden = providerRoster.length === 0;
+  providersDropMissingBtn.disabled = true;
+  providersDropMissingBtn.textContent = "Remove missing";
+  // Removed accounts are surfaced only by the subscription account list.
+  providersDropMissingBtn.hidden = true;
   providersDiscardBtn.disabled = saving || !unsaved;
-  // Empty lists clear the filter, and missing-only selections cannot route.
-  // Require at least one checked roster tier before saving either restriction.
+  // Empty lists clear the filter, so require at least one live roster tier.
   providersSelectionSave.disabled = saving || !unsaved || !providersHasActiveTier();
 };
 
@@ -10488,9 +11148,12 @@ const applyProvidersSelection = (mutate) => {
   }
   for (const entry of providersList.querySelectorAll("[data-provider-entry]")) {
     const id = entry.dataset.providerId;
-    const codex = id === "codex" ? providerCodexSelection() : null;
-    const checked = codex ? codex.all : typeof id === "string" && providerSelection.has(id);
-    const partial = codex !== null && !codex.all && codex.selected > 0;
+    const subscriptions = typeof id === "string" ? providerSubscriptionSelection(id) : null;
+    const checked =
+      subscriptions && subscriptions.total > 0
+        ? subscriptions.all || subscriptions.selected > 0
+        : typeof id === "string" && providerSelection.has(id);
+    const partial = Boolean(subscriptions && subscriptions.total > 0 && !subscriptions.all && subscriptions.selected > 0);
     const option = entry.querySelector("[data-provider-option]");
     const checkbox = option?.querySelector("input[type=checkbox]");
     if (checkbox) {
@@ -10503,17 +11166,9 @@ const applyProvidersSelection = (mutate) => {
       const routing = option.querySelector("[data-provider-routing]");
       if (routing) routing.textContent = providerRoutingText(id, checked);
     }
-    for (const row of entry.querySelectorAll("[data-provider-subscription]")) {
-      const subscriptionId = row.dataset.subscriptionId;
-      const selected = typeof subscriptionId === "string" && providerSubscriptionSelected(subscriptionId);
-      const rowCheckbox = row.querySelector("input[type=checkbox]");
-      if (rowCheckbox) rowCheckbox.checked = selected;
-      row.dataset.checked = selected ? "true" : "false";
-      if (providerSelection.has("codex")) row.dataset.inherited = "true";
-      else delete row.dataset.inherited;
-    }
   }
   updateProvidersStatus();
+  renderSubscriptionManagement();
 };
 
 const loadProviderSelection = async (options = {}) => {
@@ -10568,6 +11223,7 @@ const loadProviderSelection = async (options = {}) => {
     renderModelProviderFilters();
     renderProviderTierFilters();
     renderProvidersPicker();
+    renderSubscriptionManagement();
     renderModelsPicker();
     return true;
   } catch (error) {
@@ -10583,13 +11239,14 @@ const loadProviderSelection = async (options = {}) => {
   }
 };
 
-const saveProviderSelection = async () => {
+const saveProviderSelection = async (options = {}) => {
   const token = getAdminToken();
   if (!token && !hasAdminCredential()) {
     setProvidersSelectionBadge("bad", "Missing token");
     return;
   }
-  if (providerSelectionSaving || !providersHasUnsavedChanges() || !providersHasActiveTier()) return;
+  if (providerSelectionSaving || !providersHasUnsavedChanges() || (!providersHasActiveTier() && options.allowClear !== true))
+    return;
   const saveContextId = providerSelectionContextId;
   const submittedSelection = new Set(providerSelection);
   const submittedIds = providersSelectedIds();
@@ -10629,6 +11286,7 @@ const saveProviderSelection = async () => {
     providerSelection = nextSelection;
     providerSelectionLoadedAt = Date.now();
     renderProvidersPicker();
+    renderSubscriptionManagement();
     toast.success(
       savedIds.length === 0
         ? "Filter cleared"
@@ -10656,6 +11314,7 @@ const discardProviderChanges = () => {
   providerSelectionSaveError = "";
   providerSelection = new Set(providersSavedSelection);
   renderProvidersPicker();
+  renderSubscriptionManagement();
   toast.success("Changes discarded");
 };
 
@@ -10691,32 +11350,30 @@ providersOnlyActiveInput.addEventListener("change", () => {
   renderProvidersPicker();
 });
 
-/** The `codex` umbrella and the individual subscription ids never coexist. */
+/** A provider id is the umbrella for all its live account ids; the two shapes never coexist. */
 const setProviderChecked = (providerId, checked) => {
   if (providerRosterEntry(providerId)?.selectable === false && !providersSavedSelection.has(providerId)) return;
-  if (providerId !== "codex") {
-    if (checked) providerSelection.add(providerId);
-    else providerSelection.delete(providerId);
+  const submissions = providerSubscriptions(providerId);
+  for (const subscription of submissions) providerSelection.delete(subscription.id);
+  if (checked) {
+    providerSelection.add(providerId);
     return;
   }
-  for (const subscription of providerSubscriptions()) providerSelection.delete(subscription.id);
-  if (checked) providerSelection.add("codex");
-  else {
-    providerSelection.delete("codex");
-    // Turning the tier off also covers subscriptions no longer in the roster.
-    for (const id of providerSelection) {
-      if (id.startsWith("codex:")) providerSelection.delete(id);
-    }
+  providerSelection.delete(providerId);
+  for (const id of providerSelection) {
+    if (subscriptionSelectionIdProvider(id) === providerId) providerSelection.delete(id);
   }
 };
 
 /** Narrowing to one subscription expands the umbrella, then drops that account. */
 const setSubscriptionChecked = (subscriptionId, checked) => {
-  const subscriptions = providerSubscriptions();
-  const all = providerSelection.has("codex");
+  const providerId = subscriptionSelectionIdProvider(subscriptionId);
+  if (!providerId) return;
+  const subscriptions = providerSubscriptions(providerId);
+  const all = providerSelection.has(providerId);
   if (!checked) {
     if (all) {
-      providerSelection.delete("codex");
+      providerSelection.delete(providerId);
       for (const subscription of subscriptions) {
         if (subscription.id !== subscriptionId) providerSelection.add(subscription.id);
       }
@@ -10727,22 +11384,20 @@ const setSubscriptionChecked = (subscriptionId, checked) => {
   }
   if (all) return;
   providerSelection.add(subscriptionId);
-  if (subscriptions.every((subscription) => providerSelection.has(subscription.id))) {
+  if (subscriptions.length > 0 && subscriptions.every((subscription) => providerSelection.has(subscription.id))) {
     for (const subscription of subscriptions) providerSelection.delete(subscription.id);
-    providerSelection.add("codex");
+    providerSelection.add(providerId);
   }
 };
 
 providersList.addEventListener("change", (event) => {
   const checkbox = event.target;
   if (!(checkbox instanceof HTMLInputElement) || checkbox.type !== "checkbox") return;
-  const subscriptionId = checkbox.dataset.providerSubscriptionToggle;
   const id = checkbox.dataset.providerToggle;
-  if (!subscriptionId && !id) return;
+  if (!id) return;
   providerSelectionSaveError = "";
-  if (subscriptionId) setSubscriptionChecked(subscriptionId, checkbox.checked);
-  else setProviderChecked(id, checkbox.checked);
-  if (providersOnlyActiveInput.checked || subscriptionId) {
+  setProviderChecked(id, checkbox.checked);
+  if (providersOnlyActiveInput.checked) {
     markProviderSelectionEdited();
     renderProvidersPicker();
   } else {
@@ -10910,7 +11565,7 @@ const hydrateAdminSnapshots = async () => {
     "/admin/kernel-usage?scope=repo&list=1",
     "/admin/codex/models",
     "/admin/defaults",
-    "/health/providers",
+    "/admin/subscriptions",
     "/admin/providers",
     "/admin/providers/capacity",
     "/admin/errors?limit=1",
@@ -11029,17 +11684,17 @@ const hydrateAdminSnapshots = async () => {
     if (result && !defaultsTouched) setDefaultsBadge("unknown", "Cached · refreshing");
   }
 
-  const upstreamPayload = cachedPayload(upstreamSnapshot);
-  if (upstreamPayload && accessUpstreamLoadedAt <= upstreamSnapshot.savedAt) {
-    const source = upstreamPayload?.codex?.source ?? "unknown";
-    const expirations = Array.isArray(upstreamPayload?.codex?.accounts)
-      ? upstreamPayload.codex.accounts
-          .map((account) => account?.access_token_exp_ms)
-          .filter((value) => typeof value === "number")
-      : [];
-    setAccessValue(accessUpstreamSource, source === "none" ? "None" : source);
-    setAccessValue(accessUpstreamExpiry, expirations.length ? formatDate(Math.min(...expirations)) : "Unknown");
-    accessUpstreamLoadedAt = upstreamSnapshot.savedAt;
+  const subscriptionsPayload = cachedPayload(upstreamSnapshot);
+  if (
+    subscriptionsPayload &&
+    typeof subscriptionsPayload.providers === "object" &&
+    subscriptionsLoadedAt <= upstreamSnapshot.savedAt
+  ) {
+    latestSubscriptions = subscriptionsPayload;
+    subscriptionsLoadedAt = upstreamSnapshot.savedAt;
+    subscriptionsError = "";
+    renderAccessSubscriptions();
+    renderSubscriptionManagement();
   }
 
   const providersPayload = cachedPayload(providersSnapshot);
@@ -11107,6 +11762,8 @@ setPasskeyUsersMessage("Sign in with Passport to manage passkey users.");
 setKernelListMessage(getKernelListMissingTokenMessage());
 setKernelQueueMessage(getKernelQueueMissingTokenMessage());
 setKernelPubKeysMessage("Sign in with Passport to load kernel attestation keys.");
+renderAccessSubscriptions();
+renderSubscriptionManagement();
 kernelFilterInput.value = "";
 kernelShowSelect.value = "all";
 switchKeysView("active");
@@ -11170,7 +11827,7 @@ tokenInput.addEventListener("input", () => {
   kernelListLoadedAt = 0;
   kernelQueueLoadedAt = 0;
   kernelPubKeysLoadedAt = 0;
-  accessUpstreamLoadedAt = 0;
+  subscriptionsLoadedAt = 0;
   providersLoadId += 1;
   providersLoading = false;
   providersLoadedAt = 0;
@@ -11389,7 +12046,7 @@ baseSelect.addEventListener("change", () => {
   kernelQueueLoadedAt = 0;
   kernelPubKeys = [];
   kernelPubKeysLoadedAt = 0;
-  accessUpstreamLoadedAt = 0;
+  subscriptionsLoadedAt = 0;
   providersLoadId += 1;
   providersLoading = false;
   providersLoadedAt = 0;
