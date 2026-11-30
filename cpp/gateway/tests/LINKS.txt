@@ -30,6 +30,7 @@ src/provider/venice_handlers.cpp: src/provider/venice.cpp src/chat/stream_transl
 # set of module objects that resolves the test object's undefined symbols (nm over the cached objects),
 # then confirmed by building through unit.sh.
 
+tests/subscription_pool_test.cpp: src/subscription/types.cpp src/subscription/lease.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
 tests/anthropic_replay_test.cpp: src/provider/anthropic_replay.cpp
 tests/anthropic_response_wire_test.cpp: src/provider/anthropic_response_wire.cpp
 tests/api_keys_test.cpp: src/api_keys.cpp src/utils.cpp
