@@ -311,16 +311,15 @@ namespace {
       request::rejectRawBodyOnce(req, overLimit ? "body_over_limit" : bytes->empty() ? "body_unavailable" : "body_partial");
       co_return imageRequestError("Multipart image edits must be no larger than 64 MiB.", "image");
     }
-    const auto reportReceivedStatus = request::receivedRawBodyRejection(req);
-    captured = request::captureRawBodyOnce(req, bytes, request::RawBodyStage::received);
     rt::FormParts form;
     try {
       const rt::InboundFormDecoder decoder(req.headers().get("content-type").value_or(""));
       form = decoder.decode(*bytes);
     } catch (...) {
-      if (captured && reportReceivedStatus) reportReceivedStatus(bytes->empty() ? "body_empty" : "body_invalid");
+      request::rejectRawBodyOnce(req, bytes->empty() ? "body_empty" : "body_invalid");
       co_return imageRequestError("Image edits must include valid multipart form data.");
     }
+    captured = request::captureRawBodyOnce(req, bytes, request::RawBodyStage::received);
     if (!captured) captured = request::captureRawBodyOnce(req, bytes);
     json::object body;
     if (const auto failure = collectImageEditFields(form, body)) co_return *failure;
