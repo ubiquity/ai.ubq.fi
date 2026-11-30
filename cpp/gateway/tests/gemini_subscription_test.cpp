@@ -35,6 +35,7 @@
 // src/sentinel/replay_retention_schema.cpp src/sentinel/replay_store.cpp src/sentinel/upstream_capture.cpp src/static.cpp src/storage/key_compatibility.cpp src/storage/kv.cpp src/storage/native_kv.cpp
 // src/storage/sqlite_readonly.cpp src/storage/value_compatibility.cpp src/systemone/handlers.cpp src/types.cpp src/upstream_wire.cpp src/utils.cpp
 #include "uos/admin/gemini_quota.hpp"
+#include "uos/models/codex_models_whitelist.hpp"
 #include "uos/api_key_policy.hpp"
 #include "uos/provider/gemini.hpp"
 #include "uos/rt/env.hpp"
@@ -45,6 +46,7 @@
 #include "uos/rt/process.hpp"
 #include "uos/rt/test_async.hpp"
 
+#include <algorithm>
 #include <optional>
 #include <string>
 #include <unistd.h>
@@ -495,4 +497,19 @@ ASYNC_TEST("Gemini selects the upstream tier from the requested reasoning effort
   EXPECT_EQ(second.status(), 200);
   ASSERT(calls.size() == 2);
   EXPECT_EQ(calls[1].model, "gemini-3.8-flash-high");
+}
+
+TEST("stored Gemini tier ids whitelist the merged family model") {
+  using uos::models::codex_models_whitelist::CodexModelsWhitelist;
+  using uos::models::codex_models_whitelist::normalizeWhitelistModelIds;
+  using uos::models::codex_models_whitelist::filterWhitelistedModelList;
+  const auto normalized = normalizeWhitelistModelIds(std::vector<std::string>{"gemini-4-neon-low", "gemini-3.8-flash-high", "gpt-6.2-sol"});
+  EXPECT(std::find(normalized.begin(), normalized.end(), "gemini-4-neon") != normalized.end());
+  EXPECT(std::find(normalized.begin(), normalized.end(), "gemini-3.8-flash") != normalized.end());
+  EXPECT(std::find(normalized.begin(), normalized.end(), "gpt-6.2-sol") != normalized.end());
+  const CodexModelsWhitelist whitelist{normalized, 1796060000000};
+  const json::array models{json::object{{"id", "gemini-4-neon"}}, json::object{{"id", "gemini-3.8-flash"}},
+    json::object{{"id", "gpt-6.2-sol"}}, json::object{{"id", "gemini-2.5-pro"}}};
+  const auto filtered = filterWhitelistedModelList(models, whitelist);
+  EXPECT_EQ(filtered.size(), std::size_t(3));
 }

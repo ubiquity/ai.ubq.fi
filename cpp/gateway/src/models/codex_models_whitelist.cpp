@@ -49,6 +49,8 @@
  * When the whitelist is empty/absent, returns the input unchanged.
  */
 #include "uos/models/codex_models_whitelist.hpp"
+
+#include "uos/provider/gemini.hpp"
 #include "uos/deepseek/waterfall.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/json.hpp"
@@ -63,7 +65,10 @@
 namespace uos::models::codex_models_whitelist {
   namespace {
     std::string canonicalWhitelistModelId(std::string id) {
-      return id == deepseek::waterfall::DEEPSEEK_WATERFALL_LEGACY_MODEL_ID ? std::string(deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID) : id;
+      if (id == deepseek::waterfall::DEEPSEEK_WATERFALL_LEGACY_MODEL_ID) return std::string(deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID);
+      // Gemini reasoning tiers are now one model per family; keep stored tier ids useful.
+      if (const auto selection = provider::gemini::geminiResolve(id, "")) return std::string(selection->model->id);
+      return id;
     }
     std::optional<std::string> modelIdFromRecord(const json::value& model) {
       auto id = utils::getString(rt::get(model, "slug"));
