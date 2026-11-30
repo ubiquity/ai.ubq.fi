@@ -15,6 +15,7 @@ CUSTOM_MODULE_KEYS = {
     "cpp/gateway/src/subscription/codex.cpp",
     "cpp/gateway/src/subscription/claude_code.cpp",
     "cpp/gateway/src/subscription/lease.cpp",
+    "cpp/gateway/src/subscription/gemini.cpp",
     "cpp/gateway/src/subscription/types.cpp",
 }
 

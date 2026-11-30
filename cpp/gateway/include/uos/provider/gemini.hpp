@@ -15,6 +15,7 @@
 #include "uos/upstream_auth.hpp"
 
 #include <array>
+#include <atomic>
 #include <functional>
 #include <optional>
 #include <string>
@@ -80,7 +81,9 @@ namespace uos::provider::gemini {
     json::object document;
   };
   std::optional<GeminiCredentials> geminiReadCredentials();
-  inline bool geminiCliConfigured() {
+
+  /** The owner-private legacy CLI token file, without consulting the KV roster. */
+  inline bool geminiLegacyCliConfigured() {
     try {
       if (!geminiOperatorOptIn()) return false;
       const auto directory = geminiStateDirectory();
@@ -94,6 +97,23 @@ namespace uos::provider::gemini {
       return false;
     }
   }
+
+  /**
+   * A process-local readiness hint refreshed by `geminiSubscriptionReady`.
+   * `geminiCliConfigured` remains synchronous for permission and legacy callers;
+   * the KV-backed catalog path refreshes this hint before it is consulted.
+   */
+  inline std::atomic<bool>& geminiSubscriptionAvailabilityHint() {
+    static std::atomic<bool> configured{false};
+    return configured;
+  }
+  inline bool geminiCliConfigured() {
+    return geminiOperatorOptIn() && (geminiSubscriptionAvailabilityHint().load(std::memory_order_relaxed) || geminiLegacyCliConfigured());
+  }
+  void setGeminiSubscriptionAvailabilityForTest(bool configured);
+
+  /** Operator opt-in and either one enabled KV account or the legacy CLI token. */
+  rt::Task<bool> geminiSubscriptionReady();
 
   struct GeminiTurnOptions {
     std::string model;
