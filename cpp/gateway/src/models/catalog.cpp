@@ -130,8 +130,10 @@ namespace {
         metadata::ModelMetadataHint hint;
         hint.context_window_tokens = definition.context_window_tokens;
         hint.max_context_window_tokens = definition.context_window_tokens;
-        hint.supported_reasoning_levels = json::array{definition.reasoning_effort};
-        hint.default_reasoning_effort = json::value(std::string(definition.reasoning_effort));
+        json::array levels;
+        for (const auto& level : definition.levels) levels.emplace_back(std::string(level.id));
+        hint.supported_reasoning_levels = std::move(levels);
+        hint.default_reasoning_effort = json::value(std::string(definition.default_level));
         metadata::ModelMetadataSources sources; sources.provider = hint;
         addPublicModelCatalogEntry(models, std::string(definition.id), provider, nullptr, sources);
         ++count.gemini;

@@ -283,16 +283,20 @@ json::array geminiCodexModels() {
   json::array result;
   if (!provider::gemini::geminiCliConfigured()) return result;
   for (const auto& definition : provider::gemini::GEMINI_MODELS) {
-    json::object row{{"slug", definition.id}, {"display_name", definition.display_name}, {"description", "Gemini through the signed-in Google Antigravity CLI."}, {"owned_by", "google"},
-      {"supported_endpoint_types", json::array{"openai-response", "openai-chat"}},
-      {"supported_reasoning_levels", json::array{json::object{{"effort", definition.reasoning_effort}, {"description", codexReasoningEffortDescription(std::string(definition.reasoning_effort))}}}},
-      {"default_reasoning_level", definition.reasoning_effort}, {"context_window", definition.context_window_tokens}, {"max_context_window", definition.context_window_tokens},
+    json::array levels;
+    for (const auto& level : definition.levels)
+      levels.emplace_back(json::object{{"effort", level.id}, {"description", codexReasoningEffortDescription(std::string(level.id))}});
+    json::object row{{"slug", definition.id}, {"display_name", definition.display_name}, {"description", "Gemini through the signed-in Google Antigravity subscription."},
+      {"owned_by", "google"}, {"supported_endpoint_types", json::array{"openai-response", "openai-chat"}},
+      {"supported_reasoning_levels", std::move(levels)}, {"default_reasoning_level", definition.default_level},
+      {"context_window", definition.context_window_tokens}, {"max_context_window", definition.context_window_tokens},
       {"auto_compact_token_limit", recent_model_context::deriveAutoCompactTokenLimit(definition.context_window_tokens)}};
     shellDefaults(row, 1000);
     result.push_back(std::move(row));
   }
   return result;
 }
+
 json::array withGeminiModels(json::array models) { return appendConfigured(std::move(models), geminiCodexModels()); }
 json::array openRouterCodexModels() {
   json::array result;

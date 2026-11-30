@@ -501,9 +501,11 @@ namespace uos::input_normalization {
     if (!enabled || !provider::gemini::geminiCliConfigured()) return data;
     json::array rows;
     for (const auto& definition : provider::gemini::GEMINI_MODELS) {
+      json::array levels;
+      for (const auto& level : definition.levels) levels.emplace_back(std::string(level.id));
       json::object row{{"id", definition.id}, {"object", "uos.model_capabilities"}, {"owned_by", "google"}, {"display_name", definition.display_name},
         {"upstream_provider", "gemini"}, {"supported_endpoints", json::array{"/v1/responses", "/v1/chat/completions"}},
-        {"supported_reasoning_levels", json::array{definition.reasoning_effort}}, {"default_reasoning_effort", definition.reasoning_effort}, {"reasoning_effort_wire_map", json::object{}},
+        {"supported_reasoning_levels", std::move(levels)}, {"default_reasoning_effort", definition.default_level}, {"reasoning_effort_wire_map", json::object{}},
         {"context_window_tokens", rt::makeNumber(definition.context_window_tokens)},
         {"max_context_window_tokens", rt::makeNumber(definition.context_window_tokens)},
         {"auto_compact_token_limit_tokens", rt::makeNumber(definition.context_window_tokens * 0.8)},
