@@ -1,7 +1,10 @@
+// Google Antigravity Gemini subscription provider. The transport is the same
+// Cloud Code endpoint the official CLI calls directly, with the gateway owning
+// the OAuth refresh. See `provider/gemini.hpp` for the contract.
 #include "uos/provider/gemini.hpp"
 
 #include "uos/admin/gemini_quota.hpp"
-#include "uos/chat/stream_translation.hpp"
+#include "uos/api_key_policy.hpp"
 #include "uos/deepseek/responses_payload.hpp"
 #include "uos/deepseek/responses_stream.hpp"
 #include "uos/http.hpp"
@@ -12,24 +15,25 @@
 #include "uos/responses_request.hpp"
 #include "uos/upstream_wire.hpp"
 #include "uos/utils.hpp"
+#include "uos/chat/stream_translation.hpp"
 
 #include "uos/rt/abort.hpp"
 #include "uos/rt/clock.hpp"
-#include "uos/rt/console.hpp"
 #include "uos/rt/crypto.hpp"
+#include "uos/rt/date.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/fs.hpp"
+#include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/limits.hpp"
 #include "uos/rt/number.hpp"
-#include "uos/rt/process.hpp"
+#include "uos/rt/regex.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/text_codec.hpp"
 
 #include <algorithm>
-#include <array>
-#include <csignal>
 #include <exception>
+#include <map>
 #include <memory>
 #include <optional>
 #include <string>
@@ -41,10 +45,11 @@ namespace uos::provider::gemini {
   namespace {
     namespace tel = openai_telemetry;
     namespace payload = deepseek::responses_payload;
-    constexpr std::size_t MAX_PROMPT_BYTES = 8 * 1024 * 1024;
-    constexpr auto MAX_STDOUT_BYTES = rt::limits::kJsonDocumentBytes;
-    constexpr auto MAX_STDERR_BYTES = std::min<std::size_t>(128 * 1024, rt::limits::kTextInputBytes);
-    constexpr auto MAX_LINE_BYTES = std::min<std::size_t>(4 * 1024 * 1024, rt::limits::kSseLineBytes);
+    constexpr std::size_t MAX_STREAM_BYTES = 24 * 1024 * 1024;
+    constexpr std::size_t MAX_ERROR_BYTES = 64 * 1024;
+    constexpr std::size_t MAX_SCHEMA_DEPTH = 24;
+    constexpr double GEMINI_TOKEN_REFRESH_TIMEOUT_MS = 30'000;
+    const rt::Regex BEARER_SAFE(R"xyz(^[A-Za-z0-9._~+/=-]+$)xyz", "");
 
     struct GeminiError : rt::JsError {
       int status_code;
@@ -70,91 +75,265 @@ namespace uos::provider::gemini {
       return rt::Number::isFinite(number) && number >= 0 ? std::optional(number) : std::nullopt;
     }
 
-    json::value jsonOrNull(const json::value* value) { return value ? *value : json::value(nullptr); }
-
-    payload::DeepSeekResponsesEcho responsesEcho(const json::object& rawRecord) {
-      const auto field = [&rawRecord](const char* key) { return jsonOrNull(rt::get(rawRecord, key)); };
-      const auto instructions = rt::getString(rawRecord, "instructions");
-      return payload::DeepSeekResponsesEcho{field("tools"), field("tool_choice"), field("parallel_tool_calls"),
-        instructions && !rt::trim(*instructions).empty() ? std::optional<std::string>(*instructions) : std::nullopt};
+    /** Removes `$schema`, `additionalProperties` and other unsupported JSON Schema keywords. */
+    json::value sanitizeSchema(const json::value& input, std::size_t depth = 0) {
+      if (depth > MAX_SCHEMA_DEPTH || !input.is_object()) return input;
+      json::object result;
+      for (const auto& [key, value] : input.as_object()) {
+        auto outKey = key;
+        if (key == "type" && value.is_string()) {
+          const auto lower = rt::toString(value);
+          if (lower == "object") result[outKey] = "OBJECT";
+          else if (lower == "array") result[outKey] = "ARRAY";
+          else if (lower == "string") result[outKey] = "STRING";
+          else if (lower == "number" || lower == "integer") result[outKey] = "NUMBER";
+          else if (lower == "boolean") result[outKey] = "BOOLEAN";
+          else if (lower == "null") result[outKey] = "NULL";
+          else result[outKey] = value;
+          continue;
+        }
+        if (key == "properties" || key == "patternProperties" || key == "$defs" || key == "definitions") {
+          json::object nested;
+          if (value.is_object()) for (const auto& [name, schema] : value.as_object()) nested[name] = sanitizeSchema(schema, depth + 1);
+          result[outKey] = std::move(nested);
+          continue;
+        }
+        if (key == "items" || key == "prefixItems" || key == "anyOf" || key == "oneOf" || key == "allOf") {
+          if (value.is_array()) {
+            json::array items;
+            for (const auto& schema : value.as_array()) items.push_back(sanitizeSchema(schema, depth + 1));
+            result[outKey] = std::move(items);
+          } else if (value.is_object()) {
+            result[outKey] = sanitizeSchema(value, depth + 1);
+          }
+          continue;
+        }
+        if (key == "additionalProperties" || key == "additional_properties" || key == "$schema" || key == "$id" || key == "$ref" ||
+            key == "definitions") {
+          if (key == "$schema" || key == "$id") continue;
+          if (key == "additionalProperties" && value.is_object()) {
+            result[outKey] = sanitizeSchema(value, depth + 1);
+            continue;
+          }
+          result[outKey] = value;
+          continue;
+        }
+      }
+      return json::value(std::move(result));
     }
 
-    const json::object* declaredTool(const json::value& tool) {
-      if (!tool.is_object()) return nullptr;
-      const auto* function = rt::getObject(tool, "function");
-      return function ? function : &tool.as_object();
+    json::object declaredTool(const json::value& tool) {
+      const json::object* function = tool.is_object() ? rt::getObject(tool, "function") : nullptr;
+      if (!function) function = tool.is_object() ? &tool.as_object() : nullptr;
+      if (!function) return {};
+      json::object declaration;
+      const auto name = rt::getString(*function, "name");
+      if (!name || name->empty()) return {};
+      declaration["name"] = *name;
+      if (const auto description = rt::getString(*function, "description")) declaration["description"] = *description;
+      if (const auto* parameters = rt::get(*function, "parameters"); parameters && parameters->is_object()) {
+        declaration["parameters"] = sanitizeSchema(*parameters);
+      } else {
+        declaration["parameters"] = json::object{{"type", "OBJECT"}};
+      }
+      return declaration;
     }
 
-    bool hasDeclaredTool(const json::object& rawRecord, std::string_view name) {
-      const auto* tools = rt::getArray(rawRecord, "tools");
-      if (!tools) return false;
-      return std::any_of(tools->begin(), tools->end(), [name](const auto& tool) {
-        const auto* function = declaredTool(tool);
-        return function && rt::getString(*function, "name") == name;
-      });
+    json::array declarationsFor(const json::object& rawRecord) {
+      json::array declarations;
+      json::object builtins;
+      const auto add = [&declarations](json::object declaration) {
+        if (declaration.empty()) return;
+        const std::string name = std::string(*rt::getString(declaration, "name"));
+        for (const auto& existing : declarations) if (rt::getString(existing, "name") == name) return;
+        declarations.push_back(std::move(declaration));
+      };
+      if (const auto* tools = rt::getArray(rawRecord, "tools")) {
+        for (const auto& tool : *tools) add(declaredTool(tool));
+      }
+      if (const auto* tools = rt::getArray(rawRecord, "functions")) {
+        for (const auto& tool : *tools) add(declaredTool(tool));
+      }
+      return declarations;
     }
 
-    struct ToolCall {
-      std::string name;
-      std::string arguments;
+    struct RequestParts {
+      json::array contents;
+      std::optional<std::string> instructions{};
     };
 
-    std::optional<std::string> textFromContent(const ::uos::types::MessageContentItem& item) {
+    /** Codex replay omits the tool name on output items; recover it by call id. */
+    using CallNames = std::map<std::string, std::string>;
+
+    /** The assistant text plus the `thoughtSignature` replay data of one call. */
+    struct PendingCall {
+      std::string name;
+      std::string arguments;
+      std::string call_id;
+      std::optional<std::string> signature;
+    };
+
+    json::object toolCallPart(const PendingCall& call) {
+      json::object functionCall{{"name", call.name}, {"args", rt::jsonParse(call.arguments)}};
+      if (!call.call_id.empty()) functionCall["id"] = call.call_id;
+      json::object part{{"functionCall", std::move(functionCall)}};
+      // Gemini requires a thought signature on replayed calls. The placeholder
+      // validator is the documented way to replay calls from a foreign store.
+      part["thoughtSignature"] = call.signature.value_or("skip_thought_signature_validator");
+      return part;
+    }
+
+    json::object functionResponsePart(const std::string& name, const std::string& output, const std::string& callId) {
+      json::value parsed;
+      try {
+        parsed = rt::jsonParse(output);
+      } catch (...) {
+      }
+      json::object response;
+      if (parsed.is_object() && parsed.as_object().size() <= 8) response = parsed.as_object();
+      else response["output"] = output;
+      json::object functionResponse{{"name", name}, {"response", std::move(response)}};
+      if (!callId.empty()) functionResponse["id"] = callId;
+      return json::object{{"functionResponse", std::move(functionResponse)}};
+    }
+
+    struct Accumulator {
+      std::optional<std::pair<std::string, std::vector<json::object>>> pending;
+      json::array contents;
+
+      void flush() {
+        if (!pending || pending->second.empty()) return;
+        contents.push_back(json::object{{"role", pending->first}, {"parts", std::move(pending->second)}});
+        pending.reset();
+      }
+      void part(const std::string& role, json::object value) {
+        if (!pending || pending->first != role) {
+          flush();
+          pending.emplace(role, std::vector<json::object>{});
+        }
+        pending->second.push_back(std::move(value));
+      }
+      void text(const std::string& role, const std::string& value) {
+        if (rt::trim(value).empty()) return;
+        part(role, json::object{{"text", value}});
+      }
+    };
+
+    std::string roleFor(std::string_view role) { return role == "assistant" || role == "model" ? "model" : "user"; }
+
+    std::optional<std::string> textField(const ::uos::types::MessageContentItem& item) {
       if (const auto* text = std::get_if<::uos::types::MessageContentItemInputText>(&item)) return text->text;
       if (const auto* text = std::get_if<::uos::types::MessageContentItemOutputText>(&item)) return text->text;
       return std::nullopt;
     }
 
-    struct Prompt {
-      std::string text;
-      std::optional<std::string> schema{};
-    };
+    std::string textOrEmpty(const std::optional<std::string_view>& value) { return value ? std::string(*value) : std::string(); }
 
-    std::string jsonText(const json::value& value) {
-      return value.is_string() ? rt::toString(value) : rt::jsonStringify(value);
+    std::string toolOutputText(const json::object& item, bool responses) {
+      const auto* output = rt::get(item, "output");
+      if (!output) return std::string();
+      if (output->is_string()) return std::string(output->get_string());
+      if (responses && output->is_array()) {
+        std::string joined;
+        for (const auto& entry : output->as_array())
+          if (const auto text = rt::getString(entry, "text")) joined += std::string(joined.empty() ? "" : "\n") + std::string(*text);
+        if (!joined.empty()) return joined;
+      }
+      return rt::jsonStringify(*output);
     }
 
-    void appendGenericInputItem(std::string& prompt, const json::object& item) {
-      const auto type = rt::getString(item, "type").value_or("");
-      if (type == "function_call" || type == "custom_tool_call") {
-        const auto name = rt::getString(item, "name").value_or("");
-        const auto* argumentValue = rt::get(item, "arguments");
-        const std::string arguments = argumentValue ? jsonText(*argumentValue) : std::string(rt::getString(item, "input").value_or(""));
-        prompt += "\n\nAssistant tool call:\n" + std::string(name) + "\nArguments:\n" + std::string(arguments);
-        return;
-      }
-      if (type == "function_call_output" || type == "custom_tool_call_output") {
-        const auto callId = rt::getString(item, "call_id").value_or("");
-        const auto* output = rt::get(item, "output");
-        prompt += "\n\nTool result for " + std::string(callId) + ":\n" + (output ? jsonText(*output) : std::string());
-        return;
-      }
-      if (type == "reasoning") return;
-      throw GeminiError(400, "gemini_unsupported_content", "Gemini subscription does not support input item type " + std::string(type) + ".");
+    void appendCall(Accumulator& out, const json::object& record, CallNames& names) {
+      const auto* arguments = rt::get(record, "arguments");
+      PendingCall call{textOrEmpty(rt::getString(record, "name")),
+        arguments ? (arguments->is_string() ? std::string(arguments->get_string()) : rt::jsonStringify(*arguments)) : std::string("{}"),
+        textOrEmpty(rt::getString(record, "call_id")), std::nullopt};
+      if (const auto signature = rt::getString(record, "thoughtSignature")) call.signature = std::string(*signature);
+      if (const auto input = rt::getString(record, "input")) call.arguments = std::string(*input);
+      if (!call.call_id.empty()) names[call.call_id] = call.name;
+      out.part("model", toolCallPart(call));
     }
 
-    void appendToolProtocol(std::string& prompt, const json::object& rawRecord) {
-      const auto* tools = rt::get(rawRecord, "tools");
-      if (!tools || tools->is_null() || (tools->is_array() && tools->as_array().empty())) {
-        prompt += "\n\nAnswer the latest user request directly. Do not invoke tools, browse, execute commands, or modify files.";
-        return;
+    RequestParts projectResponses(const json::object& rawRecord, const std::vector<::uos::types::ResponseInputItem>& input) {
+      RequestParts out;
+      Accumulator accumulator;
+      CallNames names;
+      std::vector<std::string> instructions;
+      if (const auto value = rt::getString(rawRecord, "instructions"))
+        if (!rt::trim(*value).empty()) instructions.push_back(std::string(*value));
+      for (const auto& item : input) {
+        if (const auto* message = std::get_if<::uos::types::ResponseMessageItem>(&item)) {
+          if (message->role == "developer" || message->role == "system") {
+            for (const auto& content : message->content)
+              if (const auto text = textField(content); text && !rt::trim(*text).empty()) instructions.push_back(std::string(*text));
+            continue;
+          }
+          for (const auto& content : message->content) {
+            const auto text = textField(content);
+            if (text) accumulator.text(roleFor(message->role), *text);
+          }
+          continue;
+        }
+        const auto& record = std::get<json::object>(item);
+        const auto type = rt::getString(record, "type").value_or("");
+        if (type == "function_call" || type == "custom_tool_call") {
+          appendCall(accumulator, record, names);
+          continue;
+        }
+        if (type == "function_call_output" || type == "custom_tool_call_output") {
+          const std::string callId = textOrEmpty(rt::getString(record, "call_id"));
+          const auto declared = textOrEmpty(rt::getString(record, "name"));
+          const auto known = names.find(callId);
+          const std::string name = !declared.empty() ? declared : known != names.end() ? known->second : std::string();
+          accumulator.part("user", functionResponsePart(name, toolOutputText(record, true), callId));
+          continue;
+        }
+        if (type == "reasoning") continue;
+        throw GeminiError(400, "gemini_unsupported_content", "Gemini subscription does not support input item type " + std::string(type) + ".");
       }
-      prompt += "\n\nThe Codex client owns tool execution. Available tool declarations:\n" + rt::jsonStringify(*tools);
-      prompt += "\n\nWhen a tool is needed, reply with exactly one JSON object and no markdown or other text: "
-                R"({"type":"tool_call","name":"<exact tool name>","arguments":{...}})";
-      prompt += "\nUse only a name present in the declarations and supply arguments that satisfy its parameter schema. "
-                "The client will execute the call and return a function_call_output item. When no tool is needed, answer normally without a tool_call object.";
+      accumulator.flush();
+      if (accumulator.contents.empty()) throw GeminiError(400, "gemini_empty_prompt", "Gemini subscription requires non-empty input.");
+      out.contents = std::move(accumulator.contents);
+      if (!instructions.empty()) out.instructions = rt::join(instructions, "\n\n");
+      return out;
     }
 
-    void appendMessage(std::string& prompt, std::string_view role, const std::vector<::uos::types::MessageContentItem>& content) {
-      std::vector<std::string> text;
-      for (const auto& item : content) {
-        const auto part = textFromContent(item);
-        if (!part) throw GeminiError(400, "gemini_unsupported_content", "Gemini subscription accepts text content only.");
-        if (!rt::trim(*part).empty()) text.push_back(*part);
+    RequestParts projectChat(const json::object& rawRecord) {
+      const auto* messages = rt::getArray(rawRecord, "messages");
+      if (!messages) throw GeminiError(400, "gemini_invalid_messages", "messages must be an array.");
+      RequestParts out;
+      Accumulator accumulator;
+      CallNames names;
+      std::vector<std::string> instructions;
+      bool sawText = false;
+      for (std::size_t index = 0; index < messages->size(); ++index) {
+        const auto normalized = input_normalization::normalizeChatMessage((*messages)[index], static_cast<double>(index));
+        if (const auto* failure = std::get_if<input_normalization::NormalizationResultNotOk>(&normalized))
+          throw GeminiError(400, "gemini_invalid_messages", failure->message);
+        const auto& value = std::get<input_normalization::NormalizationResultOk<input_normalization::NormalizedChatMessage>>(normalized).value;
+        if (value.instruction && !rt::trim(*value.instruction).empty()) instructions.push_back(std::string(*value.instruction));
+        for (const auto& entry : value.input) {
+          if (const auto* message = std::get_if<::uos::types::ResponseMessageItem>(&entry)) {
+            for (const auto& content : message->content) {
+              const auto text = textField(content);
+              if (!text) continue;
+              sawText = sawText || !rt::trim(*text).empty();
+              accumulator.text(roleFor(message->role), *text);
+            }
+            continue;
+          }
+          const auto& record = std::get<json::object>(entry);
+          const auto type = rt::getString(record, "type").value_or("");
+          if (type == "function_call") appendCall(accumulator, record, names);
+          else if (type == "function_call_output")
+            accumulator.part("user", functionResponsePart(textOrEmpty(rt::getString(record, "name")), toolOutputText(record, false),
+              textOrEmpty(rt::getString(record, "call_id"))));
+        }
       }
-      if (text.empty()) return;
-      prompt += "\n\n" + std::string(role) + ":\n" + rt::join(text, "\n");
+      accumulator.flush();
+      if (!sawText) throw GeminiError(400, "gemini_empty_prompt", "Gemini subscription requires non-empty messages.");
+      out.contents = std::move(accumulator.contents);
+      if (!instructions.empty()) out.instructions = rt::join(instructions, "\n\n");
+      return out;
     }
 
     std::optional<std::string> jsonSchemaForResponses(const json::object& rawRecord) {
@@ -162,215 +341,400 @@ namespace uos::provider::gemini {
       const auto* format = text ? rt::getObject(*text, "format") : nullptr;
       if (!format) return std::nullopt;
       const auto type = rt::getString(*format, "type");
-      if (type == std::optional<std::string_view>("json_object")) return std::string(R"({"type":"object"})");
+      if (type == std::optional<std::string_view>("json_object")) return std::string(R"({"type":"OBJECT"})");
       if (type != std::optional<std::string_view>("json_schema")) return std::nullopt;
       const auto* schema = rt::get(*format, "schema");
-      return schema ? std::optional<std::string>(rt::jsonStringify(*schema)) : std::nullopt;
+      return schema ? std::optional<std::string>(rt::jsonStringify(sanitizeSchema(*schema))) : std::nullopt;
     }
 
     std::optional<std::string> jsonSchemaForChat(const json::object& rawRecord) {
       const auto* format = rt::getObject(rawRecord, "response_format");
       if (!format) return std::nullopt;
       const auto type = rt::getString(*format, "type");
-      if (type == std::optional<std::string_view>("json_object")) return std::string(R"({"type":"object"})");
+      if (type == std::optional<std::string_view>("json_object")) return std::string(R"({"type":"OBJECT"})");
       if (type != std::optional<std::string_view>("json_schema")) return std::nullopt;
       const auto* definition = rt::getObject(*format, "json_schema");
       const auto* schema = definition ? rt::get(*definition, "schema") : nullptr;
-      return schema ? std::optional<std::string>(rt::jsonStringify(*schema)) : std::nullopt;
+      return schema ? std::optional<std::string>(rt::jsonStringify(sanitizeSchema(*schema))) : std::nullopt;
     }
 
-    Prompt promptForResponses(const json::object& rawRecord, const std::vector<::uos::types::ResponseInputItem>& input) {
-      Prompt result;
-      const auto instructions = rt::getString(rawRecord, "instructions");
-      if (instructions && !rt::trim(*instructions).empty()) result.text = "System instructions:\n" + std::string(*instructions);
-      for (const auto& item : input) {
-        if (const auto* message = std::get_if<::uos::types::ResponseMessageItem>(&item)) {
-          const std::string role = message->role == "assistant" ? "Assistant" : message->role == "developer" || message->role == "system" ? "Developer" : "User";
-          appendMessage(result.text, role, message->content);
-          continue;
-        }
-        appendGenericInputItem(result.text, std::get<json::object>(item));
-      }
-      if (rt::trim(result.text).empty()) throw GeminiError(400, "gemini_empty_prompt", "Gemini subscription requires non-empty input.");
-      appendToolProtocol(result.text, rawRecord);
-      result.schema = jsonSchemaForResponses(rawRecord);
-      return result;
+    constexpr std::string_view MODEL_INSTRUCTIONS =
+      "You are serving as the model behind an OpenAI-compatible gateway used by Codex clients. "
+      "Follow the client instructions exactly. When the client declares tools, call them through the native "
+      "function-calling interface; the client executes them and returns the results.";
+
+  }  // namespace
+
+  // ---- Credentials ---------------------------------------------------------
+
+  std::optional<std::string> geminiStateDirectory() {
+    const auto home = rt::env::get("HOME");
+    if (!home || home->empty()) return std::nullopt;
+    return rt::path::join(*home, ".gemini/antigravity-cli");
+  }
+
+  namespace {
+    std::optional<std::string> credentialPath() {
+      const auto directory = geminiStateDirectory();
+      if (!directory) return std::nullopt;
+      return rt::path::join(*directory, "antigravity-oauth-token");
     }
 
-    Prompt promptForChat(const json::object& rawRecord) {
-      const auto* messages = rt::getArray(rawRecord, "messages");
-      if (!messages) throw GeminiError(400, "gemini_invalid_messages", "messages must be an array.");
-      Prompt result;
-      for (std::size_t index = 0; index < messages->size(); ++index) {
-        const auto normalized = input_normalization::normalizeChatMessage((*messages)[index], static_cast<double>(index));
-        if (const auto* failure = std::get_if<input_normalization::NormalizationResultNotOk>(&normalized)) {
-          throw GeminiError(400, "gemini_invalid_messages", failure->message);
-        }
-        const auto& value = std::get<input_normalization::NormalizationResultOk<input_normalization::NormalizedChatMessage>>(normalized).value;
-        if (value.instruction && !rt::trim(*value.instruction).empty()) result.text += (result.text.empty() ? "System instructions:\n" : "\n\n") + *value.instruction;
-        for (const auto& item : value.input) {
-          if (const auto* message = std::get_if<::uos::types::ResponseMessageItem>(&item)) {
-            const std::string role = message->role == "assistant" ? "Assistant" : message->role == "developer" || message->role == "system" ? "Developer" : "User";
-            appendMessage(result.text, role, message->content);
-            continue;
-          }
-          appendGenericInputItem(result.text, std::get<json::object>(item));
-        }
-      }
-      if (rt::trim(result.text).empty()) throw GeminiError(400, "gemini_empty_prompt", "Gemini subscription requires non-empty messages.");
-      appendToolProtocol(result.text, rawRecord);
-      result.schema = jsonSchemaForChat(rawRecord);
-      return result;
+    double parseExpiry(const json::object& token) {
+      const auto raw = rt::getString(token, "expiry");
+      if (!raw) return 0;
+      const double parsed = rt::Date::parse(*raw);
+      return rt::Number::isFinite(parsed) ? parsed : 0;
     }
+  }  // namespace
 
-    std::optional<ToolCall> parseToolCall(const std::string& response, const json::object& rawRecord) {
-      const std::string trimmed = rt::trim(response);
-      if (trimmed.empty() || trimmed.front() != '{') return std::nullopt;
-      json::value parsed;
-      try {
-        parsed = rt::jsonParse(trimmed);
-      } catch (...) {
-        return std::nullopt;
-      }
-      if (!parsed.is_object()) return std::nullopt;
-      const auto type = rt::getString(parsed, "type");
-      if (type != std::optional<std::string_view>("tool_call") && type != std::optional<std::string_view>("function_call")) return std::nullopt;
-      const auto name = rt::getString(parsed, "name");
-      if (!name || !hasDeclaredTool(rawRecord, *name)) return std::nullopt;
-      const auto* arguments = rt::get(parsed, "arguments");
-      return ToolCall{std::string(*name), arguments ? jsonText(*arguments) : std::string("{}")};
-    }
-
-    std::string agyPath() {
-      const auto home = rt::env::get("HOME");
-      if (!home || home->empty()) throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI home is unavailable.");
-      const std::string path = rt::path::join(*home, ".local/bin/agy");
-      try {
-        const auto info = rt::fs::lstatSync(path);
-        if (info.isFile() && !info.isSymbolicLink() && info.uid == rt::process::getuid() && info.nlink == 1 &&
-            (info.mode & 077) == 0 && (info.mode & 0100) != 0) return path;
-      } catch (const rt::fs::ErrnoError&) {
-      }
-      throw GeminiError(503, "gemini_cli_unavailable", "The owner-private Antigravity CLI executable is unavailable.");
-    }
-
-    std::string workRoot() {
-      const std::string data = rt::path::resolve(rt::process::cwd(), ".data");
-      if (!rt::fs::existsSync(data)) rt::fs::mkdirSync(data, {.mode = 0700});
-      const auto info = rt::fs::lstatSync(data);
-      if (!info.isDirectory() || info.isSymbolicLink() || info.uid != rt::process::getuid() || (info.mode & 077) != 0) {
-        throw GeminiError(503, "gemini_cli_workspace_unavailable", "The Gemini workspace parent is not owner-private.");
-      }
-      return data;
-    }
-
-    using PipeReader = rt::ReadableStreamDefaultReader<rt::ByteChunk>;
-
-    rt::Task<std::string> readBounded(PipeReader reader, std::size_t maximum, std::string_view label, bool jsonLines = false) {
-      std::string output;
-      std::size_t lineBytes = 0;
-      for (;;) {
-        auto reading = reader.read();
-        const auto result = co_await std::move(reading);
-        if (result.done) break;
-        if (!result.value) continue;
-        if (result.value->size() > maximum - output.size()) {
-          throw GeminiError(502, "gemini_output_too_large", std::string(label) + " exceeded its gateway limit.");
-        }
-        const std::string_view bytes(reinterpret_cast<const char*>(result.value->data()), result.value->size());
-        if (jsonLines) {
-          for (const char byte : bytes) {
-            if (byte == '\n') lineBytes = 0;
-            else if (++lineBytes > MAX_LINE_BYTES)
-              throw GeminiError(502, "gemini_output_too_large", "Antigravity emitted an oversized stream-json event.");
-          }
-        }
-        output.append(bytes);
-      }
-      co_return output;
-    }
-
-    rt::Task<void> endChildInput(rt::process::FileSink sink) {
-      const auto ending = sink.end();
-      try {
-        co_await ending.wait();
-      } catch (const rt::fs::ErrnoError& error) {
-        // A CLI that exits early may still send a terminal error on its output pipes.
-        if (error.code != "EPIPE") throw;
-        sink.close();
-      }
-    }
-
-    std::vector<std::string> deniedActions(const json::value* value) {
-      std::vector<std::string> actions;
-      if (!value || !value->is_array()) return actions;
-      for (const auto& entry : value->as_array()) {
-        std::string action;
-        if (const auto type = utils::getString(rt::get(entry, "action"))) action = *type;
-        if (const auto name = utils::getString(rt::get(entry, "display_name"))) action += (action.empty() ? "" : ":") + *name;
-        if (!action.empty()) actions.push_back(std::move(action));
-      }
-      return actions;
-    }
-
-    std::optional<GeminiCliRunner>& testRunner() {
-      static std::optional<GeminiCliRunner> runner;
-      return runner;
-    }
-
-    std::function<void(const std::string&)> childConfinement;
-
-    void logCliFailure(std::string_view label, std::string_view detail) {
-      if (!detail.empty()) upstream_wire::logRedactedUpstreamError(std::string(label), rt::makeReason(rt::JsError("Antigravity diagnostic present")));
-    }
-
-    GeminiCliTurn parseCliOutput(std::string_view output, const std::string& stderrText, int exitCode) {
-      std::optional<json::object> result;
-      std::size_t start = 0;
-      while (start < output.size()) {
-        const std::size_t end = output.find('\n', start);
-        const std::string_view line = output.substr(start, end == std::string_view::npos ? output.size() - start : end - start);
-        start = end == std::string_view::npos ? output.size() : end + 1;
-        if (rt::trim(line).empty()) continue;
-        json::value event;
-        try {
-          event = rt::jsonParse(line);
-        } catch (...) {
-          throw GeminiError(502, "gemini_cli_invalid_json", "Antigravity emitted malformed stream-json output.");
-        }
-        if (!event.is_object()) continue;
-        if (rt::getString(event, "event") == std::optional<std::string_view>("result")) {
-          if (const auto* value = rt::getObject(event, "result")) result = *value;
-        } else if (rt::getString(event, "status")) {
-          result = event.as_object();
-        }
-      }
-      if (!result) {
-        if (exitCode != 0) {
-          logCliFailure("[ai.ubq.fi] Antigravity CLI exited without a result:", stderrText);
-          throw GeminiError(502, "gemini_cli_failed", "Antigravity CLI exited without a result.");
-        }
-        throw GeminiError(502, "gemini_cli_missing_result", "Antigravity CLI produced no result event.");
-      }
-      if (rt::getString(*result, "status") != std::optional<std::string_view>("SUCCESS") || exitCode != 0) {
-        const auto error = rt::getString(*result, "error");
-        logCliFailure("[ai.ubq.fi] Antigravity CLI returned an unsuccessful result:", error ? *error : stderrText);
-        throw GeminiError(502, "gemini_cli_failed", "Antigravity CLI returned an unsuccessful result.");
-      }
-      GeminiCliTurn turn;
-      const auto response = rt::getString(*result, "response");
-      if (response) turn.response = *response;
-      turn.conversationId = upstream_wire::normalizeProviderRequestId(rt::get(*result, "conversation_id"));
-      if (const auto* usage = rt::getObject(*result, "usage")) turn.usage = *usage;
-      turn.deniedActions = deniedActions(rt::get(*result, "denied_actions"));
-      if (rt::trim(turn.response).empty() && !turn.deniedActions.empty()) {
-        throw GeminiError(502, "gemini_tool_denied", "Antigravity requested a tool that headless gateway inference cannot approve.");
-      }
-      if (rt::trim(turn.response).empty()) throw GeminiError(502, "gemini_empty_response", "Antigravity returned an empty response.");
-      turn.rawResult = std::move(*result);
-      return turn;
+  std::optional<GeminiOAuthClient> geminiOAuthClient() {
+    GeminiOAuthClient client;
+    if (const auto id = rt::env::get("UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID")) client.id = *id;
+    if (const auto secret = rt::env::get("UOS_GATEWAY_GEMINI_OAUTH_CLIENT_SECRET")) client.secret = *secret;
+    if (!client.id.empty() && !client.secret.empty()) return client;
+    const auto directory = geminiStateDirectory();
+    if (!directory) return std::nullopt;
+    try {
+      const auto info = rt::fs::lstatSync(rt::path::join(*directory, "oauth-client.json"));
+      if (!info.isFile() || info.isSymbolicLink() || info.uid != rt::process::getuid() || (info.mode & 077) != 0) return std::nullopt;
+      const auto parsed = rt::jsonParse(rt::fs::readFileSync(rt::path::join(*directory, "oauth-client.json"), "utf8"));
+      const auto id = rt::getString(parsed, "client_id");
+      const auto secret = rt::getString(parsed, "client_secret");
+      if (!id || !secret || id->empty() || secret->empty()) return std::nullopt;
+      return GeminiOAuthClient{std::string(*id), std::string(*secret)};
+    } catch (...) {
+      return std::nullopt;
     }
   }
+
+  std::optional<GeminiCredentials> geminiReadCredentials() {
+    const auto path = credentialPath();
+    if (!path) return std::nullopt;
+    json::value parsed;
+    try {
+      std::string text = rt::fs::readFileSync(*path, "utf8");
+      if (text.empty()) return std::nullopt;
+      parsed = rt::jsonParse(text);
+    } catch (...) {
+      return std::nullopt;
+    }
+    if (!parsed.is_object()) return std::nullopt;
+    const auto* token = rt::getObject(parsed, "token");
+    if (!token) return std::nullopt;
+    GeminiCredentials credentials;
+    credentials.path = *path;
+    credentials.document = parsed.as_object();
+    if (const auto access = rt::getString(*token, "access_token")) credentials.access_token = *access;
+    if (const auto refresh = rt::getString(*token, "refresh_token")) credentials.refresh_token = *refresh;
+    credentials.expires_at_ms = parseExpiry(*token);
+    if (credentials.access_token.empty()) return std::nullopt;
+    return credentials;
+  }
+
+  namespace {
+    /** Atomically replaces the shared token document. Best effort: the CLI may be running. */
+    void writeCredentials(const std::string& path, std::string_view accessToken, double expiresInMs) {
+      try {
+        json::value parsed = rt::jsonParse(rt::fs::readFileSync(path, "utf8"));
+        if (!parsed.is_object()) return;
+        json::object document = parsed.as_object();
+        auto* token = rt::getObject(document, "token");
+        if (!token) return;
+        (*token)["access_token"] = accessToken;
+        const double lifetime = rt::Number::isFinite(expiresInMs) && expiresInMs > 0 ? expiresInMs : 3'600'000;
+        const double expiry = rt::dateNow() + lifetime;
+        std::string iso = rt::Date(expiry).toISOString();
+        (*token)["expiry"] = iso;
+        (*token)["expires_in"] = rt::makeNumber(lifetime / 1000);
+        const std::string temporary = path + ".tmp-" + rt::crypto::randomUUID();
+        rt::fs::writeFileSync(temporary, rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
+        rt::fs::renameSync(temporary, path);
+      } catch (...) {
+      }
+    }
+
+    rt::Task<std::string> refreshAccessToken(const std::string& refreshToken, const rt::AbortSignal& signal) {
+      const auto client = geminiOAuthClient();
+      if (!client) throw GeminiError(401, "gemini_auth_rejected", "The Antigravity refresh client is not configured; sign in with the CLI again.");
+      const rt::AbortSignal deadline = rt::AbortSignal::timeout(GEMINI_TOKEN_REFRESH_TIMEOUT_MS);
+      const rt::AbortSignal combined = rt::AbortSignal::any({signal, deadline});
+      rt::RequestInit init;
+      init.method = "POST";
+      init.headers = rt::Headers{{"content-type", "application/x-www-form-urlencoded"}, {"accept", "application/json"}};
+      std::string form = "grant_type=refresh_token&refresh_token=" + refreshToken + "&client_id=" + client->id +
+        "&client_secret=" + client->secret;
+      init.body = form;
+      init.signal = combined;
+      rt::Response response;
+      try {
+        rt::RequestInfo info(std::string("https://oauth2.googleapis.com/token"));
+        rt::Promise<rt::Response> transport(rt::fetch(info, init));
+        response = co_await transport.wait();
+      } catch (...) {
+        throw GeminiError(503, "gemini_auth_unreachable", "The Google token endpoint is unreachable.");
+      }
+      const auto text = co_await response.text();
+      if (!response.ok()) {
+        const bool invalid = response.status() == 400 || response.status() == 401;
+        throw GeminiError(invalid ? 401 : 503, invalid ? "gemini_auth_rejected" : "gemini_auth_unreachable",
+          invalid ? "The Antigravity session can no longer be refreshed; sign in with the CLI again." : "The Google token endpoint failed.");
+      }
+      json::value parsed;
+      try {
+        parsed = rt::jsonParse(text);
+      } catch (...) {
+        throw GeminiError(503, "gemini_auth_unreachable", "The Google token endpoint returned malformed JSON.");
+      }
+      const auto access = parsed.is_object() ? rt::getString(parsed, "access_token") : std::nullopt;
+      if (!access || access->empty()) throw GeminiError(503, "gemini_auth_unreachable", "The Google token endpoint returned no access token.");
+      co_return std::string(*access);
+    }
+
+    struct Access {
+      std::string token;
+      bool refreshed = false;
+    };
+
+    /** Reads the shared credential and renews it in the margin. */
+    rt::Task<Access> accessToken(const rt::AbortSignal& signal) {
+      const auto credentials = geminiReadCredentials();
+      if (!credentials) throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI credential is unavailable.");
+      const bool expired = credentials->expires_at_ms > 0 && credentials->expires_at_ms <= rt::dateNow() + GEMINI_REFRESH_MARGIN_MS;
+      if (!expired) co_return Access{credentials->access_token, false};
+      if (credentials->refresh_token.empty())
+        throw GeminiError(401, "gemini_auth_rejected", "The Antigravity session expired; sign in with the CLI again.");
+      const auto token = co_await refreshAccessToken(credentials->refresh_token, signal);
+      const auto fresh = geminiReadCredentials();
+      const double current = fresh ? fresh->expires_at_ms : 0;
+      if (current > credentials->expires_at_ms) co_return Access{fresh->access_token, false};
+      writeCredentials(credentials->path, token, 3'600'000);
+      co_return Access{token, true};
+    }
+  }  // namespace
+
+  rt::Task<rt::Response> geminiCall(std::string_view method, json::object body, const rt::AbortSignal& signal) {
+    if (!geminiCliConfigured()) {
+      if (!geminiOperatorOptIn())
+        throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");
+      throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI credential is unavailable.");
+    }
+    std::string url = std::string(GEMINI_UPSTREAM_ORIGIN) + "/v1internal:" + std::string(method);
+    if (method == "streamGenerateContent") url += "?alt=sse";
+    for (int attempt = 0; attempt < 2; ++attempt) {
+      const auto access = co_await accessToken(signal);
+      rt::RequestInit init;
+      init.method = "POST";
+      init.headers = rt::Headers{{"authorization", "Bearer " + access.token}, {"content-type", "application/json"},
+        {"user-agent", std::string(GEMINI_USER_AGENT)}, {"accept", "text/event-stream"}};
+      init.body = rt::jsonStringify(json::value(body));
+      init.signal = signal;
+      rt::Response response;
+      try {
+        rt::RequestInfo info(url);
+        rt::Promise<rt::Response> transport(rt::fetch(info, init));
+        response = co_await transport.wait();
+      } catch (...) {
+        throw GeminiError(502, "gemini_upstream_unreachable", "The Antigravity endpoint is unreachable.");
+      }
+      if (response.status() == 401 && !access.refreshed) {
+        if (const auto inner = response.body()) rt::spawn(inner->cancel(), rt::ignoreRejection);
+        continue;
+      }
+      co_return response;
+    }
+    throw GeminiError(401, "gemini_auth_rejected", "The Antigravity session was rejected; sign in with the CLI again.");
+  }
+
+  std::optional<tel::UsageTokens> geminiUsageTokens(const json::object& usage) {
+    const auto input = nonnegativeNumber(rt::get(usage, "promptTokenCount"));
+    const auto output = nonnegativeNumber(rt::get(usage, "candidatesTokenCount"));
+    const auto total = nonnegativeNumber(rt::get(usage, "totalTokenCount"));
+    const auto cached = nonnegativeNumber(rt::get(usage, "cachedContentTokenCount"));
+    const auto reasoning = nonnegativeNumber(rt::get(usage, "thoughtsTokenCount"));
+    if (!input || !output) return std::nullopt;
+    static_cast<void>(reasoning);
+    tel::UsageTokens result{
+      .inputTokens = input,
+      .cachedInputTokens = cached,
+      .cacheWriteInputTokens = std::nullopt,
+      .outputTokens = output,
+      .totalTokens = total.value_or(*input + *output),
+      .status = "reported",
+    };
+    return result;
+  }
+
+  namespace {
+    struct SseState {
+      std::string text;
+      std::vector<json::object> calls;
+      json::object usage;
+      std::optional<std::string> signature;
+      std::optional<std::string> finish;
+      std::optional<std::string> responseId;
+      std::optional<std::string> modelVersion;
+    };
+
+    void absorbEvent(const json::value& event, SseState& state) {
+      if (!event.is_object()) return;
+      const auto* response = rt::getObject(event, "response");
+      const json::object& envelope = response ? *response : event.as_object();
+      if (const auto id = rt::getString(envelope, "responseId")) state.responseId = std::string(*id);
+      if (const auto version = rt::getString(envelope, "modelVersion")) state.modelVersion = std::string(*version);
+      if (const auto* usage = rt::getObject(envelope, "usageMetadata")) state.usage = *usage;
+      const auto* candidates = rt::getArray(envelope, "candidates");
+      if (!candidates) return;
+      for (const auto& candidate : *candidates) {
+        if (const auto finish = rt::getString(candidate, "finishReason")) state.finish = std::string(*finish);
+        const auto* content = rt::getObject(candidate, "content");
+        const auto* parts = content ? rt::getArray(*content, "parts") : nullptr;
+        if (!parts) continue;
+        for (const auto& part : *parts) {
+          if (const auto signature = rt::getString(part, "thoughtSignature")) state.signature = std::string(*signature);
+          if (const auto text = rt::getString(part, "text")) {
+            const bool thought = rt::getBool(part, "thought").value_or(false);
+            if (!thought && !text->empty()) state.text += *text;
+          }
+          if (const auto* call = rt::getObject(part, "functionCall")) {
+            json::object entry;
+            entry["name"] = rt::getString(*call, "name").value_or(std::string());
+            const auto* args = rt::get(*call, "args");
+            entry["arguments"] = args ? (args->is_string() ? std::string(args->get_string()) : rt::jsonStringify(*args)) : std::string("{}");
+            const auto id = rt::getString(*call, "id");
+            entry["call_id"] = id.value_or(std::string());
+            entry["signature"] = state.signature.value_or(std::string("skip_thought_signature_validator"));
+            state.calls.push_back(std::move(entry));
+          }
+        }
+      }
+    }
+
+    std::string upstreamMessage(const std::string& text) {
+      try {
+        const auto parsed = rt::jsonParse(text);
+        if (const auto* error = rt::getObject(parsed, "error")) {
+          if (const auto message = rt::getString(*error, "message")) return std::string(*message);
+        }
+      } catch (...) {
+      }
+      return rt::trim(text).empty() ? "The Antigravity endpoint failed." : rt::slice(rt::trim(text), 0, 512);
+    }
+
+    int upstreamStatus(int status) {
+      if (status == 429) return 429;
+      if (status == 400 || status == 404) return 400;
+      if (status == 401 || status == 403) return 401;
+      if (status == 408) return 504;
+      return 502;
+    }
+
+    std::string upstreamCode(int status) {
+      if (status == 429) return "gemini_rate_limited";
+      if (status == 401 || status == 403) return "gemini_auth_rejected";
+      return "gemini_upstream_error";
+    }
+  }  // namespace
+
+  rt::Task<GeminiTurn> geminiGenerate(const json::object& request, GeminiTurnOptions options, GeminiRunner runner) {
+    if (runner) {
+      if (options.onDispatch) options.onDispatch();
+      co_return co_await runner(options);
+    }
+    if (options.signal && options.signal->aborted()) rt::rethrow(options.signal->reason());
+    const rt::AbortController deadline;
+    const auto timer = rt::setTimeout([deadline] {
+      deadline.abort(rt::makeReason(rt::DOMException("Antigravity exceeded the gateway deadline.", "TimeoutError")));
+    }, options.timeout_ms);
+    const auto clearDeadline = rt::scopeExit([&] { rt::clearTimeout(timer); });
+    const rt::AbortSignal signal = options.signal ? rt::AbortSignal::any({*options.signal, deadline.signal()}) : deadline.signal();
+    if (options.onDispatch) options.onDispatch();
+    json::object envelope{{"project", std::string(GEMINI_CLOUD_PROJECT)}, {"model", options.model}, {"request", request},
+      {"userAgent", "antigravity"}, {"requestType", "agent"}};
+    auto response = co_await geminiCall("streamGenerateContent", std::move(envelope), signal);
+    if (response.status() != 200) {
+      const auto text = co_await response.text();
+      throw GeminiError(upstreamStatus(response.status()), upstreamCode(response.status()), upstreamMessage(text));
+    }
+    const auto body = response.body();
+    if (!body) throw GeminiError(502, "gemini_upstream_error", "The Antigravity endpoint returned no stream.");
+    const auto reader = body->getReader();
+    rt::TextDecoder decoder;
+    std::string pending;
+    SseState state;
+    rt::Reason failure;
+    std::size_t bytes = 0;
+    try {
+      for (;;) {
+        const auto reading = co_await reader.read();
+        if (reading.done) break;
+        if (!reading.value || reading.value->empty()) continue;
+        bytes += reading.value->size();
+        if (bytes > MAX_STREAM_BYTES) throw GeminiError(502, "gemini_output_too_large", "The Antigravity stream exceeded its gateway limit.");
+        pending += decoder.decode(*reading.value, {.stream = true});
+        std::size_t boundary = 0;
+        while ((boundary = pending.find('\n')) != std::string::npos) {
+          std::string line = rt::slice(pending, 0, boundary);
+          pending.erase(0, boundary + 1);
+          if (!line.empty() && line.back() == '\r') line.pop_back();
+          if (line.rfind("data:", 0) != 0) continue;
+          const std::string data = rt::trim(rt::slice(line, 5));
+          if (data.empty() || data == "[DONE]") continue;
+          json::value event;
+          try {
+            event = rt::jsonParse(data);
+          } catch (...) {
+            throw GeminiError(502, "gemini_upstream_error", "The Antigravity endpoint emitted malformed stream JSON.");
+          }
+          absorbEvent(event, state);
+          if (state.text.size() && !options.beenLit && options.onLit) {
+            options.beenLit = true;
+            options.onLit();
+          }
+        }
+      }
+      pending += decoder.decode();
+      if (!rt::trim(pending).empty()) {
+        const std::string data = rt::trim(rt::slice(pending, pending.rfind("data:", 0) == 0 ? 5 : 0));
+        if (!data.empty() && data != "[DONE]") {
+          try {
+            absorbEvent(rt::jsonParse(data), state);
+          } catch (...) {
+          }
+        }
+      }
+    } catch (...) {
+      failure = std::current_exception();
+    }
+    if (failure) {
+      const auto cancelled = reader.cancelPromise();
+      static_cast<void>(cancelled.catch_(rt::ignoreRejection));
+      rt::rethrow(failure);
+    }
+    if (state.calls.empty() && rt::trim(state.text).empty()) {
+      throw GeminiError(502, "gemini_empty_response", "The Antigravity endpoint returned an empty response.");
+    }
+    if (state.finish && *state.finish != "STOP" && *state.finish != "MAX_TOKENS" && state.calls.empty()) {
+      throw GeminiError(502, "gemini_finish_" + *state.finish, "The Antigravity endpoint stopped with " + *state.finish + ".");
+    }
+    GeminiTurn turn;
+    turn.text = std::move(state.text);
+    turn.tool_calls = std::move(state.calls);
+    turn.usage = std::move(state.usage);
+    turn.response_id = std::move(state.responseId);
+    turn.model_version = std::move(state.modelVersion);
+    turn.finish_reason = std::move(state.finish);
+    co_return turn;
+  }
+
+  namespace {
+    GeminiRunner& testRunner() {
+      static GeminiRunner runner;
+      return runner;
+    }
+  }  // namespace
+
+  void setGeminiRunnerForTest(GeminiRunner runner) { testRunner() = std::move(runner); }
 
   std::optional<std::string> geminiUpstreamModelFor(std::string_view model) {
     const std::string trimmed = rt::trim(model);
@@ -379,154 +743,7 @@ namespace uos::provider::gemini {
 
   bool isGeminiModel(std::string_view model) { return geminiUpstreamModelFor(model).has_value(); }
 
-  std::optional<tel::UsageTokens> geminiUsageTokens(const json::object& usage) {
-    const auto input = nonnegativeNumber(rt::get(usage, "input_tokens"));
-    const auto output = nonnegativeNumber(rt::get(usage, "output_tokens"));
-    const auto total = nonnegativeNumber(rt::get(usage, "total_tokens"));
-    const auto cached = nonnegativeNumber(rt::get(usage, "cache_read_tokens"));
-    if (!input || !output || !total) return std::nullopt;
-    tel::UsageTokens result{
-      .inputTokens = input,
-      .cachedInputTokens = cached,
-      .cacheWriteInputTokens = std::nullopt,
-      .outputTokens = output,
-      .totalTokens = total,
-      .status = "reported",
-    };
-    return result;
-  }
-
-  void setGeminiCliRunnerForTest(GeminiCliRunner runner) { testRunner() = std::move(runner); }
-  void setGeminiChildConfinement(std::function<void(const std::string&)> confine) { childConfinement = std::move(confine); }
-
-  rt::Task<GeminiCliTurn> runGeminiCli(GeminiCliOptions options) {
-    if (testRunner()) return runGeminiCli(options, *testRunner());
-    return runGeminiCli(std::move(options), {});
-  }
-
-  rt::Task<GeminiCliTurn> runGeminiCli(GeminiCliOptions options, GeminiCliRunner runner) {
-    if (upstream_auth::followerMode() || (!runner && !geminiOperatorOptIn()))
-      throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");
-    if (runner) {
-      auto task = runner(options);
-      co_return co_await std::move(task);
-    }
-    if (options.prompt.size() > MAX_PROMPT_BYTES) throw GeminiError(413, "gemini_prompt_too_large", "Gemini subscription prompt exceeds 8 MiB.");
-    if (options.signal && options.signal->aborted()) rt::rethrow(options.signal->reason());
-    const rt::AbortController deadline;
-    const auto timer = rt::setTimeout([deadline] {
-      deadline.abort(rt::makeReason(rt::DOMException("Antigravity CLI exceeded the gateway deadline.", "TimeoutError")));
-    }, std::min(options.timeoutMs, 120'000.0));
-    const auto clearDeadline = rt::scopeExit([&] { rt::clearTimeout(timer); });
-    const auto signal = options.signal ? rt::AbortSignal::any({*options.signal, deadline.signal()}) : deadline.signal();
-    const auto home = rt::env::get("HOME");
-    if (!home || home->empty()) throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI home is unavailable.");
-    const std::string executable = agyPath();
-    const std::string directory = rt::fs::mkdtempSync(rt::path::join(workRoot(), "antigravity-run-"));
-    auto cleanup = rt::scopeExit([directory] {
-      try { rt::fs::rmSync(directory, {.recursive = true, .force = true}); } catch (...) {}
-    });
-    std::vector<std::string> command{executable};
-    if (options.streamJson) command.insert(command.end(), {"--input-format", "stream-json", "--output-format", "stream-json"});
-    else command.insert(command.end(), {"-p", options.prompt, "--output-format", "json"});
-    command.insert(command.end(), {"--model", options.model, "--print-timeout", "120s", "--log-file", rt::path::join(directory, "agy.log")});
-    if (!options.mode.empty()) command.insert(command.end(), {"--mode", options.mode});
-    if (options.jsonSchema) {
-      const std::string schemaPath = rt::path::join(directory, "schema.json");
-      rt::fs::writeFileSync(schemaPath, *options.jsonSchema, {.flag = "wx", .mode = 0600});
-      command.insert(command.end(), {"--json-schema", schemaPath});
-    }
-    if (options.disableSlashCommands) command.insert(command.end(), "--disable-slash-commands");
-    std::string input;
-    if (options.streamJson) {
-      const json::object event{{"event", "user"}, {"message", json::object{{"content", options.prompt}}}};
-      input = rt::jsonStringify(event) + "\n";
-    }
-    std::vector<std::pair<std::string, std::string>> environment{
-      {"HOME", *home}, {"PATH", "/usr/local/bin:/usr/bin:/bin"}, {"TMPDIR", directory}, {"LANG", "C.UTF-8"}};
-    rt::process::SpawnOptions spawnOptions{.cwd = directory, .env = std::move(environment),
-      .stdin = options.streamJson ? rt::process::Stdio::pipe : rt::process::Stdio::ignore, .stdout = rt::process::Stdio::pipe, .stderr = rt::process::Stdio::pipe};
-    if (rt::process::platform == "linux") {
-      spawnOptions.confine = [&directory] { if (childConfinement) childConfinement(directory); };
-    }
-    const auto child = [&] {
-      try {
-        return rt::process::spawn(std::move(command), std::move(spawnOptions));
-      } catch (...) {
-        upstream_wire::logRedactedUpstreamError("[ai.ubq.fi] Antigravity CLI could not start:", std::current_exception());
-        throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI could not start.");
-      }
-    }();
-    const auto terminateChild = rt::scopeExit([&] { child.kill(SIGKILL); });
-    const auto exited = child.exited();
-    std::optional<rt::process::FileSink> stdinPipe;
-    std::optional<PipeReader> stdoutPipe, stderrPipe;
-    const auto stop = [&] {
-      child.kill(SIGKILL);
-      if (stdinPipe) stdinPipe->close();
-      if (stdoutPipe) static_cast<void>(stdoutPipe->cancelPromise().catch_(rt::ignoreRejection));
-      if (stderrPipe) static_cast<void>(stderrPipe->cancelPromise().catch_(rt::ignoreRejection));
-    };
-    rt::EventListener abort(stop);
-    const auto removeAbort = rt::scopeExit([&] { signal.removeEventListener("abort", abort); });
-    rt::Reason failure;
-    try {
-      if (options.onDispatch) options.onDispatch();
-      if (options.onInit) options.onInit();
-      stdoutPipe.emplace(child.stdout().getReader());
-      stderrPipe.emplace(child.stderr().getReader());
-      if (signal.aborted()) rt::rethrow(signal.reason());
-      signal.addEventListener("abort", abort, {.once = true});
-
-      const rt::Promise<std::string> stdoutBody(readBounded(*stdoutPipe, MAX_STDOUT_BYTES, "Antigravity stdout", true));
-      const rt::Promise<std::string> stderrBody(readBounded(*stderrPipe, MAX_STDERR_BYTES, "Antigravity stderr"));
-      auto inputWritten = rt::Promise<void>::resolve();
-      if (options.streamJson) {
-        stdinPipe.emplace(child.stdin());
-        stdinPipe->write(input);
-        inputWritten = rt::Promise<void>(endChildInput(*stdinPipe));
-      }
-      auto finished = rt::all(stdoutBody, stderrBody, inputWritten, exited);
-      const auto output = co_await finished.wait();
-      if (signal.aborted()) rt::rethrow(signal.reason());
-      co_return parseCliOutput(std::get<0>(output), std::get<1>(output), std::get<3>(output));
-    } catch (...) {
-      failure = std::current_exception();
-    }
-    stop();
-    const auto reaped = co_await exited.wait();
-    static_cast<void>(reaped);
-    if (signal.aborted()) rt::rethrow(signal.reason());
-    rt::rethrow(failure);
-  }
-
   namespace {
-    struct Prepared {
-      Prompt prompt;
-      bool stream = false;
-      bool includeUsage = false;
-      std::string reasoning{};
-    };
-
-    Prepared prepareCommon(const json::object& rawRecord, Prompt prompt) {
-      const auto parsedStream = request_policy::parseStreamField(rt::get(rawRecord, "stream"));
-      if (const auto* failure = std::get_if<request_policy::ParseFieldNotOk>(&parsedStream)) {
-        throw GeminiError(400, "gemini_invalid_stream", failure->message);
-      }
-      Prepared prepared{.prompt = std::move(prompt), .stream = std::get<request_policy::ParseStreamFieldOk>(parsedStream).value};
-      const auto streamOptions = request_policy::parseChatStreamOptions(rt::get(rawRecord, "stream_options"));
-      if (const auto* failure = std::get_if<request_policy::ParseFieldNotOk>(&streamOptions)) {
-        throw GeminiError(400, "gemini_invalid_stream_options", failure->message);
-      }
-      prepared.includeUsage = std::get<request_policy::ParseChatStreamOptionsOk>(streamOptions).includeUsage;
-      return prepared;
-    }
-
-    std::string reasoningForModel(const std::string& model) {
-      const auto* definition = geminiModelDefinition(model);
-      return definition ? std::string(definition->reasoning_effort) : std::string();
-    }
-
     std::string normalizedId(std::string_view raw, std::string_view prefix) {
       std::string id(prefix);
       for (const char value : raw) {
@@ -546,18 +763,22 @@ namespace uos::provider::gemini {
       return result;
     }
 
-    json::object syntheticCompletion(const std::string& id, const std::string& model, double created, const std::string& text,
-      const std::optional<tel::UsageTokens>& usage, const std::optional<ToolCall>& toolCall = std::nullopt,
-      const std::string& callId = "") {
+    json::object syntheticCompletion(const std::string& id, const std::string& model, double created, const GeminiTurn& turn,
+      const std::optional<tel::UsageTokens>& usage, const std::vector<std::string>& callIds) {
       json::object message{{"role", "assistant"}};
       std::string finishReason = "stop";
-      if (toolCall) {
-        message["content"] = nullptr;
-        message["tool_calls"] = json::array{json::object{{"id", callId}, {"type", "function"},
-          {"function", json::object{{"name", toolCall->name}, {"arguments", toolCall->arguments}}}}};
+      if (!turn.tool_calls.empty()) {
+        message["content"] = turn.text.empty() ? json::value(nullptr) : json::value(turn.text);
+        json::array calls;
+        for (std::size_t index = 0; index < turn.tool_calls.size(); ++index) {
+          const auto& call = turn.tool_calls[index];
+          json::object function{{"name", *rt::getString(call, "name")}, {"arguments", *rt::getString(call, "arguments")}};
+          calls.push_back(json::object{{"id", callIds[index]}, {"type", "function"}, {"function", std::move(function)}});
+        }
+        message["tool_calls"] = std::move(calls);
         finishReason = "tool_calls";
       } else {
-        message["content"] = text;
+        message["content"] = turn.text;
       }
       json::object result{{"id", id}, {"object", "chat.completion"}, {"created", rt::makeNumber(created)}, {"model", model},
         {"choices", json::array{json::object{{"index", rt::makeNumber(0.0)}, {"message", std::move(message)}, {"finish_reason", finishReason}}}}};
@@ -565,18 +786,16 @@ namespace uos::provider::gemini {
       return result;
     }
 
+    payload::DeepSeekResponsesEcho responsesEcho(const json::object& rawRecord) {
+      const auto field = [&rawRecord](const char* key) { const auto* value = rt::get(rawRecord, key); return value ? *value : json::value(nullptr); };
+      const auto instructions = rt::getString(rawRecord, "instructions");
+      return payload::DeepSeekResponsesEcho{field("tools"), field("tool_choice"), field("parallel_tool_calls"),
+        instructions && !rt::trim(*instructions).empty() ? std::optional<std::string>(*instructions) : std::nullopt};
+    }
+
     rt::Response failureResponse(const rt::Reason& reason, const tel::UsageContext* context) {
-      if (reason) {
-        try {
-          std::rethrow_exception(reason);
-        } catch (const api_key_policy::ApiKeyQuotaDispatchError& error) {
-          tel::recordStreamTerminalType(context, "error");
-          return upstream_wire::apiKeyQuotaDispatchErrorResponse(error);
-        } catch (...) {
-        }
-      }
       if (const auto* error = geminiErrorOf(reason)) {
-        tel::recordStreamTerminalType(context, "error");
+        tel::recordStreamTerminalType(context, error->status_code == 429 ? "rate_limit" : "error");
         return http::openaiError(error->status_code, error->message, error->code);
       }
       if (reason && rt::isError(reason)) {
@@ -590,7 +809,7 @@ namespace uos::provider::gemini {
           return http::openaiError(504, "Upstream request exceeded the gateway deadline.", "gateway_timeout", {.type = "server_error"});
         }
       }
-      upstream_wire::logRedactedUpstreamError("[ai.ubq.fi] Antigravity CLI failed:", reason);
+      upstream_wire::logRedactedUpstreamError("[ai.ubq.fi] Antigravity request failed:", reason);
       tel::recordStreamTerminalType(context, "error");
       return http::openaiError(502, "Antigravity subscription failed to produce a response.", "gemini_upstream_error");
     }
@@ -599,10 +818,8 @@ namespace uos::provider::gemini {
       if (!reason) return false;
       try {
         std::rethrow_exception(reason);
-      } catch (const api_key_policy::ApiKeyQuotaDispatchError&) {
-        return false;
       } catch (const GeminiError& error) {
-        return error.status_code >= 500 && error.status_code != 503;
+        return error.status_code >= 500;
       } catch (const rt::JsError& error) {
         return error.name != "AbortError" && error.name != "TimeoutError";
       } catch (...) {
@@ -610,79 +827,162 @@ namespace uos::provider::gemini {
       }
     }
 
-    rt::Response unavailableCliResponse() {
-      if (geminiOperatorOptIn()) return http::openaiError(503, "The Antigravity CLI is unavailable.", "gemini_cli_unavailable");
+    rt::Response unavailableResponse() {
+      if (geminiOperatorOptIn()) return http::openaiError(503, "The Antigravity credential is unavailable.", "gemini_cli_unavailable");
       return http::openaiError(503, "Gemini subscription inference is not enabled on this gateway.", "gemini_disabled");
     }
 
-    struct GeminiAdmissionGuard {
-      std::optional<api_key_policy::ApiKeyProviderDispatch> dispatch;
-      bool transportStarted = false;
+    struct Prepared {
+      json::object request;
+      std::string model;
+      bool stream = false;
+      bool includeUsage = false;
+      std::string reasoning;
     };
 
-    rt::Task<GeminiCliTurn> runWithAdmission(const Prepared& prepared, const std::string& model, const tel::UsageContext* context,
-      const GeminiHandlerOptions& options, const rt::AbortSignal& signal, bool& admitted) {
-      auto admission = std::make_shared<GeminiAdmissionGuard>();
+    json::object buildRequest(const json::array& contents, const json::array& declarations,
+      const GeminiModelDefinition& definition, const std::optional<std::string>& schema, const std::optional<std::string>& instructions,
+      std::optional<double> maxOutputTokens) {
+      json::array instructionParts;
+      instructionParts.push_back(json::object{{"text", std::string(MODEL_INSTRUCTIONS)}});
+      if (instructions && !rt::trim(*instructions).empty()) instructionParts.push_back(json::object{{"text", *instructions}});
+      json::object request;
+      request["systemInstruction"] = json::object{{"role", "user"}, {"parts", std::move(instructionParts)}};
+      request["contents"] = contents;
+      if (!declarations.empty()) request["tools"] = json::array{json::object{{"functionDeclarations", declarations}}};
+      json::object config;
+      config["maxOutputTokens"] = rt::makeNumber(rt::Math::min(maxOutputTokens.value_or(definition.max_output_tokens), definition.max_output_tokens));
+      config["thinkingConfig"] = json::object{{"includeThoughts", true}, {"thinkingLevel", definition.thinking_level}};
+      if (schema) {
+        config["responseMimeType"] = "application/json";
+        config["responseSchema"] = rt::jsonParse(*schema);
+      }
+      request["generationConfig"] = std::move(config);
+      return request;
+    }
+
+    Prepared prepareCommon(const json::object& rawRecord, const GeminiModelDefinition& definition, bool responses) {
+      const auto parsedStream = request_policy::parseStreamField(rt::get(rawRecord, "stream"));
+      if (const auto* failure = std::get_if<request_policy::ParseFieldNotOk>(&parsedStream))
+        throw GeminiError(400, "gemini_invalid_stream", failure->message);
+      Prepared prepared{};
+      prepared.model = std::string(definition.id);
+      prepared.stream = std::get<request_policy::ParseStreamFieldOk>(parsedStream).value;
+      const auto streamOptions = request_policy::parseChatStreamOptions(rt::get(rawRecord, "stream_options"));
+      if (const auto* failure = std::get_if<request_policy::ParseFieldNotOk>(&streamOptions))
+        throw GeminiError(400, "gemini_invalid_stream_options", failure->message);
+      prepared.includeUsage = responses || std::get<request_policy::ParseChatStreamOptionsOk>(streamOptions).includeUsage;
+      prepared.reasoning = std::string(definition.reasoning_effort);
+      return prepared;
+    }
+  }  // namespace
+
+  namespace {
+    struct CallIds {
+      std::vector<std::string> values;
+      std::vector<std::string> signatures;
+    };
+
+    CallIds assignCallIds(const GeminiTurn& turn, const std::string& seed) {
+      CallIds ids;
+      for (std::size_t index = 0; index < turn.tool_calls.size(); ++index) {
+        const auto& call = turn.tool_calls[index];
+        const auto upstreamId = rt::getString(call, "call_id");
+        const auto callName = rt::getString(call, "name");
+        const std::string name = callName ? std::string(*callName) : std::string();
+        const std::string material = seed + std::to_string(index) + name;
+        const std::string upstream = upstreamId ? std::string(*upstreamId) : std::string();
+        ids.values.push_back(upstream.empty() ? normalizedId(material, "call_") : upstream);
+        const auto signature = rt::getString(call, "signature");
+        ids.signatures.push_back(signature ? std::string(*signature) : std::string("skip_thought_signature_validator"));
+      }
+      return ids;
+    }
+
+    json::array outputItems(const GeminiTurn& turn, const CallIds& ids) {
+      json::array items;
+      for (std::size_t index = 0; index < turn.tool_calls.size(); ++index) {
+        const auto& call = turn.tool_calls[index];
+        items.push_back(json::object{{"type", "function_call"}, {"id", "fc_" + ids.values[index]}, {"call_id", ids.values[index]},
+          {"name", *rt::getString(call, "name")}, {"arguments", *rt::getString(call, "arguments")}, {"thoughtSignature", ids.signatures[index]}});
+      }
+      return items;
+    }
+
+    rt::Task<GeminiTurn> runWithAdmission(const Prepared& prepared, const tel::UsageContext* context, const GeminiHandlerOptions& options,
+      const rt::AbortSignal& signal, bool& admitted) {
+      std::optional<api_key_policy::ApiKeyProviderDispatch> dispatch;
       rt::Reason failure;
+      GeminiTurn turn;
       try {
         if (signal.aborted()) rt::rethrow(signal.reason());
         if (context && context->beforeProviderDispatch) {
           auto dispatching = context->beforeProviderDispatch("gemini");
-          admission->dispatch = co_await std::move(dispatching);
+          dispatch = co_await std::move(dispatching);
         }
         if (signal.aborted()) rt::rethrow(signal.reason());
         tel::recordAttemptedProvider(context, "gemini");
-        GeminiCliOptions optionsForCli{.model = model, .prompt = prepared.prompt.text, .signal = signal, .jsonSchema = prepared.prompt.schema,
-          .onDispatch = [context, admission, &admitted] {
-            if (admission->dispatch) admission->dispatch->markTransportStarted();
-            admission->transportStarted = true;
-            admitted = true;
-            tel::recordFirstProviderDispatch(context);
-          },
-          .onInit = [context] { tel::recordFirstProviderHeaders(context); }};
-        auto task = runGeminiCli(optionsForCli, options.runner);
-        auto turn = co_await std::move(task);
-        tel::recordFirstProviderHeaders(context);
-        co_return turn;
+        GeminiTurnOptions turnOptions{.model = prepared.model, .reasoning_effort = prepared.reasoning, .signal = signal};
+        turnOptions.onDispatch = [context, &dispatch, &admitted] {
+          if (dispatch) dispatch->markTransportStarted();
+          admitted = true;
+          tel::recordFirstProviderDispatch(context);
+        };
+        turnOptions.onLit = [context] { tel::recordFirstProviderHeaders(context); };
+        auto task = geminiGenerate(prepared.request, std::move(turnOptions), options.runner);
+        turn = co_await std::move(task);
       } catch (...) {
         failure = std::current_exception();
       }
-      if (admission->dispatch && !admission->transportStarted) {
-        auto cancellation = admission->dispatch->cancelBeforeTransport();
+      if (dispatch && !admitted) {
+        auto cancellation = dispatch->cancelBeforeTransport();
         co_await std::move(cancellation);
       }
-      std::rethrow_exception(failure);
+      if (failure) rt::rethrow(failure);
+      co_return turn;
     }
-  }
+
+    /** Fire-and-forget quota observation after a served turn. */
+    void scheduleQuotaRefresh() {
+      rt::spawn(admin::gemini_quota::refreshSnapshot(rt::path::resolve(rt::process::cwd(), ".data"),
+                  admin::gemini_quota::GeminiQuotaOptions{.force_refresh = true}, rt::dateNow()),
+        rt::ignoreRejection);
+    }
+  }  // namespace
 
   rt::Task<rt::Response> handleGeminiChatCompletions(rt::Request req, json::object rawRecord, std::string modelRaw,
     const tel::UsageContext* usageContext, GeminiHandlerOptions handlerOptions) {
     const rt::AbortSignal requestSignal = openai::inferenceSignal(req, usageContext);
-    GeminiHandlerOptions effectiveOptions = handlerOptions;
-    if (!effectiveOptions.runner && testRunner()) effectiveOptions.runner = *testRunner();
-    if (!effectiveOptions.runner && !geminiCliConfigured())
-      co_return unavailableCliResponse();
-    std::optional<GeminiCliTurn> turn;
+    GeminiHandlerOptions options = handlerOptions;
+    if (!options.runner && testRunner()) options.runner = testRunner();
+    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
+    const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
+    if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
+    std::optional<GeminiTurn> turn;
     rt::Reason failure;
     bool admitted = false;
     bool streamRequested = false;
     bool includeUsage = false;
+    std::string reasoning;
     try {
-      const auto model = geminiUpstreamModelFor(modelRaw);
-      if (!model) throw GeminiError(400, "gemini_model_unknown", "Gemini subscription does not support model " + modelRaw + ".");
-      auto prepared = prepareCommon(rawRecord, promptForChat(rawRecord));
-      prepared.reasoning = reasoningForModel(*model);
+      auto prepared = prepareCommon(rawRecord, *definition, false);
       streamRequested = prepared.stream;
       includeUsage = prepared.includeUsage;
+      reasoning = prepared.reasoning;
+      const auto parts = projectChat(rawRecord);
+      const auto declarations = declarationsFor(rawRecord);
+      const auto schema = jsonSchemaForChat(rawRecord);
+      prepared.request = buildRequest(parts.contents, declarations, *definition, schema, parts.instructions,
+        rt::getNumber(rt::get(rawRecord, "max_completion_tokens")));
       if (usageContext && usageContext->responseTelemetry) {
         usageContext->responseTelemetry->provider = "gemini";
-        usageContext->responseTelemetry->reasoning = prepared.reasoning;
+        usageContext->responseTelemetry->reasoning = reasoning;
         usageContext->responseTelemetry->outputTokenAllowance = rt::getNumber(rt::get(rawRecord, "max_completion_tokens"));
       }
-      const tel::RecordRequestUsageDetails details{.model = modelRaw, .route = "chat.completions", .stream = prepared.stream, .reasoning = prepared.reasoning};
+      const tel::RecordRequestUsageDetails details{.model = modelRaw, .route = "chat.completions", .stream = prepared.stream, .reasoning = reasoning};
       const auto recording = tel::recordRequestUsage(usageContext, details);
       co_await recording.wait();
-      auto task = runWithAdmission(prepared, *model, usageContext, effectiveOptions, requestSignal, admitted);
+      auto task = runWithAdmission(prepared, usageContext, options, requestSignal, admitted);
       turn = co_await std::move(task);
     } catch (...) {
       failure = std::current_exception();
@@ -693,39 +993,39 @@ namespace uos::provider::gemini {
     }
     const auto usage = geminiUsageTokens(turn->usage);
     const double created = rt::Math::floor(rt::dateNow() / 1000);
-    const std::string id = normalizedId(turn->conversationId.value_or(""), "chatcmpl-");
-    const auto toolCall = parseToolCall(turn->response, rawRecord);
-    const std::string callId = toolCall ? normalizedId(turn->conversationId.value_or("") + toolCall->name + toolCall->arguments, "call_") : std::string();
-    if (usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->providerRequestId = turn->conversationId;
-    if (effectiveOptions.refreshQuota) {
-      rt::spawn(admin::gemini_quota::refreshSnapshot(rt::path::resolve(rt::process::cwd(), ".data"),
-                  admin::gemini_quota::GeminiQuotaOptions{.runner = effectiveOptions.runner, .force_refresh = true}, rt::dateNow()),
-        rt::ignoreRejection);
-    }
+    const std::string seed = turn->response_id.value_or("") + turn->text;
+    const std::string id = normalizedId(seed, "chatcmpl-");
+    const auto ids = assignCallIds(*turn, seed);
+    if (usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->providerRequestId = turn->response_id;
+    if (options.refreshQuota) scheduleQuotaRefresh();
     chat::stream_translation::markChatSemanticOutput(usageContext);
     tel::recordTerminalUsage(usageContext, usage, true);
     tel::recordStreamTerminalType(usageContext, "response.completed");
     tel::recordStreamTerminal(usageContext);
-    health::recordGeminiProviderHealth("success", 200, {}, turn->conversationId);
+    health::recordGeminiProviderHealth("success", 200, {}, turn->response_id);
     rt::Headers headers{{"x-uos-upstream", "gemini"}};
-    if (turn->conversationId) headers.set("x-uos-provider-request-id", *turn->conversationId);
-    if (!streamRequested) {
-      auto body = syntheticCompletion(id, modelRaw, created, turn->response, usage, toolCall, callId);
-      if (!turn->deniedActions.empty()) body["uos_warnings"] = json::array{"Antigravity requested a tool that headless gateway inference cannot approve."};
-      co_return http::json(200, body, headers);
-    }
+    if (turn->response_id) headers.set("x-uos-provider-request-id", *turn->response_id);
+    if (!streamRequested) co_return http::json(200, syntheticCompletion(id, modelRaw, created, *turn, usage, ids.values), headers);
     json::object delta{{"role", "assistant"}};
-    const std::string finishReason = toolCall ? "tool_calls" : "stop";
+    const bool toolCall = !turn->tool_calls.empty();
     if (toolCall) {
-      delta["tool_calls"] = json::array{json::object{{"index", rt::makeNumber(0.0)}, {"id", callId}, {"type", "function"},
-        {"function", json::object{{"name", toolCall->name}, {"arguments", toolCall->arguments}}}}};
+      delta["content"] = turn->text.empty() ? json::value(nullptr) : json::value(turn->text);
+      json::array calls;
+      for (std::size_t index = 0; index < turn->tool_calls.size(); ++index) {
+        const auto& call = turn->tool_calls[index];
+        calls.push_back(json::object{{"index", rt::makeNumber(static_cast<double>(index))}, {"id", ids.values[index]}, {"type", "function"},
+          {"function", json::object{{"name", *rt::getString(call, "name")}, {"arguments", *rt::getString(call, "arguments")}}}});
+      }
+      delta["tool_calls"] = std::move(calls);
     } else {
-      delta["content"] = turn->response;
+      delta["content"] = turn->text;
     }
+    const std::string finishReason = toolCall ? "tool_calls" : "stop";
     std::string stream = "data: " + rt::jsonStringify(json::object{{"id", id}, {"object", "chat.completion.chunk"}, {"created", rt::makeNumber(created)},
       {"model", modelRaw}, {"choices", json::array{json::object{{"index", rt::makeNumber(0.0)}, {"delta", std::move(delta)}, {"finish_reason", finishReason}}}}}) + "\n\n";
-    if (includeUsage && usage) stream += "data: " + rt::jsonStringify(json::object{{"id", id}, {"object", "chat.completion.chunk"}, {"created", rt::makeNumber(created)},
-      {"model", modelRaw}, {"choices", json::array{}}, {"usage", chatUsageObject(*usage)}}) + "\n\n";
+    if (includeUsage && usage)
+      stream += "data: " + rt::jsonStringify(json::object{{"id", id}, {"object", "chat.completion.chunk"}, {"created", rt::makeNumber(created)},
+        {"model", modelRaw}, {"choices", json::array{}}, {"usage", chatUsageObject(*usage)}}) + "\n\n";
     stream += "data: [DONE]\n\n";
     headers.set("Content-Type", "text/event-stream");
     headers.set("Cache-Control", "no-cache");
@@ -735,33 +1035,38 @@ namespace uos::provider::gemini {
   rt::Task<rt::Response> handleGeminiResponses(rt::Request req, json::object rawRecord, std::string modelRaw,
     const tel::UsageContext* usageContext, GeminiHandlerOptions handlerOptions) {
     const rt::AbortSignal requestSignal = openai::inferenceSignal(req, usageContext);
-    GeminiHandlerOptions effectiveOptions = handlerOptions;
-    if (!effectiveOptions.runner && testRunner()) effectiveOptions.runner = *testRunner();
-    if (!effectiveOptions.runner && !geminiCliConfigured())
-      co_return unavailableCliResponse();
-    std::optional<GeminiCliTurn> turn;
+    GeminiHandlerOptions options = handlerOptions;
+    if (!options.runner && testRunner()) options.runner = testRunner();
+    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
+    const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
+    if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
+    std::optional<GeminiTurn> turn;
     rt::Reason failure;
     bool admitted = false;
     bool streamRequested = false;
+    std::string reasoning;
     try {
-      const auto model = geminiUpstreamModelFor(modelRaw);
-      if (!model) throw GeminiError(400, "gemini_model_unknown", "Gemini subscription does not support model " + modelRaw + ".");
+      auto prepared = prepareCommon(rawRecord, *definition, true);
+      streamRequested = prepared.stream;
+      reasoning = prepared.reasoning;
       const auto input = ::uos::responses_request::normalizeResponsesInput(rt::get(rawRecord, "input"));
       if (const auto* invalidInput = std::get_if<::uos::responses_request::ResponsesStepNotOk>(&input)) co_return invalidInput->response;
-      auto prepared = prepareCommon(rawRecord, promptForResponses(rawRecord,
-        std::get<::uos::responses_request::ResponsesStepOk<std::vector<::uos::types::ResponseInputItem>>>(input).value));
-      streamRequested = prepared.stream;
-      prepared.reasoning = reasoningForModel(*model);
+      const auto parts = projectResponses(rawRecord,
+        std::get<::uos::responses_request::ResponsesStepOk<std::vector<::uos::types::ResponseInputItem>>>(input).value);
+      const auto declarations = declarationsFor(rawRecord);
+      const auto schema = jsonSchemaForResponses(rawRecord);
+      prepared.request = buildRequest(parts.contents, declarations, *definition, schema, parts.instructions,
+        rt::getNumber(rt::get(rawRecord, "max_output_tokens")));
       if (usageContext && usageContext->responseTelemetry) {
         usageContext->responseTelemetry->provider = "gemini";
-        usageContext->responseTelemetry->reasoning = prepared.reasoning;
+        usageContext->responseTelemetry->reasoning = reasoning;
         usageContext->responseTelemetry->outputTokenAllowance = rt::getNumber(rt::get(rawRecord, "max_output_tokens"));
         usageContext->responseTelemetry->semanticOutputObserved = false;
       }
-      const tel::RecordRequestUsageDetails details{.model = modelRaw, .route = "responses", .stream = prepared.stream, .reasoning = prepared.reasoning};
+      const tel::RecordRequestUsageDetails details{.model = modelRaw, .route = "responses", .stream = prepared.stream, .reasoning = reasoning};
       const auto recording = tel::recordRequestUsage(usageContext, details);
       co_await recording.wait();
-      auto task = runWithAdmission(prepared, *model, usageContext, effectiveOptions, requestSignal, admitted);
+      auto task = runWithAdmission(prepared, usageContext, options, requestSignal, admitted);
       turn = co_await std::move(task);
     } catch (...) {
       failure = std::current_exception();
@@ -772,40 +1077,43 @@ namespace uos::provider::gemini {
     }
     const auto usage = geminiUsageTokens(turn->usage);
     const double created = rt::Math::floor(rt::dateNow() / 1000);
-    const std::string rawId = turn->conversationId.value_or("");
-    const std::string responseId = normalizedId(rawId, "resp_");
-    const std::string chatId = normalizedId(rawId, "chatcmpl-");
-    const auto toolCall = parseToolCall(turn->response, rawRecord);
-    const std::string callId = toolCall ? normalizedId(rawId + toolCall->name + toolCall->arguments, "call_") : std::string();
-    if (usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->providerRequestId = turn->conversationId;
+    const std::string seed = turn->response_id.value_or("") + turn->text;
+    const std::string responseId = normalizedId(seed, "resp_");
+    const std::string chatId = normalizedId(seed, "chatcmpl-");
+    const auto ids = assignCallIds(*turn, seed);
+    if (usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->providerRequestId = turn->response_id;
     const auto echo = responsesEcho(rawRecord);
-    const auto completion = syntheticCompletion(chatId, modelRaw, created, turn->response, usage, toolCall, callId);
+    const auto completion = syntheticCompletion(chatId, modelRaw, created, *turn, usage, ids.values);
     rt::Headers headers{{"x-uos-upstream", "gemini"}};
-    if (turn->conversationId) headers.set("x-uos-provider-request-id", *turn->conversationId);
-    if (effectiveOptions.refreshQuota) {
-      rt::spawn(admin::gemini_quota::refreshSnapshot(rt::path::resolve(rt::process::cwd(), ".data"),
-                  admin::gemini_quota::GeminiQuotaOptions{.runner = effectiveOptions.runner, .force_refresh = true}, rt::dateNow()),
-        rt::ignoreRejection);
-    }
+    if (turn->response_id) headers.set("x-uos-provider-request-id", *turn->response_id);
+    if (options.refreshQuota) scheduleQuotaRefresh();
     chat::stream_translation::markChatSemanticOutput(usageContext);
     tel::recordTerminalUsage(usageContext, usage, true);
     tel::recordStreamTerminalType(usageContext, "response.completed");
     tel::recordStreamTerminal(usageContext);
-    health::recordGeminiProviderHealth("success", 200, {}, turn->conversationId);
+    health::recordGeminiProviderHealth("success", 200, {}, turn->response_id);
     auto body = payload::toDeepSeekResponsesPayload(completion, modelRaw, responseId, echo);
-    if (!turn->deniedActions.empty()) body["uos_warnings"] = json::array{"Antigravity requested a tool that headless gateway inference cannot approve."};
+    auto items = outputItems(*turn, ids);
+    if (!items.empty()) rt::objectSet(body, "output", items);
     if (!streamRequested) co_return http::json(200, body, headers);
     auto translator = deepseek::responses_stream::createDeepSeekResponsesStreamTranslator(modelRaw, responseId, echo, created);
     auto events = translator.open();
     json::object delta{{"role", "assistant"}};
-    const std::string finishReason = toolCall ? "tool_calls" : "stop";
+    const bool toolCall = !turn->tool_calls.empty();
     if (toolCall) {
-      delta["tool_calls"] = json::array{json::object{{"index", rt::makeNumber(0.0)}, {"id", callId}, {"type", "function"},
-        {"function", json::object{{"name", toolCall->name}, {"arguments", toolCall->arguments}}}}};
+      delta["content"] = turn->text.empty() ? json::value(nullptr) : json::value(turn->text);
+      json::array calls;
+      for (std::size_t index = 0; index < turn->tool_calls.size(); ++index) {
+        const auto& call = turn->tool_calls[index];
+        calls.push_back(json::object{{"index", rt::makeNumber(static_cast<double>(index))}, {"id", ids.values[index]}, {"type", "function"},
+          {"function", json::object{{"name", *rt::getString(call, "name")}, {"arguments", *rt::getString(call, "arguments")}}}});
+      }
+      delta["tool_calls"] = std::move(calls);
     } else {
-      delta["content"] = turn->response;
+      delta["content"] = turn->text;
     }
-    json::object completionChunk{{"choices", json::array{json::object{{"index", rt::makeNumber(0.0)}, {"delta", std::move(delta)}, {"finish_reason", finishReason}}}}};
+    json::object completionChunk{{"choices", json::array{json::object{{"index", rt::makeNumber(0.0)}, {"delta", std::move(delta)},
+      {"finish_reason", toolCall ? "tool_calls" : "stop"}}}}};
     if (usage) completionChunk["usage"] = chatUsageObject(*usage);
     auto pushed = translator.push(completionChunk);
     events.insert(events.end(), pushed.begin(), pushed.end());

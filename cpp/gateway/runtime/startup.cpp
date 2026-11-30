@@ -433,14 +433,6 @@ namespace uos::runtime::startup {
                              "The supplied systemd unit uses IPAddressDeny=multicast and RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX.\n");
         return;
       }
-      if (profiles.antigravity) {
-        provider::gemini::setGeminiChildConfinement([base = std::move(*profiles.antigravity)](const std::string& workspace) {
-          auto child = base;
-          child.read.push_back(workspace);
-          child.write.push_back(workspace);
-          permissions_linux::restrictLinuxChildThread(child);
-        });
-      }
       const std::string active = rt::join(receipt.activeProtections);
       const std::string missing = rt::join(receipt.missingProtections);
       std::fprintf(stderr, "Linux confinement Landlock ABI=%g active=%s missing=%s\n", receipt.landlockAbi, active.c_str(), missing.empty() ? "none" : missing.c_str());

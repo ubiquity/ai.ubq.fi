@@ -1,7 +1,7 @@
 #pragma once
 // Reads and refreshes the owner-private Antigravity subscription quota snapshot.
-// Quota is obtained from the documented CLI `/usage` command, not synthetic or
-// paid inference, and the OAuth credential remains inside `agy`.
+// Quota comes from `v1internal:retrieveUserQuotaSummary`, the same call the CLI
+// makes, with the shared OAuth credential the provider already manages.
 
 #include "uos/provider/gemini.hpp"
 #include "uos/rt/async.hpp"
@@ -45,6 +45,8 @@ namespace uos::admin::gemini_quota {
   rt::Task<Snapshot> readSnapshot(std::string directory, double now_ms);
   rt::Task<Snapshot> refreshSnapshot(std::string directory, GeminiQuotaOptions options, double now_ms);
 
+  // The shared `v1internal:retrieveUserQuotaSummary` shape, and the CLI `/usage` test seam.
+  std::optional<Snapshot> projectQuotaSummary(const json::value& result, double observed_at_ms);
   std::optional<Snapshot> projectUsageCommand(const json::value& result, double observed_at_ms);
   json::value snapshotJson(const Snapshot& snapshot, double now_ms);
 }

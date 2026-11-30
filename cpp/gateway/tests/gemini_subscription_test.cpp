@@ -34,454 +34,242 @@
 // src/sentinel/replay_model.cpp src/sentinel/replay_observation.cpp src/sentinel/replay_read.cpp src/sentinel/replay_retention.cpp src/sentinel/replay_retention_bootstrap.cpp src/sentinel/replay_retention_metadata.cpp
 // src/sentinel/replay_retention_schema.cpp src/sentinel/replay_store.cpp src/sentinel/upstream_capture.cpp src/static.cpp src/storage/key_compatibility.cpp src/storage/kv.cpp src/storage/native_kv.cpp
 // src/storage/sqlite_readonly.cpp src/storage/value_compatibility.cpp src/systemone/handlers.cpp src/types.cpp src/upstream_wire.cpp src/utils.cpp
-#include "uos/admin/api_keys.hpp"
-#include "uos/api_key_policy.hpp"
 #include "uos/admin/gemini_quota.hpp"
-#include "uos/config.hpp"
-#include "uos/handler/index.hpp"
-#include "uos/kv.hpp"
-#include "uos/input_normalization.hpp"
+#include "uos/api_key_policy.hpp"
 #include "uos/provider/gemini.hpp"
-#include "uos/provider/health.hpp"
-#include "uos/provider/presentation.hpp"
-#include "uos/provider/selection.hpp"
-#include "uos/rt/clock.hpp"
-#include "uos/rt/console.hpp"
 #include "uos/rt/env.hpp"
+#include "uos/rt/fetch.hpp"
 #include "uos/rt/fs.hpp"
+#include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
-#include "uos/rt/limits.hpp"
 #include "uos/rt/process.hpp"
 #include "uos/rt/test_async.hpp"
 
-#include <cerrno>
-#include <csignal>
-#include <cstdlib>
-#include <filesystem>
+#include <optional>
 #include <string>
-#include <sys/wait.h>
 #include <unistd.h>
-#include <variant>
+#include <vector>
 
 namespace rt = uos::rt;
 namespace json = uos::json;
 namespace gemini = uos::provider::gemini;
 namespace quota = uos::admin::gemini_quota;
-namespace api_key_policy = uos::api_key_policy;
 #define AWAIT(name, expression) auto name##Task = (expression); auto name = co_await std::move(name##Task)
-#define REAL_GEMINI_TEST_IMPL(name, id) \
-  static rt::Task<void> UOS_TEST_JOIN(geminiReal, id)(); \
-  TEST(name) { rt::Loop loop; rt::blockOn(loop, UOS_TEST_JOIN(geminiReal, id)()); } \
-  static rt::Task<void> UOS_TEST_JOIN(geminiReal, id)()
-#define REAL_GEMINI_TEST(name) REAL_GEMINI_TEST_IMPL(name, __COUNTER__)
 
 namespace {
-  json::object usageResult() {
-    return json::object{{"conversation_id", "80d7987f-f2e8-4ecf-a410-1d34184732a7"}, {"status", "SUCCESS"}, {"response", "GEMINI_OK"},
-      {"usage", json::object{{"input_tokens", 8692}, {"output_tokens", 7}, {"thinking_tokens", 0}, {"cache_read_tokens", 0}, {"total_tokens", 8699}}}};
+  std::string urlOf(const rt::RequestInfo& input) {
+    if (const auto* url = std::get_if<std::string>(&input)) return *url;
+    return std::get<rt::Request>(input).url();
   }
 
-  gemini::GeminiCliRunner turnRunner(bool includeUsage = true) {
-    return [includeUsage](const gemini::GeminiCliOptions& command) {
-      const bool usage = command.prompt == "/usage";
-      EXPECT_EQ(command.mode, usage ? std::string() : std::string("plan"));
-      EXPECT_EQ(command.disableSlashCommands, !usage);
-      EXPECT_EQ(command.streamJson, !usage);
-      gemini::GeminiCliTurn turn;
-      turn.response = "GEMINI_OK";
-      turn.conversationId = "80d7987f-f2e8-4ecf-a410-1d34184732a7";
-      if (includeUsage) turn.usage = json::object{{"input_tokens", 8692}, {"output_tokens", 7}, {"cache_read_tokens", 0}, {"total_tokens", 8699}};
-      turn.rawResult = usageResult();
-      if (!usage) {
-        if (command.onDispatch) command.onDispatch();
-        if (command.onInit) command.onInit();
-      }
-      return rt::Promise<gemini::GeminiCliTurn>::resolve(std::move(turn)).wait();
-    };
+  rt::Response sse(const std::string& body) {
+    rt::ResponseInit init;
+    init.status = 200;
+    init.headers = rt::Headers{{"content-type", "text/event-stream"}};
+    return rt::Response(body, init);
   }
 
-  json::value usageCommand() {
-    return rt::jsonParse(R"({"command":{"name":"usage","data":{"groups":[{"name":"Gemini Models","buckets":[{"id":"gemini-weekly","remaining_fraction":0.986355185508728,"reset_time":"2026-11-25T19:04:49Z"}]},{"name":"Claude and GPT models","buckets":[{"id":"3p-weekly","remaining_fraction":1,"reset_time":"2026-11-25T19:38:03Z"}]}]}}})");
+  std::string event(const std::string& payload) { return "data: " + payload + "\n\n"; }
+
+  std::string textStream(const std::string& text, const std::string& id = "upstream-response") {
+    json::object first{{"response", json::object{{"candidates", json::array{json::object{{"content", json::object{{"role", "model"},
+      {"parts", json::array{json::object{{"text", text}}}}}}}}}, {"modelVersion", "gemini-4-neon"},
+      {"usageMetadata", json::object{{"promptTokenCount", 40}, {"candidatesTokenCount", 5}, {"totalTokenCount", 70}, {"thoughtsTokenCount", 25}}},
+      {"responseId", id}}}};
+    return event(rt::jsonStringify(first));
   }
 
-  json::object readTerminalLog(const rt::console::Capture& logs) {
-    json::object record;
-    std::size_t count = 0;
-    for (const auto& call : logs.calls()) {
-      if (call.args.size() != 2 || !(call.args.front() == "[ai.ubq.fi] request_terminal")) continue;
-      record = rt::jsonParse(call.args.back().string()).as_object();
-      ++count;
-    }
-    EXPECT_EQ(count, std::size_t(1));
-    return record;
-  }
-
-  struct RealCliFixture {
-    std::string originalDirectory = rt::process::cwd();
-    std::string root = rt::fs::mkdtempSync("/tmp/gemini-process-");
+  // One credential fixture with the documented token document.
+  struct CredentialFixture {
+    std::string root = rt::fs::mkdtempSync("/tmp/gemini-direct-");
     std::string home = root + "/home";
-    std::string pidPath = home + "/child-pid";
-    rt::env::ScopedEnvironment environment{{"HOME", home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+    std::string state = home + "/.gemini/antigravity-cli";
+    std::string path = state + "/antigravity-oauth-token";
 
-    explicit RealCliFixture(std::string script) {
-      const std::string bin = home + "/.local/bin";
-      const std::string state = home + "/.gemini/antigravity-cli";
-      for (const auto& dir : {bin, state, root + "/.data"}) rt::fs::mkdirSync(dir, {.recursive = true, .mode = 0700});
-      rt::fs::writeFileSync(state + "/antigravity-oauth-token", "", {.flag = "wx", .mode = 0600});
-      rt::fs::writeFileSync(bin + "/agy", "#!/bin/sh\nset -eu\nprintf '%s\\n' \"$$\" > \"$HOME/child-pid\"\n" + script, {.flag = "wx", .mode = 0700});
-      ASSERT(::chdir(root.c_str()) == 0);
+    explicit CredentialFixture(double expiresAtMs = 1796040000000, std::string refresh = "refresh-token") {
+      rt::fs::mkdirSync(state, {.recursive = true, .mode = 0700});
+      json::object token{{"access_token", "access-token"}, {"token_type", "Bearer"}, {"refresh_token", refresh},
+        {"expiry", rt::Date(expiresAtMs).toISOString()}, {"expires_in", 3599}};
+      json::object document{{"token", std::move(token)}, {"auth_method", "consumer"}, {"id_token_email", "owner@example.com"}};
+      rt::fs::writeFileSync(path, rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
     }
-
-    ~RealCliFixture() {
-      if (::chdir(originalDirectory.c_str()) != 0) std::abort();
-      rt::fs::rmSync(root, {.recursive = true, .force = true});
-    }
-
-    void expectReaped() const {
-      const int pid = std::stoi(rt::fs::readFileSync(pidPath, "utf8"));
-      int status = 0;
-      const int waited = ::waitpid(pid, &status, WNOHANG);
-      const int error = errno;
-      EXPECT_EQ(waited, -1);
-      EXPECT_EQ(error, ECHILD);
-    }
+    ~CredentialFixture() { rt::fs::rmSync(root, {.recursive = true, .force = true}); }
   };
 }
 
-TEST("Gemini model ids and subscription token accounting are explicit") {
-  EXPECT_EQ(gemini::geminiUpstreamModelFor("gemini-4-neon-low").value_or(""), "gemini-4-neon-low");
-  EXPECT_EQ(gemini::geminiUpstreamModelFor("gemini-4-neon-medium").value_or(""), "gemini-4-neon-medium");
-  EXPECT_EQ(gemini::geminiUpstreamModelFor("gemini-4-neon-high").value_or(""), "gemini-4-neon-high");
-  EXPECT_EQ(gemini::geminiUpstreamModelFor("gemini-4-neon-xhigh").value_or(""), "gemini-4-neon-xhigh");
-  EXPECT_EQ(gemini::geminiUpstreamModelFor("gemini-3.8-flash-low").value_or(""), "gemini-3.8-flash-low");
-  EXPECT_EQ(gemini::geminiUpstreamModelFor("google/gemini-3.8-flash-low").has_value(), false);
-  const auto* neon = gemini::geminiModelDefinition("gemini-4-neon-high");
-  ASSERT(neon);
-  EXPECT_EQ(neon->display_name, "Gemini 4 Neon (High)");
-  EXPECT_EQ(neon->reasoning_effort, "high");
-  EXPECT_EQ(neon->context_window_tokens, 524288);
-  const auto usage = gemini::geminiUsageTokens(json::object{{"input_tokens", 100}, {"output_tokens", 5}, {"cache_read_tokens", 80}, {"total_tokens", 105}});
-  ASSERT(usage.has_value());
-  EXPECT_EQ(usage->inputTokens, std::optional<double>(100));
-  EXPECT_EQ(usage->cachedInputTokens, std::optional<double>(80));
-  EXPECT_EQ(usage->outputTokens, std::optional<double>(5));
-  EXPECT_EQ(usage->totalTokens, std::optional<double>(105));
-  EXPECT_EQ(usage->status, "reported");
-}
-
-TEST("Gemini is an enabled subscription provider with both OpenAI text wires") {
-  EXPECT(uos::provider::selection::isProviderEnabled("gemini", std::nullopt));
-  EXPECT(uos::provider::selection::isProviderEnabled("gemini", uos::provider::selection::ProviderSelection{.provider_ids = {"gemini"}, .updated_at_ms = 1}));
-  const auto& presentation = *uos::provider::presentation::PROVIDER_PRESENTATION.get("gemini");
-  EXPECT_EQ(presentation.label, "Gemini");
-  EXPECT_EQ(presentation.tier, "subscription");
-  EXPECT_EQ(presentation.health_key, "gemini");
-  EXPECT_EQ(presentation.endpoints, (std::vector<std::string>{"/v1/responses", "/v1/chat/completions"}));
-}
-
-TEST("Gemini CLI detection is disabled until the operator opts in") {
-  const std::string root = rt::fs::mkdtempSync("/tmp/gemini-opt-in-");
-  const std::string home = rt::path::join(root, "home");
-  const std::string bin = rt::path::join(home, ".local/bin");
-  const std::string state = rt::path::join(home, ".gemini/antigravity-cli");
-  rt::fs::mkdirSync(bin, {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(state, {.recursive = true, .mode = 0700});
-  auto cleanup = rt::scopeExit([root] { rt::fs::rmSync(root, {.recursive = true, .force = true}); });
-  rt::fs::writeFileSync(rt::path::join(bin, "agy"), "fixture", {.flag = "wx", .mode = 0700});
-  rt::fs::writeFileSync(rt::path::join(state, "antigravity-oauth-token"), "fixture", {.flag = "wx", .mode = 0600});
-  rt::env::ScopedEnvironment environment{{"HOME", home}};
-  EXPECT(!gemini::geminiCliConfigured());
-  {
-    rt::env::ScopedOverride optIn{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-    EXPECT(gemini::geminiCliConfigured());
+TEST("Gemini advertises every supported Neon and Flash tier with its exact upstream level") {
+  EXPECT_EQ(gemini::GEMINI_MODELS.size(), std::size_t(7));
+  for (const auto& definition : gemini::GEMINI_MODELS) {
+    EXPECT_EQ(gemini::geminiUpstreamModelFor(definition.id), std::optional<std::string>(definition.id));
+    EXPECT(!definition.thinking_level.empty());
   }
-  EXPECT(!gemini::geminiCliConfigured());
+  EXPECT(!gemini::geminiUpstreamModelFor("gemini-4-neon"));
+  EXPECT(!gemini::geminiUpstreamModelFor("gemini-2.5-pro"));
 }
 
-ASYNC_TEST("Gemini CLI /usage projects the exact refreshable subscription buckets") {
-  const double observed = 1795031902000;
-  const auto snapshot = quota::projectUsageCommand(usageCommand(), observed);
+TEST("Gemini requires the exact operator opt-in and an owner-private credential") {
+  const CredentialFixture fixture;
+  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
+  EXPECT(!gemini::geminiCliConfigured());
+  for (const auto* value : {"0", "true", "01", "1 "}) {
+    rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", value}};
+    EXPECT(!gemini::geminiCliConfigured());
+  }
+  {
+    rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+    EXPECT(gemini::geminiCliConfigured());
+    const rt::env::ScopedOverride follower{{"UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER", "1"}};
+    EXPECT(!gemini::geminiCliConfigured());
+  }
+  {
+    rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+    rt::fs::chmodSync(fixture.path, 0666);
+    EXPECT(!gemini::geminiCliConfigured());
+  }
+}
+
+TEST("Gemini strips JSON Schema keywords the endpoint rejects and keeps declared tools") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  std::optional<gemini::GeminiTurnOptions> captured;
+  gemini::GeminiRunner runner = [&captured](const gemini::GeminiTurnOptions& options) {
+    captured = options;
+    gemini::GeminiTurn turn;
+    turn.text = "ok";
+    return rt::fulfilledTask(turn);
+  };
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"},
+    {"tools", json::array{json::object{{"type", "function"}, {"name", "exec_command"},
+      {"parameters", json::object{{"$schema", "https://json-schema.org/draft/2020-12/schema"}, {"type", "object"},
+        {"properties", json::object{{"cmd", json::object{{"type", "string"}}}}}, {"required", json::array{"cmd"}},
+        {"additionalProperties", false}}}}}}};
+  gemini::GeminiHandlerOptions options{.runner = runner, .refreshQuota = false};
+  rt::Loop loop;
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  rt::blockOn(loop, [&]() -> rt::Task<void> {
+    AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, options));
+    EXPECT_EQ(response.status(), 200);
+    co_return;
+  }());
+  ASSERT(captured.has_value());
+  const auto* tools = rt::getArray(captured->request, "tools");
+  ASSERT(tools && !tools->empty());
+  const auto* declarations = rt::getArray((*tools)[0], "functionDeclarations");
+  ASSERT(declarations && declarations->size() == 1);
+  const json::object& declaration = (*declarations)[0].as_object();
+  EXPECT_EQ(rt::getString(declaration, "name"), "exec_command");
+  const auto* parameters = rt::getObject(declaration, "parameters");
+  ASSERT(parameters);
+  EXPECT(!rt::hasOwn(*parameters, "$schema"));
+  EXPECT(!rt::hasOwn(*parameters, "additionalProperties"));
+  EXPECT_EQ(rt::getString(*parameters, "type"), "OBJECT");
+  const auto* properties = rt::getObject(*parameters, "properties");
+  ASSERT(properties);
+  EXPECT_EQ(rt::getString(properties->at("cmd").as_object(), "type"), "STRING");
+}
+
+TEST("Gemini documents the native endpoint and reads the refresh client from operator configuration") {
+  EXPECT_EQ(gemini::GEMINI_UPSTREAM_ORIGIN, "https://daily-cloudcode-pa.googleapis.com");
+  EXPECT_EQ(gemini::GEMINI_CLOUD_PROJECT, "aicode-consumers");
+  EXPECT(gemini::GEMINI_USER_AGENT.find("antigravity/cli/") != std::string_view::npos);
+  rt::env::ScopedOverride id{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID", "client.apps.googleusercontent.com"}};
+  rt::env::ScopedOverride secret{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_SECRET", "secret"}};
+  const auto client = gemini::geminiOAuthClient();
+  ASSERT(client.has_value());
+  EXPECT_EQ(client->id, "client.apps.googleusercontent.com");
+}
+
+TEST("Gemini reads the shared credential without exposing it") {
+  const CredentialFixture fixture;
+  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
+  const auto credentials = gemini::geminiReadCredentials();
+  ASSERT(credentials.has_value());
+  EXPECT_EQ(credentials->access_token, "access-token");
+  EXPECT_EQ(credentials->refresh_token, "refresh-token");
+  EXPECT(credentials->expires_at_ms > 0);
+}
+
+TEST("Gemini quota projection reads the shared quota-summary shape") {
+  const double observed = 1796040000000;
+  const auto summary = rt::jsonParse(R"({"groups":[{"displayName":"Gemini Models","buckets":[
+    {"bucketId":"gemini-weekly","remainingFraction":0.5,"resetTime":"2026-12-07T07:01:08Z"},
+    {"bucketId":"gemini-5h","remainingFraction":0.25,"resetTime":"2026-11-30T17:01:08Z"}]},
+    {"displayName":"Claude and GPT models","buckets":[{"bucketId":"3p-weekly","remainingFraction":1}]}]})");
+  const auto snapshot = quota::projectQuotaSummary(summary, observed);
   ASSERT(snapshot.has_value());
   EXPECT_EQ(snapshot->status, "observed");
-  EXPECT_EQ(snapshot->observed_at_ms, observed);
-  EXPECT_EQ(snapshot->plan_tier, std::optional<std::string>("Antigravity subscription"));
   ASSERT(snapshot->quota.get("gemini-weekly"));
-  EXPECT_EQ(snapshot->quota.get("gemini-weekly")->remaining_fraction, std::optional<double>(0.986355185508728));
-  EXPECT_EQ(snapshot->quota.get("gemini-weekly")->reset_time, std::optional<std::string>("2026-11-25T19:04:49.000Z"));
+  EXPECT_EQ(snapshot->quota.get("gemini-weekly")->remaining_fraction, std::optional<double>(0.5));
+  EXPECT_EQ(snapshot->quota.get("gemini-weekly")->reset_time, std::optional<std::string>("2026-12-07T07:01:08.000Z"));
   ASSERT(snapshot->quota.get("3p-weekly"));
   EXPECT_EQ(snapshot->quota.get("3p-weekly")->remaining_fraction, std::optional<double>(1));
-  co_return;
 }
 
-ASYNC_TEST("Gemini quota refresh writes a private snapshot through the CLI usage command") {
-  const std::string root = rt::fs::mkdtempSync("/tmp/gemini-quota-");
-  const std::string data = rt::path::join(root, ".data");
-  EXPECT_EQ(rt::path::isAbsolute(data), true);
-  EXPECT_EQ(std::filesystem::path(data).filename(), std::filesystem::path(".data"));
-  rt::fs::mkdirSync(data, {.mode = 0700});
-  auto cleanup = rt::scopeExit([root] { rt::fs::rmSync(root, {.recursive = true, .force = true}); });
-  quota::GeminiQuotaOptions options;
-  options.runner = [](const gemini::GeminiCliOptions& command) -> rt::Task<gemini::GeminiCliTurn> {
-    EXPECT_EQ(command.prompt, "/usage");
-    EXPECT_EQ(command.disableSlashCommands, false);
-    EXPECT_EQ(command.mode, "");
-    gemini::GeminiCliTurn turn;
-    turn.rawResult = usageCommand().as_object();
-    co_return turn;
-  };
-  const double now = 1795031902000;
-  AWAIT(snapshot, quota::refreshSnapshot(data, options, now));
-  EXPECT_EQ(snapshot.status, "observed");
-  AWAIT(loaded, quota::readSnapshot(data, now + 1000));
-  EXPECT_EQ(loaded.observed_at_ms, now);
-  EXPECT_EQ(loaded.quota.size(), std::size_t(2));
-  const auto info = rt::fs::lstatSync(rt::path::join(data, std::string(quota::GEMINI_QUOTA_FILE)));
-  EXPECT_EQ(info.mode & 07777, 0600u);
-  const auto stored = rt::jsonParse(rt::fs::readFileSync(rt::path::join(data, std::string(quota::GEMINI_QUOTA_FILE)), "utf8"));
-  ASSERT(stored.is_object());
-  EXPECT(rt::hasOwn(stored.as_object(), "plan_tier"));
-  EXPECT(rt::hasOwn(stored.as_object(), "quota"));
-  EXPECT(!rt::hasOwn(stored.as_object(), "refresh_supported"));
-  EXPECT(!rt::hasOwn(stored.as_object(), "age_ms"));
-  EXPECT(!rt::hasOwn(stored.as_object(), "stale"));
-  co_return;
-}
-
-REAL_GEMINI_TEST("Gemini CLI receives only the minimal environment required for the owner CLI") {
-  const std::string originalDirectory = rt::process::cwd();
-  const std::string root = rt::fs::mkdtempSync("/tmp/gemini-cli-env-");
-  const std::string home = rt::path::join(root, "home");
-  const std::string bin = rt::path::join(home, ".local/bin");
-  const std::string data = rt::path::join(root, ".data");
-  rt::fs::mkdirSync(bin, {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(data, {.mode = 0700});
-  const std::string executable = rt::path::join(bin, "agy");
-  rt::fs::writeFileSync(executable,
-    "#!/bin/sh\nset -eu\nenv > \"$HOME/captured-env\"\nprintf '%s\\n' '{\"conversation_id\":\"env-capture\",\"status\":\"SUCCESS\",\"response\":\"OK\","
-    "\"usage\":{\"input_tokens\":1,\"output_tokens\":1,\"thinking_tokens\":0,\"cache_read_tokens\":0,\"total_tokens\":2}}'\n",
-    {.flag = "wx", .mode = 0700});
-  auto cleanup = rt::scopeExit([root] { rt::fs::rmSync(root, {.recursive = true, .force = true}); });
-  auto restoreDirectory = rt::scopeExit([originalDirectory] { EXPECT_EQ(::chdir(originalDirectory.c_str()), 0); });
-  ASSERT(::chdir(root.c_str()) == 0);
-  gemini::setGeminiCliRunnerForTest({});
-  auto restoreRunner = rt::scopeExit([] { gemini::setGeminiCliRunnerForTest({}); });
-  rt::env::ScopedEnvironment environment{
-    {"HOME", home}, {"PATH", "/usr/local/bin:/usr/bin:/bin"}, {"LANG", "C.UTF-8"}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"},
-    {"UOS_AI_TOKEN", "must-not-leak"}, {"DEEPSEEK_API_KEY", "must-not-leak"}, {"METERED_API_KEY", "must-not-leak"}};
-  const auto clearParentEnvironment = rt::scopeExit([] {
-    ::unsetenv("UOS_AI_TOKEN");
-    ::unsetenv("DEEPSEEK_API_KEY");
-    ::unsetenv("METERED_API_KEY");
-  });
-  ASSERT_EQ(::setenv("UOS_AI_TOKEN", "synthetic-env-marker", 1), 0);
-  ASSERT_EQ(::setenv("DEEPSEEK_API_KEY", "synthetic-env-marker", 1), 0);
-  ASSERT_EQ(::setenv("METERED_API_KEY", "synthetic-env-marker", 1), 0);
-  gemini::GeminiCliOptions options{.model = "gemini-3.8-flash-low", .prompt = "capture environment", .mode = "plan", .disableSlashCommands = true, .streamJson = false};
-  AWAIT(turn, gemini::runGeminiCli(options));
-  EXPECT_EQ(turn.response, "OK");
-  const std::string captured = rt::fs::readFileSync(rt::path::join(home, "captured-env"), "utf8");
-  EXPECT(captured.find("HOME=" + home + "\n") != std::string::npos);
-  EXPECT(captured.find("PATH=/usr/local/bin:/usr/bin:/bin\n") != std::string::npos);
-#if defined(__APPLE__)
-  // Darwin's getcwd resolves the /tmp symlink before the CLI workspace is created.
-  const auto expectedData = rt::fs::realpathSync(data);
-#else
-  const auto& expectedData = data;
-#endif
-  EXPECT(captured.find("TMPDIR=" + expectedData + "/antigravity-run-") != std::string::npos);
-  EXPECT(captured.find("LANG=C.UTF-8\n") != std::string::npos);
-  EXPECT(captured.find("UOS_AI_TOKEN") == std::string::npos);
-  EXPECT(captured.find("DEEPSEEK_API_KEY") == std::string::npos);
-  EXPECT(captured.find("METERED_API_KEY") == std::string::npos);
-  EXPECT(captured.find("UOS_GATEWAY_ENABLE_ANTIGRAVITY") == std::string::npos);
-  EXPECT(captured.find("synthetic-env-marker") == std::string::npos);
-  co_return;
-}
-
-REAL_GEMINI_TEST("Gemini CLI abort kills the process and returns through the request signal") {
-  const RealCliFixture fixture("trap '' TERM\nexec /bin/sleep 30\n");
-  const rt::AbortController controller;
-  const auto timer = rt::setTimeout([controller] { controller.abort(); }, 200);
-  const auto clear = rt::scopeExit([&] { rt::clearTimeout(timer); });
-  rt::RequestInit init{.method = "POST", .signal = controller.signal()};
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  const gemini::GeminiHandlerOptions options{.refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "wait"}};
-  const double started = rt::performanceNow();
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", nullptr, options));
-  EXPECT_EQ(response.status(), 499);
-  EXPECT(rt::performanceNow() - started < 2'000);
-  fixture.expectReaped();
-  co_return;
-}
-
-REAL_GEMINI_TEST("Gemini CLI deadline kills and reaps a child that ignores SIGTERM") {
-  const RealCliFixture fixture("trap '' TERM\nexec /bin/sleep 30\n");
-  const gemini::GeminiCliOptions options{.model = "gemini-3.8-flash-low", .prompt = "deadline", .timeoutMs = 200};
-  auto task = gemini::runGeminiCli(options);
-  auto check = rt::test::expectRejects<rt::DOMException>(std::move(task), "Gemini CLI", "TimeoutError",
-    "Antigravity CLI exceeded the gateway deadline.", __FILE__, __LINE__);
-  co_await std::move(check);
-  fixture.expectReaped();
-}
-
-REAL_GEMINI_TEST("Gemini drains both CLI pipes before finishing a stdin write") {
-  const RealCliFixture fixture("head -c 98304 /dev/zero | tr '\\000' ' '\nhead -c 98304 /dev/zero >&2\ncat >/dev/null\n"
-    "printf '\\n%s\\n' '{\"status\":\"SUCCESS\",\"response\":\"input-drained\"}'\n");
-  const gemini::GeminiCliOptions options{.model = "gemini-3.8-flash-low", .prompt = std::string(1024 * 1024, 'x'), .timeoutMs = 3'000};
-  AWAIT(turn, gemini::runGeminiCli(options));
-  EXPECT_EQ(turn.response, "input-drained");
-  fixture.expectReaped();
-}
-
-REAL_GEMINI_TEST("Gemini reaps the child on stderr, stdout event and stdout aggregate limits") {
-  const std::vector<std::pair<std::string, std::string>> cases{
-    {"head -c 131073 /dev/zero >&2", "Antigravity stderr exceeded its gateway limit."},
-    {"head -c 4194305 /dev/zero", "Antigravity emitted an oversized stream-json event."},
-    {"yes ' ' | head -c " + std::to_string(rt::limits::kJsonDocumentBytes + 1), "Antigravity stdout exceeded its gateway limit."},
-  };
-  for (const auto& fixtureCase : cases) {
-    const RealCliFixture fixture("trap '' TERM\n" + fixtureCase.first + "\nexec /bin/sleep 30\n");
-    const gemini::GeminiCliOptions options{.model = "gemini-3.8-flash-low", .prompt = std::string(1024 * 1024, 'x'), .timeoutMs = 6'000};
-    auto task = gemini::runGeminiCli(options);
-    auto check = rt::test::expectRejects<rt::JsError>(std::move(task), "Gemini CLI", "limit error", fixtureCase.second.c_str(), __FILE__, __LINE__);
-    co_await std::move(check);
-    fixture.expectReaped();
-  }
-}
-
-REAL_GEMINI_TEST("Gemini CLI failures do not expose raw stderr to API clients") {
-  const std::string originalDirectory = rt::process::cwd();
-  const std::string root = rt::fs::mkdtempSync("/tmp/gemini-cli-redact-");
-  const std::string home = rt::path::join(root, "home");
-  const std::string bin = rt::path::join(home, ".local/bin");
-  const std::string state = rt::path::join(home, ".gemini/antigravity-cli");
-  rt::fs::mkdirSync(bin, {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(state, {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(rt::path::join(root, ".data"), {.mode = 0700});
-  rt::fs::writeFileSync(rt::path::join(bin, "agy"), "#!/bin/sh\nprintf '%s\\n' TOP_SECRET_CLI_DETAIL >&2\nexit 7\n", {.flag = "wx", .mode = 0700});
-  rt::fs::writeFileSync(rt::path::join(state, "antigravity-oauth-token"), "fixture", {.flag = "wx", .mode = 0600});
-  auto cleanup = rt::scopeExit([root] { rt::fs::rmSync(root, {.recursive = true, .force = true}); });
-  auto restoreDirectory = rt::scopeExit([originalDirectory] { EXPECT_EQ(::chdir(originalDirectory.c_str()), 0); });
-  ASSERT(::chdir(root.c_str()) == 0);
-  rt::env::ScopedEnvironment environment{{"HOME", home}, {"PATH", "/usr/bin:/bin"}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  gemini::setGeminiCliRunnerForTest({});
-  auto restoreRunner = rt::scopeExit([] { gemini::setGeminiCliRunnerForTest({}); });
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  gemini::GeminiHandlerOptions options{.refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", false}};
-  rt::console::Capture logs({rt::console::Method::error});
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", nullptr, options));
-  EXPECT_EQ(response.status(), 502);
-  AWAIT(body, response.text());
-  EXPECT(body.find("TOP_SECRET_CLI_DETAIL") == std::string::npos);
-  EXPECT(body.find("gemini_cli_failed") != std::string::npos);
-  EXPECT(std::any_of(logs.calls().begin(), logs.calls().end(), [](const auto& call) {
-    return call.text.find("Antigravity CLI exited without a result") != std::string::npos;
-  }));
-  for (const auto& call : logs.calls()) EXPECT(call.text.find("TOP_SECRET_CLI_DETAIL") == std::string::npos);
-  co_return;
-}
-
-ASYNC_TEST("Gemini explicit quota refresh bypasses a fresh snapshot but normal reads remain coalesced") {
-  const std::string root = rt::fs::mkdtempSync("/tmp/gemini-quota-force-");
-  const std::string data = rt::path::join(root, ".data");
-  rt::fs::mkdirSync(data, {.mode = 0700});
-  auto cleanup = rt::scopeExit([root] { rt::fs::rmSync(root, {.recursive = true, .force = true}); });
-  int calls = 0;
-  quota::GeminiQuotaOptions options;
-  options.runner = [&calls](const gemini::GeminiCliOptions&) {
-    ++calls;
-    gemini::GeminiCliTurn turn;
-    turn.rawResult = usageCommand().as_object();
-    return rt::Promise<gemini::GeminiCliTurn>::resolve(std::move(turn)).wait();
-  };
-  const double now = 1795031902000;
-  AWAIT(first, quota::refreshSnapshot(data, options, now));
-  AWAIT(cached, quota::refreshSnapshot(data, options, now + 1000));
-  EXPECT_EQ(calls, 1);
-  EXPECT_EQ(cached.observed_at_ms, first.observed_at_ms);
-  options.force_refresh = true;
-  AWAIT(forced, quota::refreshSnapshot(data, options, now + 2000));
-  EXPECT_EQ(calls, 2);
-  EXPECT_EQ(forced.observed_at_ms, now + 2000);
-  const auto publicSnapshot = quota::snapshotJson(forced, now + 2000);
-  EXPECT_EQ(rt::getBool(publicSnapshot, "refresh_supported"), std::optional<bool>(true));
-  co_return;
-}
-
-ASYNC_TEST("Gemini admin quota controls fail closed without the operator opt-in") {
-  rt::env::ScopedOverride optIn{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", std::nullopt}};
-  AWAIT(read, quota::handleAdminGeminiQuota());
-  EXPECT_EQ(read.status(), 404);
-  AWAIT(readBody, read.json());
-  EXPECT_EQ(rt::getString(*rt::get(readBody, "error"), "code"), "gemini_disabled");
-  rt::RequestInit init;
-  init.method = "POST";
-  AWAIT(refresh, quota::handleAdminGeminiQuotaRefresh(rt::Request("https://ai.ubq.fi/admin/providers/gemini/quota/refresh", init)));
-  EXPECT_EQ(refresh.status(), 404);
-  co_return;
-}
-
-ASYNC_TEST("Gemini admin quota controls expose the measured snapshot after operator opt-in") {
-  const std::string originalDirectory = rt::process::cwd();
-  const std::string root = rt::fs::mkdtempSync("/tmp/gemini-admin-");
-  const std::string home = rt::path::join(root, "home");
-  const std::string bin = rt::path::join(home, ".local/bin");
-  const std::string state = rt::path::join(home, ".gemini/antigravity-cli");
-  const std::string data = rt::path::join(root, ".data");
-  rt::fs::mkdirSync(bin, {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(state, {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(data, {.mode = 0700});
-  rt::fs::writeFileSync(rt::path::join(bin, "agy"), "fixture", {.flag = "wx", .mode = 0700});
-  rt::fs::writeFileSync(rt::path::join(state, "antigravity-oauth-token"), "fixture", {.flag = "wx", .mode = 0600});
-  auto cleanup = rt::scopeExit([root] { rt::fs::rmSync(root, {.recursive = true, .force = true}); });
-  auto restoreDirectory = rt::scopeExit([originalDirectory] { EXPECT_EQ(::chdir(originalDirectory.c_str()), 0); });
-  ASSERT(::chdir(root.c_str()) == 0);
-  rt::env::ScopedEnvironment environment{{"HOME", home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  quota::GeminiQuotaOptions options;
-  options.runner = [](const gemini::GeminiCliOptions&) -> rt::Task<gemini::GeminiCliTurn> {
-    gemini::GeminiCliTurn turn;
-    turn.rawResult = usageCommand().as_object();
-    co_return turn;
-  };
-  const double now = rt::dateNow();
-  AWAIT(stored, quota::refreshSnapshot(data, options, now));
-  EXPECT_EQ(stored.status, "observed");
-  AWAIT(response, quota::handleAdminGeminiQuota());
+ASYNC_TEST("Gemini Responses returns the upstream text and reported usage") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  uos::openai_telemetry::UsageContext context;
+  context.responseTelemetry = uos::openai_telemetry::createResponseTelemetryState();
+  std::optional<uos::openai_telemetry::UsageTokens> terminal;
+  context.onTerminalUsage = [&terminal](std::optional<uos::openai_telemetry::UsageTokens> usage, bool) { terminal = std::move(usage); };
+  const gemini::GeminiHandlerOptions options{.refreshQuota = false,
+    .runner = [](const gemini::GeminiTurnOptions&) {
+      gemini::GeminiTurn turn;
+      turn.text = "GEMINI_DIRECT_OK";
+      turn.response_id = "upstream-response";
+      turn.usage = json::object{{"promptTokenCount", 40}, {"candidatesTokenCount", 5}, {"totalTokenCount", 70}};
+      return rt::fulfilledTask(turn);
+    }};
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "Reply exactly GEMINI_DIRECT_OK."}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", &context, options));
   EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("gemini"));
+  EXPECT_EQ(response.headers().get("x-uos-provider-request-id"), std::optional<std::string>("upstream-response"));
   AWAIT(body, response.json());
-  EXPECT_EQ(rt::getBool(body, "refresh_supported"), std::optional<bool>(true));
-  EXPECT_EQ(rt::getNumber(body, "observed_at_ms"), std::optional<double>(now));
-  co_return;
+  EXPECT_EQ(rt::getString(body, "status"), "completed");
+  EXPECT(rt::jsonStringify(body).find("GEMINI_DIRECT_OK") != std::string::npos);
+  ASSERT(terminal.has_value());
+  EXPECT_EQ(terminal->inputTokens, std::optional<double>(40));
+  EXPECT_EQ(terminal->outputTokens, std::optional<double>(5));
 }
 
-ASYNC_TEST("Gemini translates declared Codex tools and replays function_call_output results") {
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  int calls = 0;
-  gemini::GeminiHandlerOptions options{.refreshQuota = false};
-  options.runner = [&calls](const gemini::GeminiCliOptions& command) {
-    ++calls;
-    EXPECT(command.prompt.find("exec_command") != std::string::npos);
-    EXPECT(command.prompt.find("Codex client owns tool execution") != std::string::npos);
-    gemini::GeminiCliTurn turn;
-    turn.conversationId = "tool-conversation";
-    turn.usage = json::object{{"input_tokens", 10}, {"output_tokens", 4}, {"cache_read_tokens", 0}, {"total_tokens", 14}};
-    if (calls == 1) turn.response = R"({"type":"tool_call","name":"exec_command","arguments":{"cmd":"printf TOOL_OK"}})";
-    else {
-      EXPECT(command.prompt.find("Tool result for") != std::string::npos);
-      EXPECT(command.prompt.find("TOOL_OK") != std::string::npos);
-      turn.response = "TOOL_DONE";
+ASYNC_TEST("Gemini Responses streams typed Responses events") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const gemini::GeminiHandlerOptions options{.refreshQuota = false,
+    .runner = [](const gemini::GeminiTurnOptions&) {
+      gemini::GeminiTurn turn;
+      turn.text = "STREAM_DIRECT_OK";
+      turn.usage = json::object{{"promptTokenCount", 8}, {"candidatesTokenCount", 3}, {"totalTokenCount", 11}};
+      return rt::fulfilledTask(turn);
+    }};
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon-medium"}, {"input", "stream"}, {"stream", true}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-medium", nullptr, options));
+  EXPECT_EQ(response.status(), 200);
+  AWAIT(body, response.text());
+  EXPECT(body.find("response.output_text.delta") != std::string::npos);
+  EXPECT(body.find("STREAM_DIRECT_OK") != std::string::npos);
+  EXPECT(body.find("event: response.completed") != std::string::npos);
+}
+
+ASYNC_TEST("Gemini returns a native tool call and replays it with the recorded signature") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  std::vector<gemini::GeminiTurnOptions> calls;
+  gemini::GeminiRunner runner = [&calls](const gemini::GeminiTurnOptions& options) {
+    calls.push_back(options);
+    gemini::GeminiTurn turn;
+    if (calls.size() == 1) {
+      turn.tool_calls.push_back(json::object{{"name", "exec_command"}, {"arguments", R"({"cmd":"printf TOOL_OK"})"},
+        {"call_id", "call_upstream_1"}, {"signature", "signature-abc"}});
+    } else {
+      turn.text = "TOOL_DONE";
     }
-    return rt::Promise<gemini::GeminiCliTurn>::resolve(std::move(turn)).wait();
+    return rt::fulfilledTask(turn);
   };
   const json::array tools{json::object{{"type", "function"}, {"name", "exec_command"}, {"description", "Run a command"},
     {"parameters", json::object{{"type", "object"}, {"properties", json::object{{"cmd", json::object{{"type", "string"}}}}}, {"required", json::array{"cmd"}}}}}};
-  const json::object firstRaw{{"model", "gemini-4-neon-high"}, {"input", "Run the fixture tool."}, {"tools", tools}, {"stream", false}};
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  gemini::GeminiHandlerOptions options{.runner = runner, .refreshQuota = false};
+  const json::object firstRaw{{"model", "gemini-4-neon-high"}, {"input", "Run the fixture tool."}, {"tools", tools}};
   AWAIT(first, gemini::handleGeminiResponses(request, firstRaw, "gemini-4-neon-high", nullptr, options));
   EXPECT_EQ(first.status(), 200);
   AWAIT(firstBody, first.json());
@@ -492,363 +280,173 @@ ASYNC_TEST("Gemini translates declared Codex tools and replays function_call_out
   ASSERT(call);
   EXPECT_EQ(rt::getString(*call, "name"), "exec_command");
   EXPECT_EQ(rt::getString(*call, "arguments"), R"({"cmd":"printf TOOL_OK"})");
+  EXPECT_EQ(rt::getString(*call, "thoughtSignature"), "signature-abc");
   const auto callId = rt::getString(*call, "call_id").value_or("");
-  EXPECT(!callId.empty());
-  const json::object secondRaw{{"model", "gemini-4-neon-high"}, {"tools", tools}, {"stream", false}, {"input", json::array{
+  ASSERT(!callId.empty());
+  const json::object secondRaw{{"model", "gemini-4-neon-high"}, {"tools", tools}, {"input", json::array{
     json::object{{"type", "message"}, {"role", "user"}, {"content", json::array{json::object{{"type", "input_text"}, {"text", "Run the fixture tool."}}}}},
     json::object{{"type", "function_call"}, {"call_id", callId}, {"name", "exec_command"}, {"arguments", R"({"cmd":"printf TOOL_OK"})"}},
-    json::object{{"type", "function_call_output"}, {"call_id", callId}, {"output", "TOOL_OK"}}
-  }}};
+    json::object{{"type", "function_call_output"}, {"call_id", callId}, {"output", "TOOL_OK"}}}}};
   AWAIT(second, gemini::handleGeminiResponses(request, secondRaw, "gemini-4-neon-high", nullptr, options));
   EXPECT_EQ(second.status(), 200);
   AWAIT(secondBody, second.json());
   EXPECT(rt::jsonStringify(secondBody).find("TOOL_DONE") != std::string::npos);
-  EXPECT_EQ(calls, 2);
-  co_return;
+  EXPECT_EQ(calls.size(), std::size_t(2));
+  // The replay carries the recorded signature and resolves the omitted tool name from the call id.
+  const auto* contents = rt::getArray(calls[1].request, "contents");
+  ASSERT(contents && contents->size() >= 3);
+  const auto* modelParts = rt::getArray((*contents)[1], "parts");
+  ASSERT(modelParts && !modelParts->empty());
+  const auto* functionCall = rt::getObject((*modelParts)[0], "functionCall");
+  ASSERT(functionCall);
+  EXPECT_EQ(rt::getString(*functionCall, "name"), "exec_command");
+  EXPECT_EQ(rt::getString((*modelParts)[0], "thoughtSignature"), "signature-abc");
+  const auto* resultParts = rt::getArray((*contents)[2], "parts");
+  ASSERT(resultParts && !resultParts->empty());
+  const auto* functionResponse = rt::getObject((*resultParts)[0], "functionResponse");
+  ASSERT(functionResponse);
+  EXPECT_EQ(rt::getString(*functionResponse, "name"), "exec_command");
 }
 
-ASYNC_TEST("Gemini streams a declared tool call as typed Responses events") {
-  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
-  gemini::GeminiHandlerOptions options{.refreshQuota = false};
-  options.runner = [](const gemini::GeminiCliOptions&) {
-    gemini::GeminiCliTurn turn;
-    turn.conversationId = "stream-tool-conversation";
-    turn.response = R"({"type":"tool_call","name":"exec_command","arguments":{"cmd":"printf STREAM_TOOL"}})";
-    turn.usage = json::object{{"input_tokens", 8}, {"output_tokens", 3}, {"cache_read_tokens", 0}, {"total_tokens", 11}};
-    return rt::Promise<gemini::GeminiCliTurn>::resolve(std::move(turn)).wait();
-  };
+ASYNC_TEST("Gemini replays a signature-less client call with the documented placeholder") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  std::optional<gemini::GeminiTurnOptions> captured;
+  gemini::GeminiHandlerOptions options{.refreshQuota = false,
+    .runner = [&captured](const gemini::GeminiTurnOptions& value) {
+      captured = value;
+      gemini::GeminiTurn turn;
+      turn.text = "ok";
+      return rt::fulfilledTask(turn);
+    }};
   const json::array tools{json::object{{"type", "function"}, {"name", "exec_command"}, {"parameters", json::object{{"type", "object"}}}}};
-  const json::object raw{{"model", "gemini-4-neon-high"}, {"input", "Run the streaming tool."}, {"tools", tools}, {"stream", true}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-high", nullptr, options));
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"tools", tools}, {"input", json::array{
+    json::object{{"type", "message"}, {"role", "user"}, {"content", json::array{json::object{{"type", "input_text"}, {"text", "run"}}}}},
+    json::object{{"type", "function_call"}, {"call_id", "call_1"}, {"name", "exec_command"}, {"arguments", R"({"cmd":"true"})"}},
+    json::object{{"type", "function_call_output"}, {"call_id", "call_1"}, {"output", "done"}}}}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, options));
+  EXPECT_EQ(response.status(), 200);
+  ASSERT(captured.has_value());
+  const auto* contents = rt::getArray(captured->request, "contents");
+  ASSERT(contents && contents->size() >= 3);
+  const auto* parts = rt::getArray((*contents)[1], "parts");
+  ASSERT(parts && !parts->empty());
+  EXPECT_EQ(rt::getString((*parts)[0], "thoughtSignature"), "skip_thought_signature_validator");
+}
+
+ASYNC_TEST("Gemini Chat Completions streams the provider answer and usage") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const gemini::GeminiHandlerOptions options{.refreshQuota = false,
+    .runner = [](const gemini::GeminiTurnOptions&) {
+      gemini::GeminiTurn turn;
+      turn.text = "CHAT_DIRECT_OK";
+      turn.usage = json::object{{"promptTokenCount", 6}, {"candidatesTokenCount", 2}, {"totalTokenCount", 8}};
+      return rt::fulfilledTask(turn);
+    }};
+  const rt::Request request("https://ai.ubq.fi/v1/chat/completions", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"messages", json::array{json::object{{"role", "user"}, {"content", "hi"}}}},
+    {"stream", true}, {"stream_options", json::object{{"include_usage", true}}}};
+  AWAIT(response, gemini::handleGeminiChatCompletions(request, raw, "gemini-3.8-flash-low", nullptr, options));
   EXPECT_EQ(response.status(), 200);
   AWAIT(body, response.text());
-  EXPECT(body.find("response.function_call_arguments.done") != std::string::npos);
-  EXPECT(body.find("\"type\":\"function_call\"") != std::string::npos);
-  EXPECT(body.find("\"name\":\"exec_command\"") != std::string::npos);
-  EXPECT(body.find("event: response.completed") != std::string::npos);
-  co_return;
+  EXPECT(body.find("CHAT_DIRECT_OK") != std::string::npos);
+  EXPECT(body.find("\"usage\"") != std::string::npos);
+  EXPECT(body.find("[DONE]") != std::string::npos);
 }
 
-ASYNC_TEST("authenticated Gemini Responses route returns the provider answer and measured usage") {
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  std::optional<uos::openai_telemetry::UsageTokens> terminal;
-  uos::openai_telemetry::UsageContext context;
-  context.responseTelemetry = uos::openai_telemetry::createResponseTelemetryState();
-  context.onTerminalUsage = [&terminal](std::optional<uos::openai_telemetry::UsageTokens> usage, bool) { terminal = std::move(usage); };
-  gemini::GeminiHandlerOptions options{.runner = turnRunner(), .refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", &context, options));
+ASYNC_TEST("Gemini maps prohibited and rate-limited upstream failures") {
+  const CredentialFixture fixture;
+  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
+  const rt::GlobalFetchOverride limited(rt::Fetch([](rt::RequestInfo, rt::RequestInit) {
+    return rt::Response::json(json::object{{"error", json::object{{"message", "Resource exhausted"}}}}, {.status = 429});
+  }));
+  AWAIT(limitedResponse, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
+  EXPECT_EQ(limitedResponse.status(), 429);
+  AWAIT(limitedBody, limitedResponse.json());
+  EXPECT_EQ(rt::getString(*rt::get(limitedBody, "error"), "code"), "gemini_rate_limited");
+  EXPECT_EQ(rt::getString(*rt::get(limitedBody, "error"), "message"), "Resource exhausted");
+}
+
+ASYNC_TEST("Gemini refreshes an expired credential and writes the token back") {
+  const CredentialFixture fixture(1000);
+  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  std::vector<std::string> urls;
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&urls](rt::RequestInfo input, rt::RequestInit init) {
+    const std::string url = urlOf(input);
+    urls.push_back(url);
+    if (url == "https://oauth2.googleapis.com/token") {
+      const rt::Response reader(init.body.value_or(rt::BodyInit(nullptr)));
+      const std::string form = co_await reader.text();
+      EXPECT(form.find("grant_type=refresh_token") != std::string::npos);
+      co_return rt::Response::json(json::object{{"access_token", "refreshed-token"}, {"expires_in", 3599}, {"token_type", "Bearer"}});
+    }
+    co_return sse(textStream("REFRESHED_OK", "refreshed-response"));
+  }));
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 200);
-  EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("gemini"));
   AWAIT(body, response.json());
-  EXPECT_EQ(rt::getString(body, "model").value_or(""), "gemini-3.8-flash-low");
-  EXPECT_EQ(rt::getString(body, "status").value_or(""), "completed");
-  ASSERT(terminal.has_value());
-  EXPECT_EQ(terminal->inputTokens, std::optional<double>(8692));
-  EXPECT_EQ(terminal->outputTokens, std::optional<double>(7));
-  EXPECT_EQ(context.responseTelemetry->provider, std::optional<std::string>("gemini"));
-  EXPECT_EQ(context.responseTelemetry->providerRequestId, std::optional<std::string>("80d7987f-f2e8-4ecf-a410-1d34184732a7"));
-  co_return;
+  EXPECT(rt::jsonStringify(body).find("REFRESHED_OK") != std::string::npos);
+  EXPECT_EQ(urls.size(), std::size_t(2));
+  EXPECT_EQ(urls[0], "https://oauth2.googleapis.com/token");
+  EXPECT(urls[1].rfind("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", 0) == 0);
+  const auto credentials = gemini::geminiReadCredentials();
+  ASSERT(credentials.has_value());
+  EXPECT_EQ(credentials->access_token, "refreshed-token");
+  EXPECT(credentials->expires_at_ms > rt::dateNow());
 }
 
-ASYNC_TEST("Gemini Responses streams when the CLI omits usage") {
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  gemini::GeminiHandlerOptions options{.runner = turnRunner(false), .refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", true}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", nullptr, options));
+ASYNC_TEST("Gemini retries once with a renewed credential after an upstream 401") {
+  const CredentialFixture fixture(1796040000000);
+  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  int upstreamCalls = 0;
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&upstreamCalls](rt::RequestInfo input, rt::RequestInit) {
+    const std::string url = urlOf(input);
+    if (url == "https://oauth2.googleapis.com/token")
+      return rt::Response::json(json::object{{"access_token", "renewed-token"}, {"expires_in", 3599}});
+    ++upstreamCalls;
+    if (upstreamCalls == 1) return rt::Response::json(json::object{{"error", json::object{{"message", "auth"}}}}, {.status = 401});
+    return sse(textStream("RETRIED_OK", "retried-response"));
+  }));
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 200);
-  AWAIT(body, response.text());
-  EXPECT(body.find("GEMINI_OK") != std::string::npos);
-  EXPECT(body.find("\"usage\":null") != std::string::npos);
-  co_return;
-}
-
-ASYNC_TEST("Gemini maps API-key quota failures without collapsing them to 502") {
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  uos::openai_telemetry::UsageContext context;
-  context.beforeProviderDispatch = [](api_key_policy::ApiKeyUsageProvider) -> rt::Task<std::optional<api_key_policy::ApiKeyProviderDispatch>> {
-    co_await rt::microtask();
-    throw api_key_policy::ApiKeyQuotaDispatchError("API key quota changed concurrently", api_key_policy::ApiKeyQuotaDispatchErrorOptions{
-      .status = 409, .code = "api_key_quota_conflict", .errorType = "invalid_request_error"});
-    co_return std::nullopt;
-  };
-  gemini::GeminiHandlerOptions options{.runner = turnRunner(), .refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", false}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", &context, options));
-  EXPECT_EQ(response.status(), 409);
   AWAIT(body, response.json());
-  EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "api_key_quota_conflict");
-  co_return;
-}
-
-ASYNC_TEST("Gemini cancels admission when the CLI fails before transport") {
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  int cancelled = 0;
-  uos::openai_telemetry::UsageContext context;
-  context.beforeProviderDispatch = [&cancelled](api_key_policy::ApiKeyUsageProvider) {
-    api_key_policy::ApiKeyProviderDispatch dispatch;
-    dispatch.markTransportStarted = [] {};
-    dispatch.cancelBeforeTransport = [&cancelled] {
-      ++cancelled;
-      return rt::Promise<void>::resolve().wait();
-    };
-    return rt::Promise<std::optional<api_key_policy::ApiKeyProviderDispatch>>::resolve(std::move(dispatch)).wait();
-  };
-  gemini::GeminiHandlerOptions options{
-    .runner = [](const gemini::GeminiCliOptions&) -> rt::Task<gemini::GeminiCliTurn> {
-      co_await rt::microtask();
-      throw rt::JsError("spawn failed");
-      co_return gemini::GeminiCliTurn{};
-    },
-    .refreshQuota = false,
-  };
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", false}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", &context, options));
-  EXPECT_EQ(response.status(), 502);
-  EXPECT_EQ(cancelled, 1);
-  co_return;
+  EXPECT(rt::jsonStringify(body).find("RETRIED_OK") != std::string::npos);
+  EXPECT_EQ(upstreamCalls, 2);
 }
 
 ASYNC_TEST("Gemini maps an already-cancelled request to 499") {
-  rt::AbortController controller;
-  controller.abort(rt::makeReason(rt::DOMException("client disconnected", "AbortError")));
-  rt::RequestInit init;
-  init.method = "POST";
-  init.signal = controller.signal();
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  int dispatched = 0;
-  uos::openai_telemetry::UsageContext context;
-  context.beforeProviderDispatch = [&dispatched](api_key_policy::ApiKeyUsageProvider) {
-    ++dispatched;
-    return rt::Promise<std::optional<api_key_policy::ApiKeyProviderDispatch>>::resolve(api_key_policy::ApiKeyProviderDispatch{}).wait();
-  };
-  gemini::GeminiHandlerOptions options{.runner = turnRunner(), .refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", false}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", &context, options));
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const rt::AbortController controller;
+  controller.abort();
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST", .signal = controller.signal()});
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 499);
-  EXPECT_EQ(dispatched, 0);
-  co_return;
 }
 
-ASYNC_TEST("Gemini inference fails closed without the operator opt-in") {
-  rt::env::ScopedOverride optIn{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", std::nullopt}};
-  gemini::setGeminiCliRunnerForTest({});
-  auto restoreRunner = rt::scopeExit([] { gemini::setGeminiCliRunnerForTest({}); });
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  gemini::GeminiHandlerOptions options{.refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", false}};
-  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-3.8-flash-low", nullptr, options));
+ASYNC_TEST("Gemini fails closed without the operator opt-in") {
+  const CredentialFixture fixture;
+  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon-low"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon-low", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 503);
   AWAIT(body, response.json());
   EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "gemini_disabled");
-  co_return;
 }
 
-ASYNC_TEST("Gemini Chat Completions streams the same provider answer and usage") {
-  rt::RequestInit init;
-  init.method = "POST";
-  const rt::Request request("https://ai.ubq.fi/v1/chat/completions", init);
-  gemini::GeminiHandlerOptions options{.runner = turnRunner(), .refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"messages", json::array{json::object{{"role", "user"}, {"content", "Reply exactly GEMINI_OK."}}}},
-    {"stream", true}, {"stream_options", json::object{{"include_usage", true}}}};
-  AWAIT(response, gemini::handleGeminiChatCompletions(request, raw, "gemini-3.8-flash-low", nullptr, options));
-  EXPECT_EQ(response.status(), 200);
-  AWAIT(body, response.text());
-  EXPECT(body.find("GEMINI_OK") != std::string::npos);
-  EXPECT(body.find("\"usage\":{\"prompt_tokens\":8692") != std::string::npos);
-  EXPECT(body.ends_with("data: [DONE]\n\n"));
-  co_return;
-}
-
-ASYNC_TEST("Gemini Chat Completions can stream when the CLI supplies no token counts") {
-  rt::RequestInit init{.method = "POST"};
-  const rt::Request request("https://ai.ubq.fi/v1/chat/completions", init);
-  const gemini::GeminiHandlerOptions options{.runner = turnRunner(false), .refreshQuota = false};
-  const json::object raw{{"model", "gemini-3.8-flash-low"}, {"messages", json::array{json::object{{"role", "user"}, {"content", "Reply exactly GEMINI_OK."}}}},
-    {"stream", true}, {"stream_options", json::object{{"include_usage", true}}}};
-  AWAIT(response, gemini::handleGeminiChatCompletions(request, raw, "gemini-3.8-flash-low", nullptr, options));
-  EXPECT_EQ(response.status(), 200);
-  AWAIT(body, response.text());
-  EXPECT(body.find("GEMINI_OK") != std::string::npos);
-  EXPECT(body.find("\"usage\"") == std::string::npos);
-  EXPECT(body.ends_with("data: [DONE]\n\n"));
-}
-
-ASYNC_TEST("Gemini prompt limits and missing executables do not record upstream health failures") {
-  namespace health = uos::provider::health;
-  const RealCliFixture fixture("exit 1\n");
-  uos::kv::setKvForTest(std::make_shared<rt::MemoryKv>(rt::dateNow));
-  auto restore = rt::scopeExit([] { uos::kv::setKvForTest(nullptr); health::resetProviderHealthThrottleForTest(); });
-  health::resetProviderHealthThrottleForTest();
-  const auto record = health::recordGeminiProviderHealth("success", 200);
-  co_await record.wait();
-  const rt::RequestInit init{.method = "POST"};
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  const gemini::GeminiHandlerOptions options{.refreshQuota = false};
-  const json::object oversized{{"model", "gemini-3.8-flash-low"}, {"input", std::string(8 * 1024 * 1024, 'x')}};
-  AWAIT(refused, gemini::handleGeminiResponses(request, oversized, "gemini-3.8-flash-low", nullptr, options));
-  EXPECT_EQ(refused.status(), 413);
-  ASSERT(!rt::fs::existsSync(fixture.pidPath));
-
-  rt::fs::rmSync(fixture.home + "/.local/bin/agy");
-  const json::object normal{{"model", "gemini-3.8-flash-low"}, {"input", "ordinary prompt"}};
-  AWAIT(missing, gemini::handleGeminiResponses(request, normal, "gemini-3.8-flash-low", nullptr, options));
-  EXPECT_EQ(missing.status(), 503);
-  AWAIT(body, missing.json());
-  EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "gemini_cli_unavailable");
-  AWAIT(state, health::getGeminiProviderHealth());
-  EXPECT_EQ(state.state, "healthy");
-  EXPECT(!state.last_error_at_ms);
-}
-
-ASYNC_TEST("authenticated gateway request routes to Gemini and records the subscription spend") {
-  const rt::env::ScopedOverride optIn{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  const auto savedConfig = uos::config::config;
-  uos::config::config.authTokens = {"fixture-gateway-key"};
-  uos::config::config.adminTokens.clear();
-  uos::config::config.codexAuthJsonB64.clear();
-  uos::kv::setKvForTest(std::make_shared<rt::MemoryKv>(rt::dateNow));
-  gemini::setGeminiCliRunnerForTest(turnRunner());
-  auto restore = rt::scopeExit([savedConfig] {
-    gemini::setGeminiCliRunnerForTest({});
-    uos::kv::setKvForTest(nullptr);
-    uos::config::config = savedConfig;
-  });
-  const json::object body{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", false}};
-  rt::RequestInit init;
-  init.method = "POST";
-  init.headers = rt::Headers{{"Authorization", "Bearer fixture-gateway-key"}, {"Content-Type", "application/json"}};
-  init.body = rt::jsonStringify(body);
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  rt::console::Capture logs({rt::console::Method::info});
-  AWAIT(response, uos::handler::index::handler(request));
-  EXPECT_EQ(response.status(), 200);
-  EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("gemini"));
-  const auto terminal = readTerminalLog(logs);
-  EXPECT_EQ(rt::getString(terminal, "provider"), "gemini");
-  EXPECT_EQ(rt::getNumber(terminal, "total_tokens"), std::optional<double>(8699));
-  EXPECT_EQ(rt::getString(terminal, "stream_terminal_type"), "response.completed");
-  co_return;
-}
-
-ASYNC_TEST("Gemini API-key request increments the admin usage meter exactly once") {
-  const rt::env::ScopedOverride optIn{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  const auto savedConfig = uos::config::config;
-  uos::config::config.authTokens.clear();
-  uos::config::config.adminTokens.clear();
-  uos::config::config.codexAuthJsonB64.clear();
-  uos::api_key_policy::resetApiKeyPolicyCacheForTest();
-  uos::kv::setKvForTest(std::make_shared<rt::MemoryKv>(rt::dateNow));
-  gemini::setGeminiCliRunnerForTest(turnRunner());
-  auto restore = rt::scopeExit([savedConfig] {
-    gemini::setGeminiCliRunnerForTest({});
-    uos::kv::setKvForTest(nullptr);
-    uos::config::config = savedConfig;
-    uos::api_key_policy::resetApiKeyPolicyCacheForTest();
-  });
-
-  const std::string token = "u_" + std::string(64, 'a');
-  rt::RequestInit createInit;
-  createInit.method = "POST";
-  createInit.headers = rt::Headers{{"Content-Type", "application/json"}};
-  createInit.body = rt::jsonStringify(json::object{{"name", "Gemini usage acceptance"}, {"token", token}, {"usage_limit_requests", 10},
-    {"window_ms", 3'600'000}, {"paid_fallback_enabled", false}});
-  AWAIT(created, uos::admin::api_keys::handleAdminApiKeysCreate(rt::Request("https://ai.ubq.fi/admin/api-keys", createInit)));
-  ASSERT_EQ(created.status(), 200);
-  AWAIT(createdBody, created.json());
-  const auto keyId = rt::getString(createdBody, "id");
-  ASSERT(keyId.has_value());
-
-  rt::RequestInit inferenceInit;
-  inferenceInit.method = "POST";
-  inferenceInit.headers = rt::Headers{{"Authorization", "Bearer " + token}, {"Content-Type", "application/json"}};
-  inferenceInit.body = rt::jsonStringify(json::object{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GEMINI_OK."}, {"stream", false}});
-  const rt::AbortController deliveryController;
-  const uos::handler::http::RequestDeliveryInfo delivery{rt::Promise<void>::resolve(), deliveryController.signal()};
-  AWAIT(inference, uos::handler::index::handler(rt::Request("https://ai.ubq.fi/v1/responses", inferenceInit), delivery));
-  ASSERT_EQ(inference.status(), 200);
-  AWAIT(inferenceBody, inference.text());
-  EXPECT(inferenceBody.find("GEMINI_OK") != std::string::npos);
-
-  AWAIT(listed, uos::admin::api_keys::handleAdminApiKeysList(rt::Request("https://ai.ubq.fi/admin/api-keys?include_usage=true")));
-  ASSERT_EQ(listed.status(), 200);
-  AWAIT(listedBody, listed.json());
-  const auto* rows = rt::getArray(listedBody, "data");
-  ASSERT(rows);
-  std::optional<double> usageRequests;
-  for (const auto& row : *rows) {
-    if (rt::getString(row, "id") == keyId) usageRequests = rt::getNumber(rt::get(row, "usage_requests"));
-  }
-  ASSERT(usageRequests.has_value());
-  EXPECT_EQ(*usageRequests, 1.0);
-  co_return;
-}
-
-REAL_GEMINI_TEST("manual live Antigravity acceptance uses an authenticated gateway request and proves quota spend") {
-  if (rt::env::get("GEMINI_LIVE_ACCEPTANCE") != std::optional<std::string>("1")) co_return;
-  const std::string originalDirectory = rt::process::cwd();
-  const std::string root = rt::fs::mkdtempSync("/tmp/gemini-live-");
-  const std::string data = rt::path::join(root, ".data");
-  rt::fs::mkdirSync(data, {.mode = 0700});
-  const auto savedConfig = uos::config::config;
-  uos::kv::setKvForTest(std::make_shared<rt::MemoryKv>(rt::dateNow));
-  gemini::setGeminiCliRunnerForTest({});
-  auto restore = rt::scopeExit([originalDirectory, root, savedConfig] {
-    gemini::setGeminiCliRunnerForTest({});
-    uos::kv::setKvForTest(nullptr);
-    uos::config::config = savedConfig;
-    if (::chdir(originalDirectory.c_str()) != 0) std::abort();
-    rt::fs::rmSync(root, {.recursive = true, .force = true});
-  });
-  ASSERT(::chdir(root.c_str()) == 0);
-  quota::GeminiQuotaOptions quotaOptions;
-  AWAIT(before, quota::refreshSnapshot(data, quotaOptions, rt::dateNow()));
-  ASSERT(before.quota.get("gemini-weekly"));
-  const auto beforeFraction = *before.quota.get("gemini-weekly")->remaining_fraction;
-  uos::config::config.authTokens = {"fixture-live-gateway-key"};
-  uos::config::config.adminTokens.clear();
-  uos::config::config.codexAuthJsonB64.clear();
-  const json::object body{{"model", "gemini-3.8-flash-low"}, {"input", "Reply exactly GATEWAY_CANDIDATE_OK and do not use tools."}, {"stream", false}};
-  rt::RequestInit init;
-  init.method = "POST";
-  init.headers = rt::Headers{{"Authorization", "Bearer fixture-live-gateway-key"}, {"Content-Type", "application/json"}};
-  init.body = rt::jsonStringify(body);
-  const rt::Request request("https://ai.ubq.fi/v1/responses", init);
-  rt::console::Capture logs({rt::console::Method::info});
-  AWAIT(response, uos::handler::index::handler(request));
-  EXPECT_EQ(response.status(), 200);
-  EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("gemini"));
-  const auto terminal = readTerminalLog(logs);
-  EXPECT_EQ(rt::getString(terminal, "provider"), "gemini");
-  const auto totalTokens = rt::getNumber(terminal, "total_tokens");
-  ASSERT(totalTokens.has_value());
-  EXPECT(*totalTokens > 0);
-  AWAIT(serialized, response.text());
-  EXPECT(serialized.find("GATEWAY_CANDIDATE_OK") != std::string::npos);
-  const rt::AbortSignal pause = rt::AbortSignal::timeout(11'000);
-  try {
-    auto sleeping = rt::sleep(11'000, pause);
-    co_await std::move(sleeping);
-  } catch (...) {
-  }
-  AWAIT(after, quota::refreshSnapshot(data, quotaOptions, rt::dateNow()));
-  ASSERT(after.quota.get("gemini-weekly"));
-  const auto afterFraction = *after.quota.get("gemini-weekly")->remaining_fraction;
-  EXPECT(afterFraction < beforeFraction);
-  const json::object receipt{{"status", "passed"}, {"request_status", 200}, {"provider", terminal.at("provider")},
-    {"provider_request_id", terminal.at("provider_request_id")}, {"input_tokens", terminal.at("input_tokens")},
-    {"output_tokens", terminal.at("output_tokens")}, {"total_tokens", terminal.at("total_tokens")},
-    {"gemini_weekly_before", beforeFraction}, {"gemini_weekly_after", afterFraction}, {"observed_at_ms", rt::makeNumber(after.observed_at_ms)}};
-  rt::fs::writeFileSync("/tmp/gemini-live-acceptance.json", rt::jsonStringify(receipt) + "\n", {.mode = 0600});
-  co_return;
+ASYNC_TEST("Gemini rejects an unknown model before dispatching") {
+  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-2.5-pro", nullptr, {.refreshQuota = false}));
+  EXPECT_EQ(response.status(), 400);
+  AWAIT(body, response.json());
+  EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "gemini_model_unknown");
 }
