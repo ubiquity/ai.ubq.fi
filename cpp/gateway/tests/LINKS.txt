@@ -14,8 +14,11 @@
 # listing (unit.sh links all of it).
 
 # Additional link dependencies shared by the tests that link these production sources.
-src/catalog/index.cpp: src/provider/venice.cpp
-src/provider/gemini.cpp: src/subscription/gemini.cpp
+src/catalog/index.cpp: src/provider/venice.cpp src/provider/gemini.cpp
+src/provider/gemini.cpp: src/subscription/gemini.cpp src/admin/gemini_quota.cpp src/api_key_policy.cpp src/chat/stream_translation.cpp src/codex/banked_reset_claim.cpp src/codex/banked_reset_pool.cpp src/codex/banked_reset_submission.cpp src/codex/responses_operations.cpp src/codex/responses_runners.cpp src/codex/responses_state.cpp src/deepseek/responses_payload.cpp src/deepseek/responses_stream.cpp src/openai.cpp src/provider/lithos_models.cpp src/responses_request.cpp src/sentinel/upstream_capture.cpp src/upstream_wire.cpp
+src/openai.cpp: src/inference_deadline.cpp src/openai_schema.cpp
+src/responses_request.cpp: src/codex/index.cpp src/deepseek/flash_aliases.cpp src/paid_fallback/health.cpp src/provider/openrouter_request_controls.cpp src/request.cpp
+src/api_key_policy.cpp: src/api_keys.cpp
 src/subscription/gemini.cpp: src/subscription/types.cpp src/subscription/lease.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
 src/catalog/models.cpp: src/provider/venice.cpp
 src/chat/envelope.cpp: src/provider/venice_handlers.cpp
@@ -26,6 +29,16 @@ src/provider/venice.cpp: src/bounded_response_body.cpp
 src/provider/venice_handlers.cpp: src/provider/venice.cpp src/chat/stream_translation.cpp src/http.cpp src/inference_deadline.cpp
     src/openai.cpp src/openai_telemetry.cpp src/provider/health.cpp src/provider/openrouter_streams.cpp src/provider/stream_relay.cpp
     src/request_policy.cpp src/responses_failover_stream.cpp src/responses_stream.cpp src/sentinel/upstream_capture.cpp src/upstream_wire.cpp
+
+# New subscription implementation consumers introduced with the unified subscription pool.
+src/admin/claude_code.cpp: src/health.cpp src/provider/claude_code.cpp src/provider/claude_code_access.cpp src/provider/claude_code_accounts.cpp src/provider/claude_code_credentials.cpp src/provider/claude_code_models.cpp src/provider/claude_code_quota.cpp src/request.cpp
+src/admin/codex.cpp: src/admin/subscriptions.cpp
+src/admin/subscriptions.cpp: src/admin/claude_code.cpp src/admin/codex.cpp src/codex/auth_refresh.cpp src/codex/routing_state.cpp src/provider/claude_code_accounts.cpp src/provider/gemini.cpp src/provider/selection.cpp src/subscription/codex.cpp src/subscription/claude_code.cpp src/subscription/gemini.cpp src/http.cpp src/kv.cpp src/request.cpp src/utils.cpp
+src/handler/index.cpp: src/admin/subscriptions.cpp
+src/provider/claude_code_accounts.cpp: src/provider/selection.cpp
+src/provider/selection.cpp: src/kv.cpp src/utils.cpp
+src/subscription/codex.cpp: src/subscription/types.cpp src/authority/native_codex_contracts.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
+src/subscription/claude_code.cpp: src/subscription/types.cpp src/provider/claude_code_accounts.cpp src/provider/claude_code_credentials.cpp src/provider/claude_code_quota.cpp src/provider/claude_code_usage_schema.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
 
 # ---------------------------------------------------------------------------------------------------------
 # Tests whose leading comment has no usable link declaration. Lists computed on 2026-11-16 as the minimal

@@ -17,8 +17,10 @@
 #include "uos/rt/clock.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/fetch.hpp"
+#include "uos/rt/fs.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/kv.hpp"
+#include "uos/rt/process.hpp"
 #include "uos/rt/test_async.hpp"
 #include "uos/runtime_config.hpp"
 #include "uos/subscription/claude_code.hpp"
@@ -27,6 +29,7 @@
 #include "uos/subscription/types.hpp"
 
 #include <algorithm>
+#include <array>
 #include <initializer_list>
 #include <memory>
 #include <optional>
@@ -49,6 +52,38 @@ namespace sub = uos::subscription;
 #define AWAIT(name, expression) auto name##Task = (expression); auto name = co_await std::move(name##Task)
 
 namespace {
+  // The isolated test workdir has no static tree. Link the checkout's public assets into it so the
+  // handler's static route initializes before it falls through to the admin subscription route.
+  struct T2PublicAssets {
+    std::vector<std::string> createdPaths;
+    T2PublicAssets() {
+      const auto temporary = rt::env::get("TMPDIR");
+      const auto directory = rt::process::cwd();
+      if (!temporary || !directory.starts_with(rt::path::dirname(*temporary) + "/"))
+        throw rt::JsError("T2 public assets require the wrapper task workdir");
+      const auto root = rt::path::resolve(rt::path::dirname(__FILE__), "../../..");
+      const std::array<std::string, 3> names{"static", "favicon.png", "favicon-32.png"};
+      for (const auto& name : names) {
+        const auto target = rt::path::join(root, name);
+        const auto assetPath = rt::path::join(directory, name);
+        if (rt::fs::existsSync(assetPath)) {
+          if (rt::fs::realpathSync(assetPath) != rt::fs::realpathSync(target))
+            throw rt::JsError("T2 public asset fixture refuses an unexpected existing path");
+        } else {
+          rt::fs::symlinkSync(target, assetPath);
+          createdPaths.push_back(assetPath);
+        }
+      }
+    }
+    ~T2PublicAssets() {
+      for (const auto& assetPath : createdPaths) rt::fs::rmSync(assetPath);
+    }
+  };
+  T2PublicAssets& t2PublicAssets() {
+    static T2PublicAssets assets;
+    return assets;
+  }
+
   constexpr double NOW = 1'800'000'000'000;
   const std::string ADMIN_TOKEN = "fixture-subscriptions-admin";
 
@@ -575,6 +610,7 @@ ASYNC_TEST("provider selection GET preserves a prune-to-empty selection and repo
 }
 
 ASYNC_TEST("subscription admin routes require authentication and return typed 404s") {
+  t2PublicAssets();
   Fixture fixture;
   AWAIT(unauthenticated, uos::handler::index::handler(getRequest("/admin/subscriptions")));
   EXPECT_EQ(unauthenticated.status(), 401);
