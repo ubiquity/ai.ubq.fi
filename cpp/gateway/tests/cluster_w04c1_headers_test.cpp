@@ -67,6 +67,10 @@
 #include "uos/rt/test.hpp"
 
 TEST("w04c1 cluster headers compile together and their constants initialise") {
-  EXPECT(uos::provider::presentation::PROVIDER_PRESENTATION.size() == 10);
+  namespace provider = uos::provider;
+  const auto& presentations = provider::presentation::PROVIDER_PRESENTATION;
+  const auto& roster = provider::selection::SELECTABLE_PROVIDER_IDS;
+  EXPECT_EQ(presentations.size(), roster.size());
+  for (const auto id : roster) EXPECT(presentations.has(id));
   EXPECT(uos::provider::capacity_contract::SHA256_HEX.test(std::string(64, 'f')));
 }
