@@ -180,6 +180,10 @@ namespace uos::codex::auth {
       account.account_id = *accountId;
       account.updated_at_ms = *updatedAtMs;
       if (owner) account.native_owner = owner;
+      if (const json::value* disabled = rt::get(candidate, "disabled"); disabled != nullptr) {
+        if (!disabled->is_bool()) return std::nullopt;
+        account.disabled = disabled->get_bool();
+      }
       return account;
     }
 
@@ -462,7 +466,7 @@ namespace uos::codex::auth {
     const json::value* accountsValue = rt::get(value, "accounts");
     if (!utils::isRecord(value) || accountsValue == nullptr || !accountsValue->is_array()) return std::nullopt;
     const json::array& candidates = accountsValue->get_array();
-    if (candidates.size() < 1 || static_cast<double>(candidates.size()) > CODEX_AUTH_POOL_MAX_ACCOUNTS) return std::nullopt;
+    if (static_cast<double>(candidates.size()) > CODEX_AUTH_POOL_MAX_ACCOUNTS) return std::nullopt;
     const std::optional<double> number = rt::getNumber(rt::get(value, "updated_at_ms"));
     const std::optional<double> updatedAtMs = number && rt::Number::isFinite(*number) ? number : std::nullopt;
     if (!updatedAtMs) return std::nullopt;
@@ -496,9 +500,12 @@ namespace uos::codex::auth {
       if (previous.native_owner && sameTokens) {
         CodexAuthState kept = auth;
         kept.native_owner = previous.native_owner;
+        if (!kept.disabled) kept.disabled = previous.disabled;
         *matching = kept;
       } else {
-        *matching = auth;
+        CodexAuthState replacement = auth;
+        if (!replacement.disabled) replacement.disabled = previous.disabled;
+        *matching = replacement;
       }
     } else if (static_cast<double>(accounts.size()) < CODEX_AUTH_POOL_MAX_ACCOUNTS) {
       accounts.push_back(auth);

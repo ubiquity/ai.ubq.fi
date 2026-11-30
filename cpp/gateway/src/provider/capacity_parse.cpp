@@ -20,6 +20,7 @@ namespace uos::provider::capacity_parse {
   using capacity_contract::ProviderCapacityHistoryPoint;
   using capacity_contract::ProviderCapacityMeteredSource;
   using capacity_contract::ProviderCapacitySnapshot;
+  using capacity_contract::ProviderCapacitySource;
   using capacity_contract::ProviderCapacityWindow;
 
   namespace {
@@ -368,7 +369,9 @@ namespace uos::provider::capacity_parse {
   }
 
   std::optional<ProviderCapacityCodexSource> readStoredCodexSource(const rt::KvValue& value, double fallbackSnapshotAtMs) {
-    if (!rt::kvIsObject(value) || !isStringLiteral(value["source"], "codex") || (!isNumberLiteral(value["slot"], 1) && !isNumberLiteral(value["slot"], 2))) {
+    const rt::KvValue& slotValue = value["slot"];
+    if (!rt::kvIsObject(value) || !isStringLiteral(value["source"], "codex") || !slotValue.isNumber() || !rt::Number::isSafeInteger(slotValue.asNumber()) ||
+        slotValue.asNumber() < 1) {
       return std::nullopt;
     }
     const std::optional<CapacityState> state = capacityState(value["state"]);
@@ -407,17 +410,30 @@ namespace uos::provider::capacity_parse {
   std::optional<ProviderCapacitySnapshot> readStoredSnapshot(const rt::KvValue& value) {
     if (!rt::kvIsObject(value) || !isSafeTimestamp(value["snapshot_at_ms"]) || !value["sources"].isArray()) return std::nullopt;
     const double snapshotAtMs = value["snapshot_at_ms"].asNumber();
-    const rt::KvArray& sources = value["sources"].asArray();
-    std::optional<ProviderCapacityCodexSource> codexOne = readStoredCodexSource(findCodexSource(sources, 1), snapshotAtMs);
-    std::optional<ProviderCapacityCodexSource> codexTwo = readStoredCodexSource(findCodexSource(sources, 2), snapshotAtMs);
-    std::optional<ProviderCapacityMeteredSource> metered = readStoredMeteredSource(findMeteredSource(sources), snapshotAtMs);
-    if (!codexOne || !codexTwo || !metered) return std::nullopt;
+    std::vector<ProviderCapacitySource> sources;
+    bool hasMetered = false;
+    for (const rt::KvValue& candidate : value["sources"].asArray()) {
+      if (candidate.is<rt::KvHole>()) continue;
+      if (rt::kvIsObject(candidate) && isStringLiteral(candidate["source"], "codex")) {
+        std::optional<ProviderCapacityCodexSource> codex = readStoredCodexSource(candidate, snapshotAtMs);
+        if (!codex) return std::nullopt;
+        sources.emplace_back(std::move(*codex));
+      } else if (rt::kvIsObject(candidate) && isStringLiteral(candidate["source"], "metered")) {
+        std::optional<ProviderCapacityMeteredSource> metered = readStoredMeteredSource(candidate, snapshotAtMs);
+        if (!metered || hasMetered) return std::nullopt;
+        sources.emplace_back(std::move(*metered));
+        hasMetered = true;
+      } else {
+        return std::nullopt;
+      }
+    }
+    if (!hasMetered) return std::nullopt;
     return ProviderCapacitySnapshot{
       .snapshot_at_ms = snapshotAtMs,
       // Old records used a shorter value. All records now follow the sampler
       // freshness boundary so a missed 15-minute run is tolerated once.
       .stale_after_ms = capacity_contract::PROVIDER_CAPACITY_SOURCE_STALE_MS,
-      .sources = {std::move(*codexOne), std::move(*codexTwo), std::move(*metered)},
+      .sources = std::move(sources),
     };
   }
 

@@ -3,7 +3,7 @@
 //
 // Literal-typed members are plain members with their literal as default (`v: 1`, `label:
 // "Metered fallback"`); the `source` discriminant of the ProviderCapacitySource arms is a static
-// member, as for every variant alternative. `1 | 2` slots are double. Fixed-length tuples are
+// member, as for every variant alternative. Positive provider slots are double. Fixed-length tuples are
 // std::array (homogeneous) or std::tuple (ProviderCapacityHistoryPoint::sources).
 #include "uos/metered_quota.hpp"
 #include "uos/provider/capacity_events.hpp"
@@ -95,7 +95,7 @@ namespace uos::provider::capacity_contract {
 
     static constexpr std::string_view source = "codex";
     std::string label;
-    double slot;                                  // `1 | 2`
+    double slot;                                  // positive integer
     std::optional<std::string> account_cohort_id;  // string | null
     CapacityState state;
     std::optional<double> source_observed_at_ms;  // number | null
@@ -209,8 +209,10 @@ namespace uos::provider::capacity_contract {
   struct ProviderCapacitySnapshot {
     double snapshot_at_ms;
     double stale_after_ms;
-    // `readonly [ProviderCapacitySource, ProviderCapacitySource, ProviderCapacitySource]`
-    std::array<ProviderCapacitySource, 3> sources;
+    // One source per configured Codex account, then the metered fallback. The
+    // list is empty only for an absent snapshot; a valid capture always carries
+    // at least the metered row.
+    std::vector<ProviderCapacitySource> sources;
     friend bool operator==(const ProviderCapacitySnapshot&, const ProviderCapacitySnapshot&) = default;
   };
 
