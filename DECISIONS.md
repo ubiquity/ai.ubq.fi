@@ -11,3 +11,7 @@ The Antigravity subscription adapter advertises Gemini 4 Neon low, medium, high 
 ## 2026-11-30 — Direct Venice routing
 
 The gateway reserves `venice/` for explicit requests to Venice's online text catalog. Models that require the separate Venice end-to-end encrypted transport are excluded from discovery and routing. The direct route uses `VENICE_API_KEY` from the launcher-selected environment, and Venice bills the associated account.
+
+## 2026-11-30 — Claude named unpaired tool outputs
+
+Native Claude Messages accepts tool results only as `tool_result` blocks tied to a `tool_use` ID. Codex can replay a named `function_call_output` without a `call_id` for retained client or goal context. The Claude adapter carries that item as user-context text containing the canonical JSON of its type, name, namespace and string output instead of rejecting the whole request or inventing a call ID. An unpaired output without a valid name and namespace, or with structured output, remains unsupported on this path.
