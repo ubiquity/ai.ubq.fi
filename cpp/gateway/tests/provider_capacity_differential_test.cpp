@@ -220,6 +220,27 @@ namespace {
     };
   }
 
+  /**
+   * The v2 capacity contract emits one source per configured account. The
+   * recorded no-KV steps still contain the retired two placeholder Codex rows;
+   * drop those only from those expected snapshots and leave history untouched.
+   */
+  json::value expectedCapacityResult(std::string_view label, json::value expected) {
+    if (label != "refreshNoKv" && label != "persistedNoKv") return expected;
+    json::object* outer = expected.if_object();
+    json::value* okValue = outer != nullptr ? rt::get(*outer, "ok") : nullptr;
+    json::object* result = okValue != nullptr ? okValue->if_object() : nullptr;
+    json::value* sourcesValue = result != nullptr ? rt::get(*result, "sources") : nullptr;
+    if (sourcesValue == nullptr || !sourcesValue->is_array()) return expected;
+    json::array sources;
+    for (const json::value& source : sourcesValue->as_array()) {
+      if (rt::getString(source, "source") == std::optional<std::string_view>("codex")) continue;
+      sources.push_back(source);
+    }
+    *sourcesValue = json::value(std::move(sources));
+    return expected;
+  }
+
   json::value ok(json::value value) {
     json::object out;
     out["ok"] = std::move(value);
@@ -267,7 +288,7 @@ ASYNC_TEST("capacity: sampler, persisted, live and coalesced views, the event sa
     const json::value& step = steps[index++];
     EXPECT_EQ(std::string(step.at("label").as_string()), std::string(label));
     EXPECT_EQ(rt::toNumber(step.at("clock")), clock);
-    EXPECT_JSON(result, step.at("result"), std::string(label) + " result");
+    EXPECT_JSON(result, expectedCapacityResult(label, step.at("result")), std::string(label) + " result");
     EXPECT_JSON(state->calls, step.at("fetches"), std::string(label) + " fetches");
     EXPECT_JSON(rowsOf(*database), step.at("rows"), std::string(label) + " rows");
     state->calls.clear();

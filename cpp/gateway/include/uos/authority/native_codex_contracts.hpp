@@ -51,7 +51,7 @@ namespace uos::authority::native_codex_contracts {
     for (const char ch : key) if ((ch < 'a' || ch > 'z') && (ch < '0' || ch > '9')) return false;
     return true;
   }
-  // "quota_exhausted" | "credential_invalid" | "account_removed_or_replaced" | "model_unavailable" | "manual_reset"
+  // "quota_exhausted" | "credential_invalid" | "account_removed_or_replaced" | "model_unavailable" | "manual_reset" | "manual_activation"
   using CodexActiveAccountTransitionReason = std::string;
 
   /**

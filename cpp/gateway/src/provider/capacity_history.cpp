@@ -33,7 +33,7 @@ namespace uos::provider::capacity_history {
     }
 
     // `snapshot.sources.find((source) => source.source === "codex" && source.slot === slot)`; nullptr is undefined.
-    const ProviderCapacityCodexSource* findCodexSource(const std::array<ProviderCapacitySource, 3>& sources, double slot) {
+    const ProviderCapacityCodexSource* findCodexSource(const std::vector<ProviderCapacitySource>& sources, double slot) {
       for (const ProviderCapacitySource& source : sources) {
         const ProviderCapacityCodexSource* codex = std::get_if<ProviderCapacityCodexSource>(&source);
         if (codex && codex->slot == slot) return codex;

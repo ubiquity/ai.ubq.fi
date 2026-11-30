@@ -34,6 +34,11 @@ namespace uos::types {
     double updated_at_ms;
     /** Local native Codex owns this account's rotating credential lineage. */
     std::optional<NativeOwner> native_owner{};
+    /**
+     * Additive pool-control flag. Absence (the legacy record shape) means enabled;
+     * the adapter writes the field only when an operator disables the account.
+     */
+    std::optional<bool> disabled{};
     friend bool operator==(const CodexAuthState&, const CodexAuthState&) = default;
   };
 

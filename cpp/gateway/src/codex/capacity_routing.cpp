@@ -123,7 +123,7 @@ namespace uos::codex::capacity_routing {
     }
 
     rt::Task<std::optional<CodexCapacityRoutingObservation>> capacityObservationFromInput(CodexCapacityRoutingObservationInput input) {
-      if (!rt::Number::isInteger(input.slot) || input.slot < 0 || input.slot > 1 || rt::trim(input.account_id).empty() || !isSafeMs(input.snapshot_at_ms))
+      if (!rt::Number::isInteger(input.slot) || input.slot < 0 || rt::trim(input.account_id).empty() || !isSafeMs(input.snapshot_at_ms))
         co_return std::nullopt;
       const json::value stateValue(input.state);
       const std::optional<std::string> state = capacityDecisions::capacityState(&stateValue);

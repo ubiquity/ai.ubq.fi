@@ -293,7 +293,7 @@ namespace uos::authority::native_codex_contracts {
 
     rt::Nullable<CodexActiveAccountTransitionReason> parseActiveTransitionReason(const json::value* value) {
       if (isNull(value)) return nullptr;
-      for (const char* reason : {"quota_exhausted", "credential_invalid", "account_removed_or_replaced", "model_unavailable", "manual_reset"})
+      for (const char* reason : {"quota_exhausted", "credential_invalid", "account_removed_or_replaced", "model_unavailable", "manual_reset", "manual_activation"})
         if (stringIs(value, reason)) return CodexActiveAccountTransitionReason(reason);
       return rt::undefined;
     }

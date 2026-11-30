@@ -303,22 +303,21 @@ namespace uos::provider::capacity {
       co_return roster;
     }
 
-    // One slot of captureProviderCapacitySnapshot's `([1, 2] as const).map(async (slot) => ...)`.
-    rt::Task<ProviderCapacityCodexSource> codexSlotSource(std::optional<codex::experiment::CodexCapacityAccount> account, double slot, double snapshotAtMs,
+    // One configured Codex account's capacity sample. Absent slots are not sampled.
+    rt::Task<ProviderCapacityCodexSource> codexSlotSource(const codex::experiment::CodexCapacityAccount& account, double snapshotAtMs,
                                                           ProviderCapacityFetch fetcher, rt::AbortSignal signal) {
-      if (!account) co_return capacity_parse::unavailableCodexSource(slot, snapshotAtMs);
       std::optional<ProviderCapacityCodexSource> source;
       try {
-        rt::Promise<std::string> hashing(utils::sha256Hex(std::string("uos-prompt-cache-account-cohort-v1") + std::string(1, '\0') + account->account_id));
+        rt::Promise<std::string> hashing(utils::sha256Hex(std::string("uos-prompt-cache-account-cohort-v1") + std::string(1, '\0') + account.account_id));
         std::string accountCohortId = co_await hashing.wait();
-        rt::Promise<ProviderCapacityCodexSource> fetching(fetchCodexCapacitySource(*account, std::move(accountCohortId), snapshotAtMs, fetcher, signal));
+        rt::Promise<ProviderCapacityCodexSource> fetching(fetchCodexCapacitySource(account, std::move(accountCohortId), snapshotAtMs, fetcher, signal));
         source = co_await fetching.wait();
       } catch (...) {
         source.reset();
       }
       if (!source) {
-        co_return capacity_parse::unavailableCodexSource(slot, snapshotAtMs, "unreachable", std::nullopt, true,
-                                                         capacity_parse::codexAccountLabel(account->slot, account->email));
+        co_return capacity_parse::unavailableCodexSource(account.slot, snapshotAtMs, "unreachable", std::nullopt, true,
+                                                         capacity_parse::codexAccountLabel(account.slot, account.email));
       }
       co_return *source;
     }
@@ -360,16 +359,9 @@ namespace uos::provider::capacity {
       if (options.signal) signals = {*options.signal, timeout};
       const rt::AbortSignal signal = options.signal ? rt::AbortSignal::any(signals) : timeout;
       std::vector<rt::Promise<ProviderCapacityCodexSource>> slots;
-      for (const double slot : {1.0, 2.0}) {
-        std::optional<codex::experiment::CodexCapacityAccount> account;
-        for (const codex::experiment::CodexCapacityAccount& candidate : accounts) {
-          if (candidate.slot == slot) {
-            account = candidate;
-            break;
-          }
-        }
-        slots.push_back(rt::Promise<ProviderCapacityCodexSource>(codexSlotSource(std::move(account), slot, snapshotAtMs, fetcher, signal)));
-      }
+      slots.reserve(accounts.size());
+      for (const codex::experiment::CodexCapacityAccount& account : accounts)
+        slots.push_back(rt::Promise<ProviderCapacityCodexSource>(codexSlotSource(account, snapshotAtMs, fetcher, signal)));
       const rt::Promise<std::vector<ProviderCapacityCodexSource>> codexPromise = rt::all(std::move(slots));
       metered_quota::GetMeteredQuotaSnapshotOptions meteredOptions;
       meteredOptions.kv = kv;
@@ -409,10 +401,14 @@ namespace uos::provider::capacity {
       rt::Promise<void> recording(codex::capacity_routing::recordCodexCapacityRoutingObservations(std::move(routingObservations), snapshotAtMs));
       co_await recording.wait();
 
+      std::vector<ProviderCapacitySource> sources;
+      sources.reserve(codexSources.size() + 1);
+      for (ProviderCapacityCodexSource& source : codexSources) sources.emplace_back(std::move(source));
+      sources.emplace_back(meteredCapacitySource(meteredSnapshot, snapshotAtMs));
       ProviderCapacitySnapshot snapshot{
         .snapshot_at_ms = snapshotAtMs,
         .stale_after_ms = PROVIDER_CAPACITY_SOURCE_STALE_MS,
-        .sources = {codexSources[0], codexSources[1], meteredCapacitySource(meteredSnapshot, snapshotAtMs)},
+        .sources = std::move(sources),
       };
       co_return snapshot;
     }
@@ -467,8 +463,7 @@ namespace uos::provider::capacity {
       return ProviderCapacitySnapshot{
         .snapshot_at_ms = snapshotAtMs,
         .stale_after_ms = PROVIDER_CAPACITY_SOURCE_STALE_MS,
-        .sources = {capacity_parse::unavailableCodexSource(1, snapshotAtMs), capacity_parse::unavailableCodexSource(2, snapshotAtMs),
-                    capacity_parse::unavailableMeteredSource(snapshotAtMs)},
+        .sources = {capacity_parse::unavailableMeteredSource(snapshotAtMs)},
       };
     }
 
@@ -612,24 +607,28 @@ namespace uos::provider::capacity {
       std::vector<rt::Promise<rt::KvEntryMaybe<>>> reads;
       reads.push_back(rt::Promise<rt::KvEntryMaybe<>>(kv->get(PROVIDER_CAPACITY_SNAPSHOT_KEY, strong)));
       reads.push_back(rt::Promise<rt::KvEntryMaybe<>>(kv->get(capacity_history::providerCapacityHistoryKey(history.bucket_start_at_ms), strong)));
-      for (const double slot : {1.0, 2.0}) reads.push_back(rt::Promise<rt::KvEntryMaybe<>>(kv->get(capacity_parse::providerCapacityLastAvailableKey(slot), strong)));
+      std::vector<double> codexSlots;
+      for (const ProviderCapacitySource& source : snapshot.sources) {
+        if (const auto* codex = std::get_if<ProviderCapacityCodexSource>(&source)) codexSlots.push_back(codex->slot);
+      }
+      for (const double slot : codexSlots) reads.push_back(rt::Promise<rt::KvEntryMaybe<>>(kv->get(capacity_parse::providerCapacityLastAvailableKey(slot), strong)));
       reads.push_back(rt::Promise<rt::KvEntryMaybe<>>(kv->get(rollupKey, strong)));
       auto settling = rt::allSettled(std::move(reads));
       const std::vector<rt::SettledResult<rt::KvEntryMaybe<>>> comparisonReads = co_await settling.wait();
       std::vector<rt::KvEntryMaybe<>> storedEntries;
-      for (std::size_t index = 0; index < 4; ++index) {
+      const std::size_t rollupIndex = 2 + codexSlots.size();
+      for (std::size_t index = 0; index < rollupIndex; ++index) {
         if (comparisonReads[index].status == "rejected") co_return false;
         storedEntries.push_back(*comparisonReads[index].value);
       }
       // The rollup is long-run research telemetry: a failed rollup read must not
       // block the operational snapshot and history write.
-      const rt::SettledResult<rt::KvEntryMaybe<>>& rollupRead = comparisonReads[4];
-      // comparisonReads is the five-element array literal above, so index 4 exists.
+      const rt::SettledResult<rt::KvEntryMaybe<>>& rollupRead = comparisonReads[rollupIndex];
       const std::optional<rt::KvEntryMaybe<>> rollupEntry = rollupRead.status == "fulfilled" ? rollupRead.value : std::nullopt;
       const std::optional<ProviderCapacitySnapshot> previousSnapshot = capacity_parse::readStoredSnapshot(storedEntries[0].value);
       const std::optional<ProviderCapacityHistoryPoint> previousHistory = capacity_parse::readStoredHistoryPoint(storedEntries[1].value);
       std::vector<capacity_contract::StoredRateLimitObservation> lastAvailableObservations;
-      for (std::size_t index = 2; index < 4; ++index) {
+      for (std::size_t index = 2; index < rollupIndex; ++index) {
         if (std::optional<capacity_contract::StoredRateLimitObservation> observation = capacity_history::readStoredRateLimitObservation(storedEntries[index].value))
           lastAvailableObservations.push_back(std::move(*observation));
       }
