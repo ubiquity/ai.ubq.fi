@@ -8,11 +8,15 @@
 #include "uos/deepseek/responses_payload.hpp"
 #include "uos/deepseek/responses_stream.hpp"
 #include "uos/http.hpp"
+#include "uos/kv.hpp"
 #include "uos/input_normalization.hpp"
 #include "uos/openai.hpp"
 #include "uos/provider/health.hpp"
+#include "uos/provider/selection.hpp"
 #include "uos/request_policy.hpp"
 #include "uos/responses_request.hpp"
+#include "uos/subscription/gemini.hpp"
+#include "uos/subscription/lease.hpp"
 #include "uos/upstream_wire.hpp"
 #include "uos/utils.hpp"
 #include "uos/chat/stream_translation.hpp"
@@ -446,30 +450,50 @@ namespace uos::provider::gemini {
     return credentials;
   }
 
-  namespace {
-    /** Atomically replaces the shared token document. Best effort: the CLI may be running. */
-    void writeCredentials(const std::string& path, std::string_view accessToken, double expiresInMs) {
-      try {
-        json::value parsed = rt::jsonParse(rt::fs::readFileSync(path, "utf8"));
-        if (!parsed.is_object()) return;
-        json::object document = parsed.as_object();
-        auto* token = rt::getObject(document, "token");
-        if (!token) return;
-        (*token)["access_token"] = accessToken;
-        const double lifetime = rt::Number::isFinite(expiresInMs) && expiresInMs > 0 ? expiresInMs : 3'600'000;
-        const double expiry = rt::dateNow() + lifetime;
-        std::string iso = rt::Date(expiry).toISOString();
-        (*token)["expiry"] = iso;
-        (*token)["expires_in"] = rt::makeNumber(lifetime / 1000);
-        const std::string temporary = path + ".tmp-" + rt::crypto::randomUUID();
-        rt::fs::writeFileSync(temporary, rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
-        rt::fs::renameSync(temporary, path);
-      } catch (...) {
+  void setGeminiSubscriptionAvailabilityForTest(bool configured) { geminiSubscriptionAvailabilityHint().store(configured); }
+
+  rt::Task<bool> geminiSubscriptionReady() {
+    if (!geminiOperatorOptIn()) {
+      geminiSubscriptionAvailabilityHint().store(false);
+      co_return false;
+    }
+    bool configured = false;
+    bool roster_initialized = false;
+    try {
+      auto opening = kv::getKv();
+      auto database = co_await opening.wait();
+      if (database) {
+        auto loading = subscription::gemini::loadGeminiSubscriptionRoster(
+          database, subscription::gemini::geminiSubscriptionEnvironment(), rt::dateNow());
+        const auto roster = co_await std::move(loading);
+        roster_initialized = roster.initialized;
+        configured = std::any_of(roster.accounts.begin(), roster.accounts.end(), [](const auto& account) { return !account.disabled; });
       }
+    } catch (...) {
+      configured = false;
+    }
+    if (!roster_initialized) configured = geminiLegacyCliConfigured();
+    geminiSubscriptionAvailabilityHint().store(configured);
+    co_return configured;
+  }
+
+  namespace {
+    struct RefreshedToken {
+      std::string access_token;
+      std::optional<std::string> refresh_token{};
+      double expires_at_ms = 0;
+    };
+
+    std::optional<GeminiOAuthClient> oauthClientFor(const std::optional<subscription::gemini::GeminiSelectedAccount>& account) {
+      if (account && account->credential.oauth_client_id && account->credential.oauth_client_secret)
+        return GeminiOAuthClient{*account->credential.oauth_client_id, *account->credential.oauth_client_secret};
+      return geminiOAuthClient();
     }
 
-    rt::Task<std::string> refreshAccessToken(const std::string& refreshToken, const rt::AbortSignal& signal) {
-      const auto client = geminiOAuthClient();
+    rt::Task<RefreshedToken> refreshAccessToken(const std::string& refreshToken,
+                                                const std::optional<subscription::gemini::GeminiSelectedAccount>& account,
+                                                const rt::AbortSignal& signal) {
+      const auto client = oauthClientFor(account);
       if (!client) throw GeminiError(401, "gemini_auth_rejected", "The Antigravity refresh client is not configured; sign in with the CLI again.");
       const rt::AbortSignal deadline = rt::AbortSignal::timeout(GEMINI_TOKEN_REFRESH_TIMEOUT_MS);
       const rt::AbortSignal combined = rt::AbortSignal::any({signal, deadline});
@@ -502,61 +526,381 @@ namespace uos::provider::gemini {
       }
       const auto access = parsed.is_object() ? rt::getString(parsed, "access_token") : std::nullopt;
       if (!access || access->empty()) throw GeminiError(503, "gemini_auth_unreachable", "The Google token endpoint returned no access token.");
-      co_return std::string(*access);
+      RefreshedToken refreshed{.access_token = std::string(*access)};
+      if (parsed.is_object()) {
+        if (const auto nextRefresh = rt::getString(parsed, "refresh_token"); nextRefresh && !nextRefresh->empty())
+          refreshed.refresh_token = std::string(*nextRefresh);
+        const auto expires = rt::getNumber(parsed, "expires_in");
+        const double lifetime = expires && rt::Number::isFinite(*expires) && *expires > 0 ? *expires * 1000.0 : 3'600'000.0;
+        refreshed.expires_at_ms = rt::dateNow() + lifetime;
+      }
+      co_return refreshed;
+    }
+
+    /** Atomically updates the owner-private CLI file only for the observed refresh lineage. */
+    bool writeCredentials(const std::string& path, std::string_view expectedRefreshToken, std::string_view accessToken,
+                          std::string_view refreshToken, double expiresAtMs) {
+      if (!geminiLegacyCliConfigured()) return false;
+      try {
+        json::value parsed = rt::jsonParse(rt::fs::readFileSync(path, "utf8"));
+        if (!parsed.is_object()) return false;
+        json::object document = parsed.as_object();
+        auto* token = rt::getObject(document, "token");
+        if (!token) return false;
+        const auto currentRefresh = rt::getString(*token, "refresh_token");
+        if (!currentRefresh || *currentRefresh != expectedRefreshToken) return false;
+        const double currentExpiry = parseExpiry(*token);
+        if (!(expiresAtMs > currentExpiry)) return false;
+        (*token)["access_token"] = std::string(accessToken);
+        if (!refreshToken.empty()) (*token)["refresh_token"] = std::string(refreshToken);
+        (*token)["expiry"] = rt::Date(expiresAtMs).toISOString();
+        const double lifetime = rt::Math::max(0.0, expiresAtMs - rt::dateNow());
+        (*token)["expires_in"] = rt::makeNumber(lifetime / 1000);
+        const std::string temporary = path + ".tmp-" + rt::crypto::randomUUID();
+        rt::fs::writeFileSync(temporary, rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
+        auto cleanup = rt::scopeExit([temporary] {
+          try {
+            if (rt::fs::existsSync(temporary)) rt::fs::rmSync(temporary, {.force = true});
+          } catch (...) {
+          }
+        });
+        rt::fs::renameSync(temporary, path);
+        cleanup.release();
+        return true;
+      } catch (...) {
+        return false;
+      }
     }
 
     struct Access {
       std::string token;
       bool refreshed = false;
+      bool account_invalid = false;
+      std::optional<subscription::gemini::GeminiSelectedAccount> account{};
     };
 
-    /** Reads the shared credential and renews it in the margin. */
-    rt::Task<Access> accessToken(const rt::AbortSignal& signal) {
+    rt::Task<std::shared_ptr<rt::Kv>> currentKv() {
+      try {
+        auto opening = kv::getKv();
+        co_return co_await opening.wait();
+      } catch (...) {
+        co_return nullptr;
+      }
+    }
+
+    rt::Task<Access> legacyAccess(const rt::AbortSignal& signal, bool force) {
+      if (!geminiLegacyCliConfigured())
+        throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI credential is unavailable.");
       const auto credentials = geminiReadCredentials();
       if (!credentials) throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI credential is unavailable.");
       const bool expired = credentials->expires_at_ms > 0 && credentials->expires_at_ms <= rt::dateNow() + GEMINI_REFRESH_MARGIN_MS;
-      if (!expired) co_return Access{credentials->access_token, false};
+      if (!force && !expired) co_return Access{.token = credentials->access_token, .refreshed = false};
       if (credentials->refresh_token.empty())
         throw GeminiError(401, "gemini_auth_rejected", "The Antigravity session expired; sign in with the CLI again.");
-      const auto token = co_await refreshAccessToken(credentials->refresh_token, signal);
-      const auto fresh = geminiReadCredentials();
-      const double current = fresh ? fresh->expires_at_ms : 0;
-      if (current > credentials->expires_at_ms) co_return Access{fresh->access_token, false};
-      writeCredentials(credentials->path, token, 3'600'000);
-      co_return Access{token, true};
+      const auto token = co_await refreshAccessToken(credentials->refresh_token, std::nullopt, signal);
+      writeCredentials(credentials->path, credentials->refresh_token, token.access_token,
+                       token.refresh_token.value_or(credentials->refresh_token), token.expires_at_ms);
+      co_return Access{.token = token.access_token, .refreshed = true};
+    }
+
+    rt::Task<void> markInvalidIfPooled(std::shared_ptr<rt::Kv> store,
+                                       const std::optional<subscription::gemini::GeminiSelectedAccount>& account) {
+      if (!store || !account) co_return;
+      try {
+        co_await subscription::gemini::markGeminiAccountInvalid(
+          store, subscription::gemini::geminiSubscriptionEnvironment(), account->account_hash, rt::dateNow());
+      } catch (...) {
+      }
+      co_return;
+    }
+
+    rt::Task<void> releaseLease(std::shared_ptr<rt::Kv> store, const rt::KvKey& key, const std::string& owner) {
+      if (!store) co_return;
+      try {
+        co_await subscription::releaseRefreshLease(store, key, owner);
+      } catch (...) {
+      }
+      co_return;
+    }
+
+    rt::Task<Access> selectedAccess(const subscription::gemini::GeminiSelectedAccount& selected, const rt::AbortSignal& signal,
+                                    bool force) {
+      auto store = co_await currentKv();
+      if (!store) throw GeminiError(503, "gemini_account_unavailable", "The Gemini subscription store is unavailable.");
+      const double now = rt::dateNow();
+      const bool expired = selected.credential.expiry_ms > 0 && selected.credential.expiry_ms <= now + GEMINI_REFRESH_MARGIN_MS;
+      if (!force && !expired) co_return Access{.token = selected.credential.access_token, .refreshed = false, .account = selected};
+      if (selected.credential.refresh_token.empty()) {
+        co_await markInvalidIfPooled(store, selected);
+        co_return Access{.token = {}, .refreshed = false, .account_invalid = true, .account = selected};
+      }
+      const rt::KvKey leaseKey = subscription::refreshLeaseKey(subscription::SubscriptionProvider::gemini, selected.account_hash);
+      const std::string owner = "gemini:" + rt::crypto::randomUUID();
+      auto claiming = subscription::claimRefreshLease(store, leaseKey, owner, selected.credential_version, now);
+      const bool claimed = co_await std::move(claiming);
+      if (!claimed) {
+        auto loading = subscription::gemini::findGeminiSubscription(
+          store, subscription::gemini::geminiSubscriptionEnvironment(), selected.account_hash, rt::dateNow());
+        const auto current = co_await std::move(loading);
+        if (current && current->credential_version != selected.credential_version)
+          co_return Access{.token = current->credential.access_token, .refreshed = true, .account = current};
+        throw GeminiError(503, "gemini_refresh_in_progress", "Another request is refreshing this Antigravity account.");
+      }
+      auto currentTask = subscription::gemini::findGeminiSubscription(
+        store, subscription::gemini::geminiSubscriptionEnvironment(), selected.account_hash, rt::dateNow());
+      const auto current = co_await std::move(currentTask);
+      if (!current) {
+        co_await releaseLease(store, leaseKey, owner);
+        co_return Access{.token = {}, .refreshed = false, .account_invalid = true, .account = selected};
+      }
+      if (current->credential_version != selected.credential_version) {
+        co_await releaseLease(store, leaseKey, owner);
+        co_return Access{.token = current->credential.access_token, .refreshed = true, .account = current};
+      }
+      RefreshedToken refreshed;
+      rt::Reason refresh_failure;
+      try {
+        refreshed = co_await refreshAccessToken(current->credential.refresh_token, current, signal);
+      } catch (...) {
+        refresh_failure = std::current_exception();
+      }
+      if (refresh_failure) {
+        const auto* error = geminiErrorOf(refresh_failure);
+        const bool invalid = error && error->code == "gemini_auth_rejected";
+        co_await releaseLease(store, leaseKey, owner);
+        if (invalid) {
+          co_await markInvalidIfPooled(store, current);
+          co_return Access{.token = {}, .refreshed = false, .account_invalid = true, .account = current};
+        }
+        rt::rethrow(refresh_failure);
+      }
+      auto finishing = subscription::gemini::finishGeminiSubscriptionRefresh(
+        store, subscription::gemini::geminiSubscriptionEnvironment(), current->account_hash, current->credential_version,
+        refreshed.access_token, refreshed.refresh_token, refreshed.expires_at_ms, rt::dateNow());
+      subscription::gemini::GeminiRefreshCompletion completion;
+      rt::Reason finish_failure;
+      try {
+        completion = co_await std::move(finishing);
+      } catch (...) {
+        finish_failure = std::current_exception();
+      }
+      co_await releaseLease(store, leaseKey, owner);
+      if (finish_failure) rt::rethrow(finish_failure);
+      if (!completion.updated) {
+        auto loading = subscription::gemini::findGeminiSubscription(
+          store, subscription::gemini::geminiSubscriptionEnvironment(), selected.account_hash, rt::dateNow());
+        const auto winner = co_await std::move(loading);
+        if (winner && winner->credential_version != selected.credential_version)
+          co_return Access{.token = winner->credential.access_token, .refreshed = true, .account = winner};
+        throw GeminiError(503, "gemini_refresh_conflict", "The Antigravity account refresh conflicted with another writer.");
+      }
+      subscription::gemini::GeminiSelectedAccount updated = *current;
+      updated.credential.access_token = refreshed.access_token;
+      if (refreshed.refresh_token) updated.credential.refresh_token = *refreshed.refresh_token;
+      updated.credential.expiry_ms = refreshed.expires_at_ms;
+      co_return Access{.token = refreshed.access_token, .refreshed = true, .account = updated};
+    }
+
+    rt::Task<Access> resolvedAccess(const rt::AbortSignal& signal) {
+      if (!geminiOperatorOptIn())
+        throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");
+      auto store = co_await currentKv();
+      const auto providerSelection = co_await selection::loadProviderSelectionCached();
+      subscription::gemini::GeminiSubscriptionSelection selected;
+      rt::Reason selection_failure;
+      try {
+        auto selecting = subscription::gemini::selectGeminiSubscription(
+          store, subscription::gemini::geminiSubscriptionEnvironment(), providerSelection, rt::dateNow());
+        selected = co_await std::move(selecting);
+      } catch (...) {
+        selection_failure = std::current_exception();
+      }
+      if (selection_failure) {
+        if (geminiLegacyCliConfigured()) co_return co_await legacyAccess(signal, false);
+        rt::rethrow(selection_failure);
+      }
+      if (const auto* account = std::get_if<subscription::gemini::GeminiSelectedAccount>(&selected.outcome))
+        co_return co_await selectedAccess(*account, signal, false);
+      if (std::holds_alternative<subscription::NoAccounts>(selected.outcome)) {
+        if (!selected.roster_initialized && geminiLegacyCliConfigured()) co_return co_await legacyAccess(signal, false);
+        if (!selected.roster_initialized)
+          throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity credential is unavailable.");
+        throw GeminiError(503, "gemini_account_unavailable", "No Antigravity subscription accounts are configured.");
+      }
+      if (std::holds_alternative<subscription::AllExhausted>(selected.outcome))
+        throw GeminiError(429, "gemini_rate_limited", "All Antigravity subscription accounts are rate limited.");
+      if (const auto* unavailable = std::get_if<subscription::AllUnavailable>(&selected.outcome)) {
+        const bool credentials = unavailable->reason.value_or("") == "all_accounts_invalid" ||
+          unavailable->reason.value_or("") == "all_accounts_expired";
+        throw GeminiError(credentials ? 401 : 503, credentials ? "gemini_auth_rejected" : "gemini_account_unavailable",
+                          credentials ? "No Antigravity account can sign in; add or re-authenticate one." :
+                                        "No Antigravity subscription account is available.");
+      }
+      throw GeminiError(503, "gemini_account_unavailable", "Antigravity subscription routing is unavailable.");
+    }
+
+    rt::Task<rt::Response> sendRequest(const std::string& url, const json::object& body, const std::string& token,
+                                       const rt::AbortSignal& signal) {
+      rt::RequestInit init;
+      init.method = "POST";
+      init.headers = rt::Headers{{"authorization", "Bearer " + token}, {"content-type", "application/json"},
+        {"user-agent", std::string(GEMINI_USER_AGENT)}, {"accept", "text/event-stream"}};
+      init.body = rt::jsonStringify(json::value(body));
+      init.signal = signal;
+      try {
+        rt::RequestInfo info(url);
+        rt::Promise<rt::Response> transport(rt::fetch(info, init));
+        co_return co_await transport.wait();
+      } catch (...) {
+        throw GeminiError(502, "gemini_upstream_unreachable", "The Antigravity endpoint is unreachable.");
+      }
+    }
+
+    std::optional<double> parseRetryAfter(std::string_view value, double nowMs) {
+      const std::string trimmed = rt::trim(value);
+      if (trimmed.empty()) return std::nullopt;
+      try {
+        const double seconds = std::stod(trimmed);
+        if (std::isfinite(seconds) && seconds >= 0) return nowMs + seconds * 1000.0;
+      } catch (...) {
+      }
+      const double timestamp = rt::Date::parse(trimmed);
+      return std::isfinite(timestamp) && timestamp > 0 ? std::optional<double>(timestamp) : std::nullopt;
+    }
+
+    std::optional<double> parseResetHeader(std::string_view value, double nowMs) {
+      const std::string trimmed = rt::trim(value);
+      if (trimmed.empty()) return std::nullopt;
+      try {
+        const double raw = std::stod(trimmed);
+        if (std::isfinite(raw) && raw >= 0) {
+          if (raw >= 1'000'000'000'000.0) return raw;
+          if (raw >= 1'000'000'000.0) return raw * 1000.0;
+          return nowMs + raw * 1000.0;
+        }
+      } catch (...) {
+      }
+      const double timestamp = rt::Date::parse(trimmed);
+      return std::isfinite(timestamp) && timestamp > 0 ? std::optional<double>(timestamp) : std::nullopt;
+    }
+
+    rt::Task<std::optional<double>> quotaResetAtMs(const rt::Response& response, double nowMs) {
+      if (const auto value = response.headers().get("retry-after"))
+        if (const auto reset = parseRetryAfter(*value, nowMs)) co_return reset;
+      for (const auto* header : {"x-ratelimit-reset", "x-ratelimit-reset-requests"}) {
+        if (const auto value = response.headers().get(header)) {
+          const auto reset = parseResetHeader(*value, nowMs);
+          if (reset) co_return reset;
+        }
+      }
+      try {
+        auto clone = response.clone();
+        auto textTask = clone.text();
+        const std::string text = co_await std::move(textTask);
+        const auto parsed = rt::jsonParse(text);
+        if (const auto* error = rt::getObject(parsed, "error")) {
+          if (const auto* details = rt::getArray(*error, "details")) {
+            for (const auto& detail : *details) {
+              if (const auto* metadata = rt::getObject(detail, "metadata")) {
+                if (const auto value = rt::getString(*metadata, "quotaResetTimeStamp")) {
+                  const double timestamp = rt::Date::parse(*value);
+                  if (std::isfinite(timestamp) && timestamp > nowMs) co_return timestamp;
+                }
+              }
+              if (const auto delay = rt::getString(detail, "retryDelay")) {
+                std::string seconds(*delay);
+                if (!seconds.empty() && seconds.back() == 's') seconds.pop_back();
+                try {
+                  const double value = std::stod(seconds);
+                  if (std::isfinite(value) && value >= 0) co_return nowMs + value * 1000.0;
+                } catch (...) {
+                }
+              }
+            }
+          }
+        }
+        if (const auto value = rt::getString(parsed, "reset_time")) {
+          const double timestamp = rt::Date::parse(*value);
+          if (std::isfinite(timestamp) && timestamp > nowMs) co_return timestamp;
+        }
+      } catch (...) {
+      }
+      co_return std::nullopt;
     }
   }  // namespace
 
   rt::Task<rt::Response> geminiCall(std::string_view method, json::object body, const rt::AbortSignal& signal) {
-    if (!geminiCliConfigured()) {
-      if (!geminiOperatorOptIn())
-        throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");
-      throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI credential is unavailable.");
-    }
+    if (!geminiOperatorOptIn())
+      throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");
     std::string url = std::string(GEMINI_UPSTREAM_ORIGIN) + "/v1internal:" + std::string(method);
     if (method == "streamGenerateContent") url += "?alt=sse";
-    for (int attempt = 0; attempt < 2; ++attempt) {
-      const auto access = co_await accessToken(signal);
-      rt::RequestInit init;
-      init.method = "POST";
-      init.headers = rt::Headers{{"authorization", "Bearer " + access.token}, {"content-type", "application/json"},
-        {"user-agent", std::string(GEMINI_USER_AGENT)}, {"accept", "text/event-stream"}};
-      init.body = rt::jsonStringify(json::value(body));
-      init.signal = signal;
-      rt::Response response;
+    std::optional<rt::Response> lastResponse;
+    constexpr int MAX_ACCOUNT_ATTEMPTS = static_cast<int>(subscription::gemini::GEMINI_SUBSCRIPTION_MAX_ACCOUNTS) + 8;
+    for (int attempt = 0; attempt < MAX_ACCOUNT_ATTEMPTS; ++attempt) {
+      Access access;
       try {
-        rt::RequestInfo info(url);
-        rt::Promise<rt::Response> transport(rt::fetch(info, init));
-        response = co_await transport.wait();
-      } catch (...) {
-        throw GeminiError(502, "gemini_upstream_unreachable", "The Antigravity endpoint is unreachable.");
+        access = co_await resolvedAccess(signal);
+      } catch (const GeminiError& error) {
+        if (lastResponse && (error.code == "gemini_rate_limited" || error.code == "gemini_auth_rejected" ||
+                             error.code == "gemini_account_unavailable" || error.code == "gemini_cli_unavailable"))
+          co_return *lastResponse;
+        throw;
       }
+      if (access.account_invalid) continue;
+      rt::Response response = co_await sendRequest(url, body, access.token, signal);
       if (response.status() == 401 && !access.refreshed) {
-        if (const auto inner = response.body()) rt::spawn(inner->cancel(), rt::ignoreRejection);
+        bool retried = false;
+        if (access.account) {
+          rt::Reason refresh_failure;
+          try {
+            access = co_await selectedAccess(*access.account, signal, true);
+            retried = !access.account_invalid;
+          } catch (...) {
+            refresh_failure = std::current_exception();
+          }
+          if (refresh_failure) {
+            const auto* error = geminiErrorOf(refresh_failure);
+            if (!error || error->code != "gemini_auth_rejected") rt::rethrow(refresh_failure);
+            auto store = co_await currentKv();
+            co_await markInvalidIfPooled(store, access.account);
+            lastResponse = response;
+          }
+        } else {
+          access = co_await legacyAccess(signal, true);
+          retried = true;
+        }
+        if (retried) response = co_await sendRequest(url, body, access.token, signal);
+      }
+      if (response.status() == 401 && access.account) {
+        auto store = co_await currentKv();
+        co_await markInvalidIfPooled(store, access.account);
+        lastResponse = response;
+        continue;
+      }
+      if (response.status() == 429 && access.account) {
+        const double now = rt::dateNow();
+        auto resetting = quotaResetAtMs(response, now);
+        const auto reset = co_await std::move(resetting);
+        bool marked = false;
+        double exhaustedUntil = reset.value_or(now + 60'000.0);
+        if (!(exhaustedUntil > now)) exhaustedUntil = now + 60'000.0;
+        auto store = co_await currentKv();
+        if (store) {
+          try {
+            auto marking = subscription::gemini::markGeminiAccountExhausted(
+              store, subscription::gemini::geminiSubscriptionEnvironment(), access.account->account_hash,
+              exhaustedUntil, now);
+            marked = co_await std::move(marking);
+          } catch (...) {
+          }
+        }
+        if (!marked) co_return response;
+        lastResponse = response;
         continue;
       }
       co_return response;
     }
+    if (lastResponse) co_return *lastResponse;
     throw GeminiError(401, "gemini_auth_rejected", "The Antigravity session was rejected; sign in with the CLI again.");
   }
 
@@ -980,7 +1324,10 @@ namespace uos::provider::gemini {
     }
     const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
     if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
-    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
+    if (!options.runner) {
+      auto ready = geminiSubscriptionReady();
+      if (!co_await std::move(ready)) co_return unavailableResponse();
+    }
     std::optional<GeminiTurn> turn;
     rt::Reason failure;
     bool admitted = false;
@@ -1066,7 +1413,10 @@ namespace uos::provider::gemini {
     }
     const auto* definition = geminiModelDefinition(rt::trim(modelRaw));
     if (!definition) co_return http::openaiError(400, "Gemini subscription does not support model " + modelRaw + ".", "gemini_model_unknown");
-    if (!options.runner && !geminiCliConfigured()) co_return unavailableResponse();
+    if (!options.runner) {
+      auto ready = geminiSubscriptionReady();
+      if (!co_await std::move(ready)) co_return unavailableResponse();
+    }
     std::optional<GeminiTurn> turn;
     rt::Reason failure;
     bool admitted = false;

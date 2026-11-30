@@ -16,6 +16,14 @@
       "ported": true,
       "tests": ["tests/subscription_pool_test.cpp"]
     },
+    "cpp/gateway/src/subscription/gemini.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/subscription/gemini.hpp",
+      "impl": "cpp/gateway/src/subscription/gemini.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/subscription_gemini_test.cpp"]
+    },
     "cpp/gateway/src/admin/gemini_quota.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/admin/gemini_quota.hpp",
@@ -5731,8 +5739,8 @@
   },
   "summary": {
     "loc": 112949,
-    "modules": 327,
+    "modules": 328,
     "ported_loc": 112949,
-    "ported_modules": 327
+    "ported_modules": 328
   }
 }

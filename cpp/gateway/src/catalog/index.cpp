@@ -85,7 +85,12 @@ namespace {
     ::uos::models::openrouter_models::warmOpenRouterModels();
     rt::Headers headers{{"Content-Type", catalog->metadata.content_type}, {"Cache-Control", "private, max-age=300, stale-while-revalidate=86400"}, {"x-uos-upstream", "chatgpt_codex"}, {"x-uos-cache", cacheState}};
     auto selected = co_await selection::loadProviderSelectionCached();
-    const bool codex = selection::isProviderEnabled("codex", selected), gemini = selection::isProviderEnabled("gemini", selected) && provider::gemini::geminiCliConfigured(),
+    bool gemini = false;
+    if (selection::isProviderEnabled("gemini", selected)) {
+      auto ready = provider::gemini::geminiSubscriptionReady();
+      gemini = co_await std::move(ready);
+    }
+    const bool codex = selection::isProviderEnabled("codex", selected),
       deepseek = selection::isProviderEnabled("deepseek", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), lithos = selection::isProviderEnabled("lithos", selected),
       cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected) && provider::openrouter::readOpenRouterApiKey().has_value();
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();
@@ -141,7 +146,12 @@ namespace {
     auto catalogs = co_await rt::all(paidTask, claudeTask, veniceTask).wait();
     auto paid = paidModels(std::get<0>(catalogs)); const auto& claude = std::get<1>(catalogs);
     const auto& discovered = std::get<2>(catalogs);
-    const bool gemini = selection::isProviderEnabled("gemini", selected) && provider::gemini::geminiCliConfigured(), deepseek = selection::isProviderEnabled("deepseek", selected),
+    bool gemini = false;
+    if (selection::isProviderEnabled("gemini", selected)) {
+      auto ready = provider::gemini::geminiSubscriptionReady();
+      gemini = co_await std::move(ready);
+    }
+    const bool deepseek = selection::isProviderEnabled("deepseek", selected),
       lithos = selection::isProviderEnabled("lithos", selected), cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected);
     const std::vector<provider::claude_code_models::ClaudeCodeModel> empty;
     auto configured = models::claudeCodeCodexModels(claude ? claude->models : empty);
