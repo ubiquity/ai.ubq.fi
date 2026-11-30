@@ -35,13 +35,13 @@ namespace uos::provider::selection {
    * The provider vocabulary the model catalog already publishes, in the order the
    * inference waterfall tries it: the Codex subscription tier first, then the two
    * paid fallback tiers (`surplus` before `openlux`), then the credential-gated
-   * direct routes (`deepseek`, `cerebras`, `lithos`), and the gateway-owned
+   * direct routes (including `venice`), and the gateway-owned
    * `ubiquity` identity last. Checking `ubiquity` allows the synthetic
    * `ubiquity/deepseek-flash` route; in an active selection its absence
    * switches that route off like any other unchecked provider.
    */
-  inline constexpr std::array<std::string_view, 10> SELECTABLE_PROVIDER_IDS = {"codex",  "claude_code", "gemini", "surplus", "openlux", "deepseek",
-                                                                               "cerebras", "lithos",    "openrouter", "ubiquity"};
+  inline constexpr std::array<std::string_view, 11> SELECTABLE_PROVIDER_IDS = {
+    "codex", "claude_code", "gemini", "surplus", "openlux", "deepseek", "cerebras", "lithos", "openrouter", "venice", "ubiquity"};
 
   // `(typeof SELECTABLE_PROVIDER_IDS)[number]`
   using SelectableProviderId = std::string;

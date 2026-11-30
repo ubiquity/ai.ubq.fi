@@ -17,6 +17,7 @@
 #include "uos/provider/metered.hpp"
 #include "uos/provider/openrouter.hpp"
 #include "uos/provider/surplus.hpp"
+#include "uos/provider/venice.hpp"
 #include "uos/request_policy.hpp"
 #include "uos/rt/record.hpp"
 #include "uos/rt/string.hpp"
@@ -31,9 +32,11 @@ namespace {
   namespace cc = provider::claude_code_models;
   namespace cm = codex_models_fetch;
   namespace norm = input_normalization;
+  namespace venice = provider::venice;
   using Selection = std::optional<sel::ProviderSelection>;
   using Snapshot = std::optional<codex_models::CodexModelsSnapshot>;
   using Claude = std::optional<cc::ClaudeCodeModelsSnapshot>;
+  using Venice = std::shared_ptr<const venice::ModelsSnapshot>;
   using ModelMap = rt::OrderedMap<std::string, PublicModelCatalogEntry>;
   using rt::record::Reader;
   using rt::record::Writer;
@@ -45,6 +48,11 @@ namespace {
     if (!sel::isProviderEnabled("claude_code", selection)) co_return std::nullopt;
     auto result = co_await cc::fetchClaudeCodeModels(); co_return result;
   }
+  rt::Task<Venice> enabledVeniceCatalog(bool enabled) {
+    if (!enabled || !venice::configured()) co_return nullptr;
+    co_return co_await venice::fetchTextModels();
+  }
+  const PublicModelProvider veniceProvider{"venice", "venice", {"/v1/chat/completions", "/v1/responses"}};
   void appendClaudeModels(json::array& models, const std::vector<cc::ClaudeCodeModel>& claude) {
     std::unordered_set<std::string> seen;
     for (const auto& model : models) seen.emplace(rt::getString(model, "id").value_or(""));
@@ -95,6 +103,7 @@ namespace {
     if (resolved.supported_reasoning_levels || resolved.default_reasoning_effort) row.reasoning_source = resolved.reasoning_source;
   }
   void addPublicModelCatalogEntry(ModelMap& models, const std::string& id, const PublicModelProvider& provider, const json::value& created = nullptr, const metadata::ModelMetadataSources& sources = {}) {
+    if (venice::isVeniceModel(id)) return;
     if (auto* existing = models.get(id)) {
       existing->providers.push_back(provider);
       if (!existing->created && rt::Number::isSafeInteger(created) && rt::toNumber(created) > 0) existing->created = rt::toNumber(created);
@@ -162,6 +171,7 @@ namespace {
     if (!provider::openrouter::readOpenRouterApiKey()) return 0;
     double served = 0;
     if (const auto snapshot = openrouter_models::openRouterModelsSnapshot()) for (const auto& model : snapshot->models) {
+      if (venice::isVeniceModel(model.id)) continue;
       const auto endpoints = openrouter_models::openRouterModelEndpointPaths(model); if (endpoints.empty()) continue;
       const auto author = rt::split(model.id, "/")[0];
       addPublicModelCatalogEntry(models, model.id, {"openrouter", author.empty() ? "openrouter" : author, endpoints}, 0); ++served;
@@ -170,6 +180,30 @@ namespace {
     return served + 1;
   }
   bool hasId(const json::array& rows, std::string_view id) { return std::any_of(rows.begin(), rows.end(), [id](const auto& row) { return rt::getString(row, "id") == id; }); }
+  void removeVeniceRows(json::array& rows) {
+    const auto first = std::remove_if(rows.begin(), rows.end(), [](const auto& row) {
+      return venice::isVeniceModel(rt::getString(row, "id").value_or(""));
+    });
+    rows.erase(first, rows.end());
+  }
+  json::object veniceCapabilities(const venice::TextModel& model) {
+    json::object row{
+      {"id", model.id},
+      {"object", "uos.model_capabilities"},
+      {"owned_by", venice::PROVIDER_ID},
+      {"display_name", model.name.empty() ? model.id : model.name},
+      {"upstream_provider", venice::PROVIDER_ID},
+      {"supported_endpoints", json::value_from(veniceProvider.supported_endpoints)},
+      {"supported_reasoning_levels", json::value_from(model.reasoningEfforts)},
+      {"context_source", model.contextWindow ? "provider_discovery" : "unknown"},
+      {"reasoning_source", model.reasoningEfforts.empty() ? "unknown" : "provider_discovery"},
+      {"upstream_capabilities", json::object{{"function_calling", model.supportsTools}, {"structured_output", model.supportsStructuredOutput}}},
+    };
+    if (model.contextWindow) row["context_window_tokens"] = *model.contextWindow;
+    if (model.maxOutputTokens) row["max_output_tokens"] = *model.maxOutputTokens;
+    if (model.defaultReasoningEffort) row["default_reasoning_effort"] = *model.defaultReasoningEffort;
+    return row;
+  }
   json::object discoveredModelCapabilitiesEntry(const json::object& model, const std::string& provider) {
     const auto id = std::string(rt::getString(model, "id").value_or("")); const auto resolved = metadata::resolveModelMetadata(id);
     std::vector<std::string> supported; if (auto* endpoints = rt::getArray(model, "supported_endpoint_types")) for (const auto& endpoint : *endpoints) supported.push_back(rt::toString(endpoint));
@@ -197,7 +231,9 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   merged = norm::withConfiguredDeepSeekModels(merged, sel::isProviderEnabled("deepseek", selection)); merged = norm::withConfiguredLithosModels(merged, sel::isProviderEnabled("lithos", selection)); merged = norm::withConfiguredDeepSeekWaterfallModels(merged, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection));
   auto m = sel::isProviderEnabled("openlux", selection) ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);
   auto s = sel::isProviderEnabled("surplus", selection) ? rt::Promise(provider::surplus::fetchSurplusModels()) : rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>>::resolve(std::nullopt);
-  rt::Promise<Claude> c(enabledClaudeCatalog(selection)); auto all = co_await rt::all(m, s, c).wait();
+  rt::Promise<Claude> c(enabledClaudeCatalog(selection));
+  rt::Promise<Venice> v(enabledVeniceCatalog(sel::isProviderEnabled(venice::PROVIDER_ID, selection)));
+  auto all = co_await rt::all(m, s, c, v).wait();
   const std::vector<cc::ClaudeCodeModel> empty; const auto& claude = std::get<2>(all); appendClaudeModels(merged, claude ? claude->models : empty);
   auto paid = discoveryRows(std::get<0>(all)); const auto surplus = discoveryRows(std::get<1>(all)); for (const auto& row : surplus) paid.push_back(row);
   for (const auto& model : paid) {
@@ -205,14 +241,23 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
     if (!endpoints || (!rt::includes(*endpoints, json::value("openai")) && !rt::includes(*endpoints, json::value("openai-response"))) || hasId(merged, id)) continue;
     merged.push_back(json::object{{"id", *rt::get(model, "id")}, {"object", "model"}, {"created", *rt::get(model, "created")}, {"owned_by", *rt::get(model, "owned_by")}});
   }
+  removeVeniceRows(merged);
+  if (const auto& discovered = std::get<3>(all)) {
+    for (const auto& model : discovered->models) {
+      merged.push_back(json::object{{"id", model.id}, {"object", "model"}, {"created", model.created}, {"owned_by", venice::PROVIDER_ID}});
+    }
+  }
   auto kp = kv::getKv(); auto database = co_await kp.wait(); std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
   auto data = codex_models_whitelist::filterWhitelistedModelList(merged, wl);
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModels() : json::array{};
   std::unordered_set<std::string> seen; for (const auto& row : data) seen.emplace(rt::getString(row, "id").value_or(""));
-  for (const auto& row : openrouter) if (!seen.contains(std::string(rt::getString(row, "id").value_or("")))) data.push_back(row);
+  for (const auto& row : openrouter) {
+    const auto id = rt::getString(row, "id").value_or("");
+    if (!venice::isVeniceModel(id) && !seen.contains(std::string(id))) data.push_back(row);
+  }
   co_return http::json(200, json::object{{"object", "list"}, {"data", data}}, rt::Headers{{"x-uos-upstream", snapshotUpstreamSource(snapshot)}});
 }
-rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot() {
+static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVenice) {
   openrouter_models::warmOpenRouterModels(); auto snapshot = co_await fullOrRuntimeSnapshot();
   std::optional<json::object> normalized; if (snapshot) if (const auto* rows = rt::getArray(*snapshot, "models"); rows && !rows->empty()) normalized = norm::normalizeModelList(json::value(*snapshot));
   rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>> m(provider::metered::fetchMeteredModels());
@@ -220,7 +265,8 @@ rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot() {
   rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>> s(provider::surplus::fetchSurplusModels(options));
   rt::Promise<Claude> c(cc::fetchClaudeCodeModels()); auto kp = kv::getKv(); auto database = co_await kp.wait();
   rt::Promise<std::optional<provider::claude_code_credentials::ClaudeCodeResolvedCredential>> credential(provider::claude_code_credentials::resolveClaudeCodeCredential(database));
-  auto all = co_await rt::all(m, s, c, credential).wait(); const auto& metered = std::get<0>(all); const auto& surplus = std::get<1>(all); const auto& claude = std::get<2>(all);
+  rt::Promise<Venice> v(enabledVeniceCatalog(includeVenice));
+  auto all = co_await rt::all(m, s, c, credential, v).wait(); const auto& metered = std::get<0>(all); const auto& surplus = std::get<1>(all); const auto& claude = std::get<2>(all);
   ModelMap models; const auto records = collectCodexSnapshotRecords(snapshot); json::array codexModels;
   if (normalized) if (const auto* rows = rt::getArray(*normalized, "data")) codexModels = *rows;
   for (const auto& model : codexModels) {
@@ -235,6 +281,22 @@ rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot() {
     addPublicModelCatalogEntry(models, model.id, {"claude_code", "anthropic", {"/v1/responses", "/v1/chat/completions"}}, model.created, sources);
   }
   const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); const auto openrouter = addOpenRouterCatalogEntries(models);
+  const auto& discovered = std::get<4>(all);
+  if (discovered) {
+    for (const auto& model : discovered->models) {
+      PublicModelCatalogEntry entry{
+        .id = model.id,
+        .providers = {veniceProvider},
+        .context_window_tokens = model.contextWindow,
+        .default_reasoning_effort = model.defaultReasoningEffort,
+        .context_source = model.contextWindow ? "provider_discovery" : "unknown",
+        .reasoning_source = model.reasoningEfforts.empty() ? "unknown" : "provider_discovery",
+      };
+      if (model.created > 0) entry.created = model.created;
+      if (!model.reasoningEfforts.empty()) entry.supported_reasoning_levels = model.reasoningEfforts;
+      models.set(model.id, std::move(entry));
+    }
+  }
   ModelCatalogSnapshot result; for (const auto& [id, row] : models) { static_cast<void>(id); result.models.push_back(row); }
   std::stable_sort(result.models.begin(), result.models.end(), [](const auto& a, const auto& b) { return rt::localeCompare(a.id, b.id) < 0; });
   const auto snapshotTime = snapshot ? rt::getNumber(*snapshot, "updated_at_ms") : std::nullopt;
@@ -245,16 +307,26 @@ rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot() {
   if (counts.gemini > 0) result.sources.set("gemini", credentialGatedCatalogSource(true, counts.gemini));
   result.sources.set("deepseek", credentialGatedCatalogSource(deepseek::index::readDeepSeekApiKey().has_value(), counts.deepseek)); result.sources.set("cerebras", credentialGatedCatalogSource(provider::cerebras::readCerebrasApiKey().has_value(), counts.cerebras)); result.sources.set("lithos", credentialGatedCatalogSource(provider::lithos::readLithosApiKey().has_value(), counts.lithos));
   auto orSource = credentialGatedCatalogSource(provider::openrouter::readOpenRouterApiKey().has_value(), openrouter); auto orSnapshot = openrouter_models::openRouterModelsSnapshot(); orSource.updated_at_ms = orSnapshot ? std::optional(orSnapshot->updated_at_ms) : std::nullopt; result.sources.set("openrouter", orSource);
+  if (includeVenice && venice::configured()) {
+    result.sources.set(std::string(venice::PROVIDER_ID), {
+      .status = catalogAvailabilityStatus(static_cast<bool>(discovered)),
+      .count = discovered ? static_cast<double>(discovered->models.size()) : 0,
+      .updated_at_ms = discovered ? std::optional(discovered->updatedAtMs) : std::nullopt,
+      .configured = true,
+    });
+  }
   co_return result;
 }
+rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot() { return buildModelCatalogSnapshot(true); }
 authority::contracts::Record<ModelCatalogSource> selectedCatalogSources(const authority::contracts::Record<ModelCatalogSource>& sources, const Selection& selection) {
   auto adjusted = sources; if (!selection || selection->provider_ids.empty()) return adjusted;
   for (auto id : sel::SELECTABLE_PROVIDER_IDS) if (!sel::isProviderEnabled(id, selection) && adjusted.has(id)) adjusted.set(std::string(id), {.status = "unavailable", .count = 0, .updated_at_ms = std::nullopt, .configured = false, .disabled = true});
   return adjusted;
 }
 rt::Task<rt::Response> handlePublicModelCatalog() {
-  rt::Promise<ModelCatalogSnapshot> c(buildModelCatalogSnapshot()); rt::Promise<Selection> s(sel::loadProviderSelectionCached()); auto all = co_await rt::all(c, s).wait();
-  const auto& catalog = std::get<0>(all); const auto& selection = std::get<1>(all); auto kp = kv::getKv(); auto database = co_await kp.wait();
+  const auto selection = co_await sel::loadProviderSelectionCached();
+  auto catalog = co_await buildModelCatalogSnapshot(sel::isProviderEnabled(venice::PROVIDER_ID, selection));
+  auto kp = kv::getKv(); auto database = co_await kp.wait();
   std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
   const auto selected = sel::filterCatalogEntriesByProviderSelection(catalog.models, selection); auto data = codex_models_whitelist::filterWhitelistedModelMap(selected, wl);
   std::stable_sort(data.begin(), data.end(), [](const auto& a, const auto& b) { return rt::localeCompare(a.id, b.id) < 0; });
@@ -267,17 +339,26 @@ rt::Task<rt::Response> handleModelCapabilities() {
   if (sel::isProviderEnabled("cerebras", selection)) for (auto id : provider::cerebras::CEREBRAS_MODELS) { auto row = norm::configuredCerebrasModelCapabilities(std::string(id)); if (row && !hasId(data, id)) data.push_back(*row); }
   auto m = sel::isProviderEnabled("openlux", selection) ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);
   auto s = sel::isProviderEnabled("surplus", selection) ? rt::Promise(provider::surplus::fetchSurplusModels()) : rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>>::resolve(std::nullopt);
-  rt::Promise<Claude> c(enabledClaudeCatalog(selection)); auto all = co_await rt::all(m, s, c).wait(); const auto& claude = std::get<2>(all); const std::vector<cc::ClaudeCodeModel> empty;
+  rt::Promise<Claude> c(enabledClaudeCatalog(selection));
+  rt::Promise<Venice> v(enabledVeniceCatalog(sel::isProviderEnabled(venice::PROVIDER_ID, selection)));
+  auto all = co_await rt::all(m, s, c, v).wait(); const auto& claude = std::get<2>(all); const std::vector<cc::ClaudeCodeModel> empty;
   std::unordered_set<std::string> seen; for (const auto& row : data) seen.emplace(rt::getString(row, "id").value_or(""));
   for (const auto& row : claudeCapabilities(claude ? claude->models : empty)) if (!seen.contains(std::string(rt::getString(row, "id").value_or("")))) data.push_back(row);
   for (const auto& row : discoveryRows(std::get<0>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "metered"));
   for (const auto& row : discoveryRows(std::get<1>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "surplus"));
   data = norm::withConfiguredGeminiCapabilities(data, sel::isProviderEnabled("gemini", selection));
   data = norm::withConfiguredDeepSeekCapabilities(data, sel::isProviderEnabled("deepseek", selection)); data = norm::withConfiguredLithosCapabilities(data, sel::isProviderEnabled("lithos", selection)); data = norm::withConfiguredDeepSeekWaterfallCapabilities(data, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection));
+  removeVeniceRows(data);
+  if (const auto& discovered = std::get<3>(all)) {
+    for (const auto& model : discovered->models) data.push_back(veniceCapabilities(model));
+  }
   auto kp = kv::getKv(); auto database = co_await kp.wait(); std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
   auto filtered = codex_models_whitelist::filterWhitelistedModelList(data, wl); seen.clear(); for (const auto& row : filtered) seen.emplace(rt::getString(row, "id").value_or(""));
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModelCapabilities() : json::array{};
-  for (const auto& row : openrouter) if (!seen.contains(std::string(rt::getString(row, "id").value_or("")))) filtered.push_back(row);
+  for (const auto& row : openrouter) {
+    const auto id = rt::getString(row, "id").value_or("");
+    if (!venice::isVeniceModel(id) && !seen.contains(std::string(id))) filtered.push_back(row);
+  }
   json::object result{{"object", "list"}, {"data", filtered}, {"upstream_provider", "codex_chatgpt"}, {"source", snapshot ? rt::getString(*snapshot, "source").value_or("stored_codex_models") : std::string_view("stored_codex_models")}, {"client_version", snapshot && rt::get(*snapshot, "client_version") ? *rt::get(*snapshot, "client_version") : json::value(nullptr)}, {"updated_at_ms", snapshot && rt::get(*snapshot, "updated_at_ms") ? *rt::get(*snapshot, "updated_at_ms") : json::value(nullptr)}};
   co_return http::json(200, result, rt::Headers{{"x-uos-upstream", snapshotUpstreamSource(snapshot)}});
 }

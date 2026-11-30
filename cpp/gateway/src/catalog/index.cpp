@@ -13,11 +13,14 @@
 #include "uos/provider/openrouter.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/provider/surplus.hpp"
+#include "uos/provider/venice.hpp"
+#include "uos/request_policy.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/console.hpp"
 #include "uos/rt/crypto.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/utils.hpp"
+#include <algorithm>
 #include <cstdint>
 #include <span>
 #include <tuple>
@@ -28,8 +31,10 @@ namespace {
   namespace whitelist = ::uos::models::codex_models_whitelist;
   namespace selection = provider::selection;
   namespace fetch = ::uos::models::codex_models_fetch;
+  namespace venice = provider::venice;
   using Selection = std::optional<selection::ProviderSelection>;
   using Claude = std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>;
+  using Venice = std::shared_ptr<const venice::ModelsSnapshot>;
   using Paid = std::tuple<std::optional<provider::metered::MeteredModelsSnapshot>, std::optional<provider::surplus::SurplusModelsSnapshot>>;
   using store::Catalog;
   std::string catalogBodyEtag(std::string_view body) {
@@ -41,6 +46,10 @@ namespace {
   rt::Task<Claude> enabledClaudeCatalog(Selection selected) {
     if (!selection::isProviderEnabled("claude_code", selected)) co_return std::nullopt;
     auto resultTask = provider::claude_code_models::fetchClaudeCodeModels(); auto result = co_await std::move(resultTask); co_return result;
+  }
+  rt::Task<Venice> enabledVeniceCatalog(bool enabled) {
+    if (!enabled || !venice::configured()) co_return nullptr;
+    co_return co_await venice::fetchTextModels();
   }
   rt::Task<Paid> enabledPaidCatalogSources(Selection selected, bool force = false) {
     const bool openlux = selection::isProviderEnabled("openlux", selected), surplus = selection::isProviderEnabled("surplus", selected);
@@ -59,7 +68,12 @@ namespace {
     json::array rows;
     if (const auto& m = std::get<0>(paid)) for (const auto& model : m->models) rows.push_back(json::value_from(model));
     if (const auto& s = std::get<1>(paid)) for (const auto& model : s->models) rows.push_back(json::value_from(model));
-    return models::uniqueResponsesModels(rows);
+    auto unique = models::uniqueResponsesModels(rows);
+    const auto first = std::remove_if(unique.begin(), unique.end(), [](const auto& row) {
+      return venice::isVeniceModel(rt::getString(row, "id").value_or(""));
+    });
+    unique.erase(first, unique.end());
+    return unique;
   }
   template <class Body>
   rt::Response bodyResponse(Body&& body, const rt::Request& req, rt::Headers headers, std::string etag) {
@@ -77,14 +91,22 @@ namespace {
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();
     auto wl = co_await whitelist::loadCodexModelsWhitelist(database);
     rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected));
-    auto catalogs = co_await rt::all(paidTask, claudeTask).wait();
+    rt::Promise<Venice> veniceTask(enabledVeniceCatalog(selection::isProviderEnabled(venice::PROVIDER_ID, selected)));
+    auto catalogs = co_await rt::all(paidTask, claudeTask, veniceTask).wait();
     const auto& paid = std::get<0>(catalogs); const auto& claude = std::get<1>(catalogs);
+    const auto& discovered = std::get<2>(catalogs);
     const auto now = rt::dateNow();
     if (const auto& m = std::get<0>(paid); m && now - m->updated_at_ms >= provider::metered::METERED_MODELS_CACHE_TTL_MS) rt::spawn(provider::metered::fetchMeteredModels(), rt::ignoreRejection);
     if (const auto& s = std::get<1>(paid); s && now - s->updated_at_ms >= provider::surplus::SURPLUS_MODELS_CACHE_TTL_MS) rt::spawn(provider::surplus::fetchSurplusModels(), rt::ignoreRejection);
     auto paidRows = paidModels(paid);
-    if ((!wl || wl->model_ids.empty()) && paidRows.empty() && (!claude || claude->models.empty()) && !gemini && !deepseek && !waterfall && !lithos && !cerebras && !openrouter && codex) {
-      co_return bodyResponse(catalog->body, req, headers, catalogBodyEtag(catalog->body));
+    if ((!wl || wl->model_ids.empty()) && paidRows.empty() && (!claude || claude->models.empty()) && !gemini && !deepseek && !waterfall && !lithos && !cerebras && !openrouter &&
+        codex && (!discovered || discovered->models.empty())) {
+      const auto& storedRows = catalog->parsed.at("models").as_array();
+      const bool reserved = std::any_of(storedRows.begin(), storedRows.end(), [](const auto& row) {
+        const auto id = request_policy::modelIdFromSnapshotRecord(row.as_object());
+        return id && venice::isVeniceModel(*id);
+      });
+      if (!reserved) co_return bodyResponse(catalog->body, req, headers, catalogBodyEtag(catalog->body));
     }
     json::value parsed(catalog->parsed);
     auto& rows = parsed.as_object().at("models").as_array();
@@ -106,6 +128,7 @@ namespace {
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
+    rows = models::withVeniceModels(std::move(rows), discovered);
     if (wl && !wl->model_ids.empty()) rows = whitelist::filterWhitelistedCatalogModels(rows, wl);
     auto body = rt::jsonStringify(parsed);
     auto etag = catalogBodyEtag(body);
@@ -114,8 +137,10 @@ namespace {
   rt::Task<std::optional<rt::Response>> meteredCatalogResponse(Selection selected) {
     ::uos::models::openrouter_models::warmOpenRouterModels();
     rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected, true)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected));
-    auto catalogs = co_await rt::all(paidTask, claudeTask).wait();
+    rt::Promise<Venice> veniceTask(enabledVeniceCatalog(selection::isProviderEnabled(venice::PROVIDER_ID, selected)));
+    auto catalogs = co_await rt::all(paidTask, claudeTask, veniceTask).wait();
     auto paid = paidModels(std::get<0>(catalogs)); const auto& claude = std::get<1>(catalogs);
+    const auto& discovered = std::get<2>(catalogs);
     const bool gemini = selection::isProviderEnabled("gemini", selected) && provider::gemini::geminiCliConfigured(), deepseek = selection::isProviderEnabled("deepseek", selected),
       lithos = selection::isProviderEnabled("lithos", selected), cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected);
     const std::vector<provider::claude_code_models::ClaudeCodeModel> empty;
@@ -127,7 +152,7 @@ namespace {
     if (lithos) append(models::lithosCodexModels());
     if (cerebras) append(models::cerebrasCodexModels());
     if (openrouter && provider::openrouter::readOpenRouterApiKey()) append(models::openRouterCodexModels());
-    if (paid.empty() && configured.empty()) co_return std::nullopt;
+    if (paid.empty() && configured.empty() && (!discovered || discovered->models.empty())) co_return std::nullopt;
     auto full = co_await fetch::loadFullCodexModelsSnapshot(); auto records = models::codexSnapshotRecords(full);
     auto rows = models::claudeCodeCodexModels(claude ? claude->models : empty);
     for (const auto& model : paid) rows.push_back(models::meteredCodexModelRecord(model.as_object(), records.get(rt::getString(model, "id").value_or(""))));
@@ -137,6 +162,7 @@ namespace {
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
+    rows = models::withVeniceModels(std::move(rows), discovered);
     json::array unique; rt::OrderedSet<std::string> seen;
     for (const auto& row : rows) { const auto id = std::string(rt::getString(row, "slug").value_or("")); if (!seen.has(id)) { seen.add(id); unique.push_back(row); } }
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();

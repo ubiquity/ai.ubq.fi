@@ -98,6 +98,8 @@ An entry with a source list replaces the file's own declaration. Use it for test
 declaration, for declarations that are stale or incomplete (say so in a `note:`), for environment a
 test needs, and for skips. Do not edit other porters' test files to change their headers.
 
+A source entry such as `src/foo.cpp: src/bar.cpp` adds required objects to every test that links that source. The resolver follows source entries transitively, deduplicates paths, and honors inherited exclusions. Each path must name an existing production source.
+
 ## The sweep: `tools/run-tests.sh`
 
 ```sh

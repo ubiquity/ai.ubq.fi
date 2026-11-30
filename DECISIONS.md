@@ -7,3 +7,7 @@ Each gateway process admits up to 512 active inference requests so a burst of 50
 ## 2026-11-26 — Gemini subscription models and tools
 
 The Antigravity subscription adapter advertises Gemini 4 Neon low, medium, high and xhigh tiers through the normal, public and exact-version Codex catalogs when the operator opt-in, CLI installation, sign-in state and provider selection are valid. Declared Codex tools use a bounded JSON tool-call prompt protocol, validate the returned tool name against the request, emit typed Responses and Chat Completions calls, and replay `function_call_output` in the follow-up prompt.
+
+## 2026-11-30 — Direct Venice routing
+
+The gateway reserves `venice/` for explicit requests to Venice's online text catalog. Models that require the separate Venice end-to-end encrypted transport are excluded from discovery and routing. The direct route uses `VENICE_API_KEY` from the launcher-selected environment, and Venice bills the associated account.

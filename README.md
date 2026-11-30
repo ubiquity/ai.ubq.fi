@@ -18,6 +18,26 @@ Run native build, test and packaging commands from the checkout root.
 cd "$(git rev-parse --show-toplevel)"
 ```
 
+## Venice
+
+Set the optional `VENICE_API_KEY` in the private environment file explicitly selected by the approved launcher. With systemd, point `EnvironmentFile=` at that file, which can be a Git-ignored `.env`. Include Venice in any active provider selection. [Runtime configuration](cpp/gateway/docs/RUNTIME.md#environment)
+
+Venice serves online text models from `https://api.venice.ai/api/v1` as `venice/<upstream-id>` on Chat Completions and Responses. The gateway excludes models that require Venice's separate end-to-end encrypted transport. Requests route directly to Venice and are billed to the configured account.
+
+Use the running gateway's base URL in `gateway_url` and a regular gateway bearer token in `gateway_bearer`.
+
+```sh
+curl --fail-with-body "$gateway_url/v1/chat/completions" \
+  --header "Authorization: Bearer $gateway_bearer" \
+  --header 'Content-Type: application/json' \
+  --data '{
+    "model": "venice/zai-org-glm-5-2",
+    "messages": [{"role": "user", "content": "Reply with a short greeting."}],
+    "max_completion_tokens": 32,
+    "reasoning_effort": "none"
+  }'
+```
+
 ## Output-token caps
 
 `max_completion_tokens` is the OpenAI Chat Completions cap. `max_output_tokens` is the OpenAI Responses cap. Both are positive-integer output caps. Do not swap these fields between endpoints.

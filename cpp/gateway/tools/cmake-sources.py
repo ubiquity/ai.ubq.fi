@@ -10,6 +10,8 @@ CUSTOM_MODULE_KEYS = {
     "cpp/gateway/src/admin/gemini_quota.cpp",
     "cpp/gateway/src/codex/auth_import.cpp",
     "cpp/gateway/src/provider/gemini.cpp",
+    "cpp/gateway/src/provider/venice.cpp",
+    "cpp/gateway/src/provider/venice_handlers.cpp",
 }
 
 

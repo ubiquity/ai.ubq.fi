@@ -26,11 +26,14 @@
 
 TEST("PA2 cluster headers: load-time constants are initialised") {
   namespace provider = uos::provider;
-  EXPECT_EQ(provider::presentation::PROVIDER_PRESENTATION.size(), std::size_t{10});
-  const auto* gemini = provider::presentation::PROVIDER_PRESENTATION.get(std::string("gemini"));
+  const auto& presentations = provider::presentation::PROVIDER_PRESENTATION;
+  const auto& roster = provider::selection::SELECTABLE_PROVIDER_IDS;
+  EXPECT_EQ(presentations.size(), roster.size());
+  for (const auto id : roster) ASSERT(presentations.has(id));
+  const auto* gemini = presentations.get(std::string("gemini"));
   ASSERT(gemini);
   EXPECT_EQ(gemini->label, "Gemini");
-  EXPECT(provider::presentation::PROVIDER_PRESENTATION.get(std::string("ubiquity"))->label == "Ubiquity");
+  EXPECT(presentations.get(std::string("ubiquity"))->label == "Ubiquity");
   EXPECT(provider::capacity_contract::SHA256_HEX.test(std::string(64, 'a')));
   EXPECT_EQ(provider::capacity::PROVIDER_CAPACITY_SNAPSHOT_RETENTION_MS, 604'800'000.0);
   EXPECT_EQ(provider::claude_code_quota::CLAUDE_CODE_QUOTA_KV_KEY.size(), std::size_t{2});

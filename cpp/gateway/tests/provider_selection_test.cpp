@@ -407,6 +407,7 @@ ASYNC_TEST("admin provider picker reports the roster, catalog counts, and the sa
   };
   const bool routerReady = uos::provider::openrouter::readOpenRouterApiKey().has_value(), gatewayReady = uos::deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
   rows.push_back(json::object{{"id", "openrouter"}, {"model_count", 0}, {"status", routerReady ? "available" : "unavailable"}, {"configured", routerReady}});
+  rows.push_back(json::object{{"id", "venice"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}});
   rows.push_back(json::object{{"id", std::string(presentation::GATEWAY_PROVIDER_ID)}, {"model_count", 0}, {"status", gatewayReady ? "available" : "unavailable"}, {"configured", gatewayReady}});
   json::array expected;
   for (const auto& row : rows) {

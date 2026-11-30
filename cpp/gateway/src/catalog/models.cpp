@@ -12,6 +12,7 @@
 #include "uos/provider/gemini.hpp"
 #include "uos/provider/lithos.hpp"
 #include "uos/provider/openrouter.hpp"
+#include "uos/provider/venice.hpp"
 #include "uos/recent_model_context.hpp"
 #include "uos/request_policy.hpp"
 #include "uos/runtime_config.hpp"
@@ -308,6 +309,30 @@ json::array openRouterCodexModels() {
   return result;
 }
 json::array withOpenRouterModels(json::array models) { return appendConfigured(std::move(models), openRouterCodexModels()); }
+json::array withVeniceModels(json::array models, const std::shared_ptr<const provider::venice::ModelsSnapshot>& snapshot) {
+  namespace venice = provider::venice;
+  const auto first = std::remove_if(models.begin(), models.end(), [](const auto& row) {
+    return venice::isVeniceModel(modelId(row));
+  });
+  models.erase(first, models.end());
+  if (!snapshot) return models;
+  for (const auto& model : snapshot->models) {
+    json::object row{
+      {"slug", model.id},
+      {"display_name", model.name.empty() ? model.id : model.name},
+      {"description", model.description},
+      {"owned_by", venice::PROVIDER_ID},
+      {"supported_endpoint_types", json::array{"openai-response", "openai-chat"}},
+      {"supported_reasoning_levels", reasoningLevels(model.reasoningEfforts, false)},
+    };
+    if (model.defaultReasoningEffort) row["default_reasoning_level"] = *model.defaultReasoningEffort;
+    if (model.contextWindow) row["context_window"] = *model.contextWindow;
+    if (model.maxOutputTokens) row["max_output_tokens"] = *model.maxOutputTokens;
+    shellDefaults(row, 1000);
+    models.push_back(std::move(row));
+  }
+  return models;
+}
 rt::OrderedSet<std::string> catalogModelIds(const json::array& models) {
   rt::OrderedSet<std::string> ids;
   for (const auto& model : models) if (utils::isRecord(model)) { const auto id = modelId(model, true); if (!id.empty()) ids.add(id); }
