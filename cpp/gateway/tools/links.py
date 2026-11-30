@@ -23,6 +23,7 @@ Every src/rt/*.cpp is linked by unit.sh itself and is never printed. Format of t
 everything else: docs/TESTING.md.
 """
 import argparse
+from collections import deque
 import glob
 import hashlib
 import os
@@ -99,7 +100,11 @@ class Entry:
         self.notes = []
 
 
-def read_registry(path=REGISTRY):
+def is_source_entry(path):
+    return path.startswith("src/")
+
+
+def read_registry(path=REGISTRY, check=True):
     entries = {}
     if not os.path.isfile(path):
         return entries
@@ -144,6 +149,12 @@ def read_registry(path=REGISTRY):
             entry.sources = []
             for word in words:
                 entry.sources += expand_token(word)
+        if is_source_entry(entry.test):
+            if not entry.sources or entry.env or entry.skip:
+                raise LinkError("%s:%d: source entry requires dependencies and cannot set env or skip" % (rel(path), entry.line))
+            for source in [entry.test] + entry.sources:
+                if not is_source_entry(source) or not source.endswith(".cpp") or (check and not exists(source)):
+                    raise LinkError("%s:%d: invalid source dependency %s" % (rel(path), entry.line, source))
     return entries
 
 
@@ -267,11 +278,17 @@ class Resolution:
         self.test = test
         self.origin = None
         self.sources = []
+        self.declared_sources = []
+        self.exclusions = []
         self.env = []
         self.skip = None
         self.notes = []
         self.error = None
         self.warnings = []
+
+
+def excluded(source, exclusions):
+    return any(source == path or source.endswith("/" + path) for path in exclusions)
 
 
 def resolve(test, registry, check=True, stack=()):
@@ -299,8 +316,9 @@ def resolve(test, registry, check=True, stack=()):
         elif declaration.inherit:
             other = normalize_test(declaration.inherit)
             inherited = resolve(other, registry, check, stack + (test,))
-            sources = [s for s in inherited.sources if not any(s == x or s.endswith("/" + x) for x in declaration.excludes)]
-            removed = [x for x in declaration.excludes if not any(s == x or s.endswith("/" + x) for s in inherited.sources)]
+            sources = inherited.declared_sources
+            result.exclusions = inherited.exclusions + declaration.excludes
+            removed = [x for x in declaration.excludes if not any(excluded(s, [x]) for s in inherited.sources)]
             if removed:
                 result.warnings.append("exclusions match nothing: %s" % " ".join(removed))
             result.origin = "header line %d: the sources of %s%s" % (
@@ -311,14 +329,19 @@ def resolve(test, registry, check=True, stack=()):
                                 % (test, declaration.line, declaration.incomplete))
             result.origin = "header line %d" % declaration.line
             sources = declaration.sources
+    result.declared_sources = [source for source in sources if source != test and not excluded(source, result.exclusions)]
+    pending = deque(result.declared_sources)
     seen = set()
-    for source in sources:
-        if source == test or source in seen or source.startswith("src/rt/"):
+    while pending:
+        source = pending.popleft()
+        if source in seen or source.startswith("src/rt/") or excluded(source, result.exclusions):
             continue
         seen.add(source)
         if source.endswith("_test.cpp"):
             result.warnings.append("lists another test file: %s" % source)
         result.sources.append(source)
+        if is_source_entry(source) and source in registry:
+            pending.extend(registry[source].sources)
     if check:
         missing = [s for s in result.sources if not exists(s)]
         if missing:
@@ -518,7 +541,7 @@ def main(argv):
         print("\n".join(all_tests()))
         return 0
     try:
-        registry = read_registry()
+        registry = read_registry(check=not args.no_exist_check)
     except LinkError as error:
         if args.shell:
             print("origin=''\nsources=()\nenv_assign=()\nskip=''\nwarnings=''\nerror=%s" % shlex.quote(str(error)))
@@ -539,7 +562,7 @@ def main(argv):
             except LinkError as error:
                 problems += 1
                 print("ERROR %s  %s" % (test, error))
-        stale = [t for t in registry if not exists(t)]
+        stale = [t for t in registry if not is_source_entry(t) and not exists(t)]
         for test in stale:
             print("STALE tests/LINKS.txt entry for a missing file: %s" % test)
         return 1 if problems else 0

@@ -214,7 +214,10 @@ TEST("presentation: tiers, the gateway row and the roster table match the TS lit
   EXPECT_JSON(tiers, expected.at("tiers"), "PROVIDER_TIERS");
   EXPECT_JSON(json::value_from(presentation::GATEWAY_PROVIDER_PRESENTATION), expected.at("gateway"), "GATEWAY_PROVIDER_PRESENTATION");
   json::object table;
-  for (const auto& [id, row] : presentation::PROVIDER_PRESENTATION) table[id] = json::value_from(row);
+  for (const auto& [id, row] : presentation::PROVIDER_PRESENTATION) {
+    // Venice was added in the native gateway after recording this TypeScript fixture.
+    if (id != "venice") table[id] = json::value_from(row);
+  }
   EXPECT_JSON(table, expected.at("table"), "PROVIDER_PRESENTATION");
   EXPECT_EQ(rt::jsonStringify(table), rt::jsonStringify(expected.at("table")));
   EXPECT_EQ(std::string(presentation::GATEWAY_PROVIDER_ID), std::string("ubiquity"));

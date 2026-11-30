@@ -145,6 +145,14 @@ namespace uos::provider::presentation {
        .endpoints = {"/v1/chat/completions", "/v1/responses"},
        .health_key = "lithos",
      }},
+    {"venice",
+     {
+       .label = "Venice",
+       .tier = "direct",
+       .detail = "Venice text models on Chat Completions and Responses, billed to the configured Venice API key.",
+       .endpoints = {"/v1/chat/completions", "/v1/responses"},
+       .health_key = "venice",
+     }},
     {"ubiquity", GATEWAY_PROVIDER_PRESENTATION},
   };
 

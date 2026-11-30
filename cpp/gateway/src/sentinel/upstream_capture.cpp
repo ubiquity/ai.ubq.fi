@@ -26,7 +26,7 @@ namespace uos::sentinel::upstream_capture {
 
     constexpr const auto& SAFE_RESPONSE_HEADER_NAME_SET = SENTINEL_UPSTREAM_SAFE_RESPONSE_HEADER_NAMES;
 
-    constexpr std::array<std::string_view, 7> PROVIDER_SET{"chatgpt_codex", "surplus", "metered", "cerebras", "deepseek", "lithos", "openrouter"};
+    constexpr std::array<std::string_view, 8> PROVIDER_SET{"chatgpt_codex", "surplus", "metered", "cerebras", "deepseek", "lithos", "openrouter", "venice"};
     constexpr std::array<std::string_view, 5> TERMINAL_SET{"pending", "fetch_error", "eof", "read_error", "cancelled"};
     constexpr std::array<std::string_view, 3> CONTENT_TYPE_SET{"text/event-stream", "application/json", "other"};
 

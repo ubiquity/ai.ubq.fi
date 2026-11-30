@@ -11,6 +11,8 @@
 #include "uos/provider/openrouter_handlers.hpp"
 #include "uos/provider/openrouter_request_controls.hpp"
 #include "uos/provider/selection.hpp"
+#include "uos/provider/venice.hpp"
+#include "uos/provider/venice_handlers.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/openai.hpp"
@@ -230,6 +232,12 @@ namespace {
     const auto* context = usageContext ? &*usageContext : nullptr;
     rt::Promise<Step<Envelope>> envelopePending(parseChatCompletionsEnvelope(req)); auto envelopeResult = co_await envelopePending.wait(); if (const auto* error = std::get_if<NotOk>(&envelopeResult)) co_return error->response; auto& envelope = std::get<Envelope>(envelopeResult);
     auto modelTask = resolveChatCompletionsModel(envelope.rawRecord, context); rt::Promise<Step<Model>> modelPending(std::move(modelTask)); const auto modelResult = co_await modelPending.wait(); if (const auto* error = std::get_if<NotOk>(&modelResult)) co_return error->response; const auto model = std::get<Model>(modelResult);
+    if (provider::venice::isVeniceModel(model.model)) {
+      const bool enabled = sel::isProviderEnabled(provider::venice::PROVIDER_ID, envelope.selection);
+      auto task = provider::venice::handleTextRequest(req, std::move(envelope.rawRecord), model.modelRaw,
+        provider::venice::Endpoint::chatCompletions, enabled, context);
+      co_return co_await std::move(task);
+    }
     if (provider::gemini::isGeminiModel(model.model) && provider::gemini::geminiOperatorOptIn() && sel::isProviderEnabled("gemini", envelope.selection)) {
       auto task = provider::gemini::handleGeminiChatCompletions(req, envelope.rawRecord, model.modelRaw, context);
       rt::Promise<rt::Response> pending(std::move(task));

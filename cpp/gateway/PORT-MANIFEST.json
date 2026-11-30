@@ -24,6 +24,22 @@
       "ported": true,
       "tests": ["tests/gemini_subscription_test.cpp"]
     },
+    "cpp/gateway/src/provider/venice.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/provider/venice.hpp",
+      "impl": "cpp/gateway/src/provider/venice.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/venice_serving_test.cpp"]
+    },
+    "cpp/gateway/src/provider/venice_handlers.cpp": {
+      "deps": ["cpp/gateway/src/provider/venice.cpp", "src/provider/health.ts", "src/provider/openrouter-streams.ts", "src/provider/stream-relay.ts", "src/responses-failover-stream.ts"],
+      "header": "cpp/gateway/include/uos/provider/venice_handlers.hpp",
+      "impl": "cpp/gateway/src/provider/venice_handlers.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/venice_serving_test.cpp"]
+    },
     "lib/jev_compaction/client.ts": {
       "deps": ["lib/jev_compaction/request.ts", "lib/jev_compaction/types.ts"],
       "header": "cpp/gateway/include/uos/lib/jev_compaction/client.hpp",
@@ -5699,8 +5715,8 @@
   },
   "summary": {
     "loc": 112949,
-    "modules": 323,
+    "modules": 325,
     "ported_loc": 112949,
-    "ported_modules": 323
+    "ported_modules": 325
   }
 }

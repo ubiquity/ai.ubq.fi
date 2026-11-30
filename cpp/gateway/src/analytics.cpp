@@ -59,7 +59,7 @@ namespace uos::analytics {
      * non-string) normalizes to the primary Codex provider, exactly as the
      * comparison chain it replaces did.
      */
-    constexpr std::array<std::string_view, 7> CATALOG_PROVIDERS{"cerebras", "deepseek", "lithos", "openrouter", "voyage", "surplus", "metered"};
+    constexpr std::array<std::string_view, 8> CATALOG_PROVIDERS{"cerebras", "deepseek", "lithos", "openrouter", "voyage", "surplus", "metered", "venice"};
 
     // `ApiKeyRequestLogRecord["provider"]`
     std::string requestLogProvider(const rt::KvValue& value) {
