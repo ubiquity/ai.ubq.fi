@@ -1,4 +1,5 @@
 #include "uos/admin/codex.hpp"
+#include "uos/admin/subscriptions.hpp"
 #include "uos/admin/api_keys.hpp"
 #include "uos/admin/callback_task.hpp"
 #include "uos/cache/prompt_analytics_read.hpp"
@@ -49,16 +50,6 @@ namespace {
   rt::Task<std::shared_ptr<rt::Kv>> databaseForRequest() { auto promise = kv::getKv(); auto result = co_await promise.wait(); co_return result; }
   json::value memberOrNull(const json::object& value, std::string_view key) { const auto* member = rt::get(value, key); return member && !member->is_null() ? *member : json::value(nullptr); }
   std::optional<json::object> storedSnapshot(const rt::KvValue& value) { auto raw = rt::storedJsonView(value); return raw.is_object() ? std::optional(raw.as_object()) : std::nullopt; }
-  rt::Task<json::array> codexSubscriptionRoster() {
-    json::array rows;
-    try {
-      const auto accounts = co_await ::uos::codex::experiment::getCodexCapacityAccounts();
-      std::vector<rt::Promise<std::string>> hashes; for (const auto& account : accounts) hashes.emplace_back(sel::codexSubscriptionHash(account.account_id));
-      auto resolved = co_await rt::all(std::move(hashes)).wait();
-      for (std::size_t i = 0; i < accounts.size(); ++i) rows.push_back(json::object{{"id", sel::codexSubscriptionSelectionId(resolved[i])}, {"label", provider::capacity::codexAccountLabel(accounts[i].slot, accounts[i].email)}, {"slot", accounts[i].slot}});
-    } catch (...) { rows.clear(); }
-    co_return rows;
-  }
   std::string tierLabel(const std::string& id) { for (const auto& tier : provider::presentation::PROVIDER_TIERS) if (tier.id == id) return std::string(tier.label); return id; }
 }
 std::optional<rt::Response> runtimeConfigErrorResponse(rt::Reason failure) {
@@ -255,8 +246,21 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
   rt::Promise<models::catalog::ModelCatalogSnapshot> c(dependencies.buildCatalog
     ? detail::invokeOwnedTask(std::move(dependencies.buildCatalog)) : models::catalog::buildModelCatalogSnapshot());
   rt::Promise<std::optional<sel::ProviderSelection>> s(sel::loadProviderSelection(database));
-  rt::Promise<json::array> r(codexSubscriptionRoster());
-  const auto all = co_await rt::all(c, s, r).wait(); const auto& catalog = std::get<0>(all); const auto& selection = std::get<1>(all); const auto& subscriptions = std::get<2>(all);
+  rt::Promise<std::vector<::uos::admin::subscriptions::ProviderState>> p(::uos::admin::subscriptions::loadProviderStates(database, rt::dateNow()));
+  const auto all = co_await rt::all(c, s, p).wait(); const auto& catalog = std::get<0>(all); auto selection = std::get<1>(all); const auto& subscriptionStates = std::get<2>(all);
+  if (selection) {
+    std::vector<std::string> ids = selection->provider_ids;
+    for (const auto& state : subscriptionStates) {
+      std::vector<std::string> live;
+      live.reserve(state.accounts.size());
+      for (const auto& account : state.accounts) live.push_back(account.account_hash);
+      ids = sel::pruneStaleSubscriptionSelectionIds(ids, subscription::providerId(state.provider), live);
+    }
+    if (ids != selection->provider_ids) {
+      selection = co_await sel::storeProviderSelection(database, std::move(ids));
+      if (!selection) co_return error(500, "Deno KV could not prune stale subscription selections", "server_error", true);
+    }
+  }
   rt::OrderedMap<std::string, double> counts; for (auto id : sel::SELECTABLE_PROVIDER_IDS) counts.set(std::string(id), 0);
   for (const auto& entry : catalog.models) for (const auto& p : entry.providers) if (auto* count = counts.get(p.id)) ++*count;
   json::array providers;
@@ -266,8 +270,10 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
     const auto* source = catalog.sources.get(id);
     const auto presentation = provider::presentation::providerPresentation(id);
     const std::optional<bool> credential = id == "openrouter" ? std::optional(provider::openrouter::readOpenRouterApiKey().has_value()) : std::nullopt;
-    json::object row{{"id", id}, {"label", presentation.label}, {"tier", presentation.tier}, {"tier_label", tierLabel(presentation.tier)}, {"detail", presentation.detail}, {"endpoints", json::value_from(presentation.endpoints)}, {"health_key", presentation.health_key}, {"model_count", *counts.get(id)}, {"status", credential ? (*credential ? "available" : "unavailable") : source ? source->status : "unavailable"}, {"configured", credential.value_or(source ? source->configured.value_or(source->status == "available") : false)}};
-    if (id == "codex") row["subscriptions"] = subscriptions;
+    json::array providerSubscriptions;
+    for (const auto& state : subscriptionStates)
+      if (subscription::providerId(state.provider) == id) providerSubscriptions = ::uos::admin::subscriptions::selectionRows(state);
+    json::object row{{"id", id}, {"label", presentation.label}, {"tier", presentation.tier}, {"tier_label", tierLabel(presentation.tier)}, {"detail", presentation.detail}, {"endpoints", json::value_from(presentation.endpoints)}, {"health_key", presentation.health_key}, {"model_count", *counts.get(id)}, {"status", credential ? (*credential ? "available" : "unavailable") : source ? source->status : "unavailable"}, {"configured", credential.value_or(source ? source->configured.value_or(source->status == "available") : false)}, {"subscriptions", std::move(providerSubscriptions)}};
     if (id == provider::gemini::GEMINI_PROVIDER_ID) {
       const bool configured = provider::gemini::geminiCliConfigured();
       const char* setupStatus = "disabled";
@@ -288,7 +294,7 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
     providers.push_back(row);
   }
   const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
-  providers.push_back(json::object{{"id", std::string(provider::presentation::GATEWAY_PROVIDER_ID)}, {"label", gateway.label}, {"tier", gateway.tier}, {"tier_label", tierLabel(gateway.tier)}, {"detail", gateway.detail}, {"endpoints", json::value_from(gateway.endpoints)}, {"health_key", gateway.health_key}, {"model_count", *counts.get(std::string(provider::presentation::GATEWAY_PROVIDER_ID))}, {"status", ready ? "available" : "unavailable"}, {"configured", ready}});
+  providers.push_back(json::object{{"id", std::string(provider::presentation::GATEWAY_PROVIDER_ID)}, {"label", gateway.label}, {"tier", gateway.tier}, {"tier_label", tierLabel(gateway.tier)}, {"detail", gateway.detail}, {"endpoints", json::value_from(gateway.endpoints)}, {"health_key", gateway.health_key}, {"model_count", *counts.get(std::string(provider::presentation::GATEWAY_PROVIDER_ID))}, {"status", ready ? "available" : "unavailable"}, {"configured", ready}, {"subscriptions", json::array{}}});
   json::array tiers; for (const auto& tier : provider::presentation::PROVIDER_TIERS) tiers.push_back(json::object{{"id", std::string(tier.id)}, {"label", std::string(tier.label)}});
   co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"providers", providers}, {"tiers", tiers}, {"selection", json::object{{"provider_ids", selection ? json::value_from(selection->provider_ids) : json::value(json::array{})}, {"updated_at_ms", selection ? selection->updated_at_ms : 0}}}, {"filter_active", sel::providerSelectionIsActive(selection)}}}}, rt::Headers{{"Cache-Control", "no-store"}});
 }

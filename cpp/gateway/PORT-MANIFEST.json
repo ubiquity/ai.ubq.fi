@@ -5751,12 +5751,20 @@
       "loc": 77,
       "ported": true,
       "tests": ["tests/worker-boundary.test.ts"]
+    },
+    "cpp/gateway/src/admin/subscriptions.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/admin/subscriptions.hpp",
+      "impl": "cpp/gateway/src/admin/subscriptions.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/admin_subscriptions_test.cpp"]
     }
   },
   "summary": {
     "loc": 112949,
-    "modules": 328,
+    "modules": 331,
     "ported_loc": 112949,
-    "ported_modules": 328
+    "ported_modules": 331
   }
 }

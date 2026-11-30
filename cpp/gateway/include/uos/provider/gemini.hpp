@@ -160,6 +160,12 @@ namespace uos::provider::gemini {
 
   /** One `v1internal:{method}` call with the current credential; refreshes transparently. */
   rt::Task<rt::Response> geminiCall(std::string_view method, json::object body, const rt::AbortSignal& signal);
+
+  /**
+   * Force-refresh one pooled account through the existing OAuth/lease path.
+   * Returns true only when a newly persisted credential was observed.
+   */
+  rt::Task<bool> refreshGeminiSubscriptionAccount(std::string account_hash, rt::AbortSignal signal);
   rt::Task<GeminiTurn> geminiGenerate(const json::object& request, GeminiTurnOptions options, GeminiRunner runner = {});
   void setGeminiRunnerForTest(GeminiRunner runner);
 
