@@ -47,7 +47,6 @@ namespace uos::provider::gemini {
     namespace tel = openai_telemetry;
     namespace payload = deepseek::responses_payload;
     constexpr std::size_t MAX_STREAM_BYTES = 24 * 1024 * 1024;
-    constexpr std::size_t MAX_ERROR_BYTES = 64 * 1024;
     constexpr std::size_t MAX_SCHEMA_DEPTH = 24;
     constexpr double GEMINI_TOKEN_REFRESH_TIMEOUT_MS = 30'000;
     const rt::Regex BEARER_SAFE(R"xyz(^[A-Za-z0-9._~+/=-]+$)xyz", "");
