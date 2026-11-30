@@ -129,23 +129,49 @@ namespace uos::admin::subscriptions {
       co_return states;
     }
 
-    rt::Task<void> pruneSelection(std::shared_ptr<rt::Kv> database, std::vector<ProviderState> states) {
-      const std::optional<sel::ProviderSelection> selection = co_await sel::loadProviderSelection(database);
-      if (!selection) co_return;
-      std::vector<std::string> ids = selection->provider_ids;
+    rt::Task<std::vector<std::string>> pruneSelection(std::shared_ptr<rt::Kv> database,
+                                                      const std::optional<sel::ProviderSelection>& selection,
+                                                      const std::vector<ProviderState>& states) {
+      if (!selection) co_return std::vector<std::string>{};
+      const std::vector<std::string>& stored_ids = selection->provider_ids;
+      std::vector<std::string> ids = stored_ids;
       for (const ProviderState& state : states) {
         std::vector<std::string> live;
         live.reserve(state.accounts.size());
         for (const sub::AccountView& account : state.accounts) live.push_back(account.account_hash);
         ids = sel::pruneStaleSubscriptionSelectionIds(ids, sub::providerId(state.provider), live);
       }
-      if (ids == selection->provider_ids) co_return;
+      if (ids == stored_ids) co_return std::vector<std::string>{};
+      if (ids.empty()) {
+        // Removal adapters prune their own provider ids before this handler resumes.
+        // Restore the pre-delete list if that side effect already emptied the store;
+        // an empty selection means "all providers", so pruning to empty must never
+        // widen routing. The returned ids let the UI offer an explicit removal.
+        const std::optional<sel::ProviderSelection> current = co_await sel::loadProviderSelection(database);
+        if (!current || current->provider_ids.empty()) {
+          const std::optional<sel::ProviderSelection> restored = co_await sel::storeProviderSelection(database, stored_ids);
+          if (!restored) throw rt::JsError("Provider selection could not be preserved.");
+        }
+        co_return stored_ids;
+      }
       const std::optional<sel::ProviderSelection> stored = co_await sel::storeProviderSelection(database, std::move(ids));
       if (!stored) throw rt::JsError("Provider selection could not be pruned.");
+      co_return std::vector<std::string>{};
     }
 
-    json::value successWithAccount(const sub::AccountView& account) {
-      return json::object{{"ok", true}, {"account", account.toJson()}};
+    json::object providerJson(const ProviderState& state) {
+      json::array accounts;
+      accounts.reserve(state.accounts.size());
+      for (const sub::AccountView& account : state.accounts) accounts.push_back(account.toJson());
+      return json::object{
+        {"accounts", std::move(accounts)},
+        {"active_account_hash", state.active_account_hash ? json::value(*state.active_account_hash) : json::value(nullptr)},
+        {"generation", rt::makeNumber(static_cast<double>(state.generation))},
+      };
+    }
+
+    json::value successWithProvider(const sub::AccountView& account, const ProviderState& state) {
+      return json::object{{"ok", true}, {"account", account.toJson()}, {"provider", providerJson(state)}};
     }
 
     json::value successAdd(const sub::AccountView& account, std::size_t account_count) {
@@ -196,14 +222,6 @@ namespace uos::admin::subscriptions {
     std::optional<std::string> responseAccountId(const ParsedResponse& response) {
       if (!response.body.is_object()) return std::nullopt;
       return stringValue(rt::get(response.body, "account_id"));
-    }
-
-    rt::Task<std::optional<sub::AccountView>> accountAfterMutation(std::shared_ptr<rt::Kv> database, sub::SubscriptionProvider provider,
-                                                                  std::string account_id, double now_ms) {
-      const ProviderState state = co_await loadProviderState(database, provider, now_ms);
-      const sub::AccountView* view = findView(state.accounts, account_id);
-      if (!view) co_return std::nullopt;
-      co_return *view;
     }
 
     rt::Task<rt::Response> addCodex(rt::Request req, std::shared_ptr<rt::Kv> database, double now_ms) {
@@ -302,16 +320,7 @@ namespace uos::admin::subscriptions {
       const double now = rt::dateNow();
       const std::vector<ProviderState> states = co_await loadProviderStates(database, now);
       json::object providers;
-      for (const ProviderState& state : states) {
-        json::array accounts;
-        accounts.reserve(state.accounts.size());
-        for (const sub::AccountView& account : state.accounts) accounts.push_back(account.toJson());
-        providers[providerLabel(state.provider)] = json::object{
-          {"accounts", std::move(accounts)},
-          {"active_account_hash", state.active_account_hash ? json::value(*state.active_account_hash) : json::value(nullptr)},
-          {"generation", rt::makeNumber(static_cast<double>(state.generation))},
-        };
-      }
+      for (const ProviderState& state : states) providers[providerLabel(state.provider)] = providerJson(state);
       co_return http::json(200, json::object{{"providers", std::move(providers)}, {"generated_at_ms", rt::makeNumber(now)}}, noStore());
     } catch (...) {
       co_return failure(503, "subscription_store_unavailable");
@@ -348,6 +357,7 @@ namespace uos::admin::subscriptions {
       const ProviderState before = co_await loadProviderState(database, *provider, now);
       const sub::AccountView* target = findView(before.accounts, account_id);
       if (!target) co_return failure(404, "unknown_account");
+      const std::optional<sel::ProviderSelection> selectionBefore = co_await sel::loadProviderSelection(database);
       bool removed = false;
       switch (*provider) {
         case sub::SubscriptionProvider::codex:
@@ -362,10 +372,13 @@ namespace uos::admin::subscriptions {
       }
       if (!removed) co_return failure(404, "unknown_account");
       const std::vector<ProviderState> states = co_await reloadStates(database, now);
-      co_await pruneSelection(database, states);
+      const std::vector<std::string> staleSelectionIds = co_await pruneSelection(database, selectionBefore, states);
       const auto updated = std::find_if(states.begin(), states.end(), [provider](const ProviderState& state) { return state.provider == *provider; });
       const std::size_t count = updated == states.end() ? 0 : updated->accounts.size();
-      co_return http::json(200, json::object{{"ok", true}, {"removed", std::string(account_id)}, {"account_count", rt::makeNumber(static_cast<double>(count))}},
+      co_return http::json(200, json::object{{"ok", true},
+                                            {"removed", std::string(account_id)},
+                                            {"account_count", rt::makeNumber(static_cast<double>(count))},
+                                            {"stale_selection_ids", json::value_from(staleSelectionIds)}},
                            noStore());
     } catch (const ::uos::codex::auth::CodexError& error) {
       co_return failure(error.status, error.code);
@@ -394,9 +407,10 @@ namespace uos::admin::subscriptions {
           break;
       }
       if (!activated) co_return failure(409, "account_activation_failed");
-      const std::optional<sub::AccountView> account = co_await accountAfterMutation(database, *provider, target->account_id, now);
+      const ProviderState state = co_await loadProviderState(database, *provider, now);
+      const sub::AccountView* account = findView(state.accounts, target->account_id);
       if (!account) co_return failure(404, "unknown_account");
-      co_return http::json(200, successWithAccount(*account), noStore());
+      co_return http::json(200, successWithProvider(*account, state), noStore());
     } catch (const ::uos::codex::auth::CodexError& error) {
       co_return failure(error.status, error.code);
     } catch (...) {
@@ -434,9 +448,10 @@ namespace uos::admin::subscriptions {
         }
         if (!changed) co_return failure(409, "account_state_changed");
       }
-      const std::optional<sub::AccountView> account = co_await accountAfterMutation(database, *provider, target->account_id, now);
+      const ProviderState state = co_await loadProviderState(database, *provider, now);
+      const sub::AccountView* account = findView(state.accounts, target->account_id);
       if (!account) co_return failure(404, "unknown_account");
-      co_return http::json(200, successWithAccount(*account), noStore());
+      co_return http::json(200, successWithProvider(*account, state), noStore());
     } catch (const ::uos::codex::auth::CodexError& error) {
       co_return failure(error.status, error.code);
     } catch (...) {

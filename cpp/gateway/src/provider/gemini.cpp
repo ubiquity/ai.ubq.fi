@@ -50,10 +50,8 @@ namespace uos::provider::gemini {
     namespace tel = openai_telemetry;
     namespace payload = deepseek::responses_payload;
     constexpr std::size_t MAX_STREAM_BYTES = 24 * 1024 * 1024;
-    constexpr std::size_t MAX_ERROR_BYTES = 64 * 1024;
     constexpr std::size_t MAX_SCHEMA_DEPTH = 24;
     constexpr double GEMINI_TOKEN_REFRESH_TIMEOUT_MS = 30'000;
-    const rt::Regex BEARER_SAFE(R"xyz(^[A-Za-z0-9._~+/=-]+$)xyz", "");
 
     struct GeminiError : rt::JsError {
       int status_code;
@@ -141,7 +139,6 @@ namespace uos::provider::gemini {
 
     json::array declarationsFor(const json::object& rawRecord) {
       json::array declarations;
-      json::object builtins;
       const auto add = [&declarations](json::object declaration) {
         if (declaration.empty()) return;
         const std::string name = std::string(*rt::getString(declaration, "name"));
@@ -226,7 +223,10 @@ namespace uos::provider::gemini {
 
       void flush() {
         if (!pending || pending->second.empty()) return;
-        contents.push_back(json::object{{"role", pending->first}, {"parts", std::move(pending->second)}});
+        json::array parts;
+        parts.reserve(pending->second.size());
+        for (auto& part : pending->second) parts.push_back(std::move(part));
+        contents.push_back(json::object{{"role", pending->first}, {"parts", std::move(parts)}});
         pending.reset();
       }
       void part(const std::string& role, json::object value) {
@@ -921,9 +921,7 @@ namespace uos::provider::gemini {
     const auto output = nonnegativeNumber(rt::get(usage, "candidatesTokenCount"));
     const auto total = nonnegativeNumber(rt::get(usage, "totalTokenCount"));
     const auto cached = nonnegativeNumber(rt::get(usage, "cachedContentTokenCount"));
-    const auto reasoning = nonnegativeNumber(rt::get(usage, "thoughtsTokenCount"));
     if (!input || !output) return std::nullopt;
-    static_cast<void>(reasoning);
     tel::UsageTokens result{
       .inputTokens = input,
       .cachedInputTokens = cached,

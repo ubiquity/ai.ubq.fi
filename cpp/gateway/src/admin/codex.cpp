@@ -248,21 +248,29 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
   rt::Promise<std::optional<sel::ProviderSelection>> s(sel::loadProviderSelection(database));
   rt::Promise<std::vector<::uos::admin::subscriptions::ProviderState>> p(::uos::admin::subscriptions::loadProviderStates(database, rt::dateNow()));
   const auto all = co_await rt::all(c, s, p).wait(); const auto& catalog = std::get<0>(all); auto selection = std::get<1>(all); const auto& subscriptionStates = std::get<2>(all);
+  std::vector<std::string> staleSelectionIds;
   if (selection) {
-    std::vector<std::string> ids = selection->provider_ids;
+    const std::vector<std::string> storedIds = selection->provider_ids;
+    std::vector<std::string> ids = storedIds;
     for (const auto& state : subscriptionStates) {
       std::vector<std::string> live;
       live.reserve(state.accounts.size());
       for (const auto& account : state.accounts) live.push_back(account.account_hash);
       ids = sel::pruneStaleSubscriptionSelectionIds(ids, subscription::providerId(state.provider), live);
     }
-    if (ids != selection->provider_ids) {
-      selection = co_await sel::storeProviderSelection(database, std::move(ids));
-      if (!selection) co_return error(500, "Deno KV could not prune stale subscription selections", "server_error", true);
+    if (ids != storedIds) {
+      if (ids.empty()) {
+        // An empty selection enables every provider. Keep the stale ids so a
+        // side-effect prune cannot widen routing; the console offers explicit removal.
+        staleSelectionIds = storedIds;
+      } else {
+        selection = co_await sel::storeProviderSelection(database, std::move(ids));
+        if (!selection) co_return error(500, "Deno KV could not prune stale subscription selections", "server_error", true);
+      }
     }
   }
   rt::OrderedMap<std::string, double> counts; for (auto id : sel::SELECTABLE_PROVIDER_IDS) counts.set(std::string(id), 0);
-  for (const auto& entry : catalog.models) for (const auto& p : entry.providers) if (auto* count = counts.get(p.id)) ++*count;
+  for (const auto& entry : catalog.models) for (const auto& providerRow : entry.providers) if (auto* count = counts.get(providerRow.id)) ++*count;
   json::array providers;
   for (auto idView : sel::SELECTABLE_PROVIDER_IDS) {
     const std::string id(idView);
@@ -296,7 +304,7 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
   const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
   providers.push_back(json::object{{"id", std::string(provider::presentation::GATEWAY_PROVIDER_ID)}, {"label", gateway.label}, {"tier", gateway.tier}, {"tier_label", tierLabel(gateway.tier)}, {"detail", gateway.detail}, {"endpoints", json::value_from(gateway.endpoints)}, {"health_key", gateway.health_key}, {"model_count", *counts.get(std::string(provider::presentation::GATEWAY_PROVIDER_ID))}, {"status", ready ? "available" : "unavailable"}, {"configured", ready}, {"subscriptions", json::array{}}});
   json::array tiers; for (const auto& tier : provider::presentation::PROVIDER_TIERS) tiers.push_back(json::object{{"id", std::string(tier.id)}, {"label", std::string(tier.label)}});
-  co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"providers", providers}, {"tiers", tiers}, {"selection", json::object{{"provider_ids", selection ? json::value_from(selection->provider_ids) : json::value(json::array{})}, {"updated_at_ms", selection ? selection->updated_at_ms : 0}}}, {"filter_active", sel::providerSelectionIsActive(selection)}}}}, rt::Headers{{"Cache-Control", "no-store"}});
+  co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"providers", providers}, {"tiers", tiers}, {"selection", json::object{{"provider_ids", selection ? json::value_from(selection->provider_ids) : json::value(json::array{})}, {"updated_at_ms", selection ? selection->updated_at_ms : 0}}}, {"stale_selection_ids", json::value_from(staleSelectionIds)}, {"filter_active", sel::providerSelectionIsActive(selection)}}}}, rt::Headers{{"Cache-Control", "no-store"}});
 }
 rt::Task<rt::Response> handleAdminProviderSelectionSet(rt::Request req) {
   auto database = co_await databaseForRequest(); if (!database) co_return error(500, "Deno KV is not available; cannot store the provider selection", "server_error", true);

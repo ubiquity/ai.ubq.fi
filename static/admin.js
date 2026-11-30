@@ -3835,22 +3835,23 @@ const removeSubscriptionAccountLocal = (providerId, account) => {
   latestSubscriptions.generated_at_ms = Date.now();
 };
 
-const applySubscriptionEnabledResponse = (providerId, account) => {
-  applySubscriptionAccountResponse(providerId, account);
-  if (!account || account.disabled !== true || account.active !== true) return;
-  const provider = subscriptionProviderData(providerId);
-  if (!provider || !Array.isArray(provider.accounts)) return;
-  const current = provider.accounts.find((entry) => entry?.account_id === account.account_id);
-  if (current) {
-    current.active = false;
-    if (current.state === "active") current.state = "disabled";
+const applySubscriptionProviderResponse = (providerId, provider) => {
+  if (!provider || typeof provider !== "object" || !Array.isArray(provider.accounts)) return;
+  if (!latestSubscriptions || typeof latestSubscriptions !== "object") {
+    latestSubscriptions = { providers: {}, generated_at_ms: Date.now() };
   }
-  const promoted = provider.accounts.find((entry) => entry?.account_id !== account.account_id && entry?.disabled !== true) ?? null;
-  provider.active_account_hash = promoted?.account_hash ?? null;
-  for (const entry of provider.accounts) {
-    entry.active = promoted !== null && entry.account_id === promoted.account_id;
-    if (entry.active && entry.state === "standby") entry.state = "active";
+  if (!latestSubscriptions.providers || typeof latestSubscriptions.providers !== "object") {
+    latestSubscriptions.providers = {};
   }
+  latestSubscriptions.providers[providerId] = {
+    ...provider,
+    accounts: provider.accounts.map((account) => (account && typeof account === "object" ? { ...account } : account)),
+    active_account_hash:
+      typeof provider.active_account_hash === "string" ? provider.active_account_hash : null,
+    generation:
+      typeof provider.generation === "number" && Number.isFinite(provider.generation) ? provider.generation : 0,
+  };
+  latestSubscriptions.generated_at_ms = Date.now();
 };
 
 const subscriptionOperationPath = (providerId, accountId = "", suffix = "") =>
@@ -4180,7 +4181,7 @@ const subscriptionAccountRow = (providerId, account, accounts) => {
   routeInput.dataset.subscriptionRoute = account.selection_id;
   const inherited = providerSelection.has(providerId);
   routeInput.checked = inherited || providerSelection.has(account.selection_id);
-  routeInput.disabled = subscriptionBusy.has(`${providerId}:routing`);
+  routeInput.disabled = providerSelectionLoadedAt === 0 || subscriptionBusy.has(`${providerId}:routing`);
   routeInput.setAttribute("aria-label", `Route to ${subscriptionAccountLabel(providerId, account)}`);
   route.append(routeLabel, routeInput);
   if (inherited) {
@@ -4271,6 +4272,59 @@ const subscriptionStaleRow = (providerId, selectionId) => {
   return row;
 };
 
+const subscriptionFormProviderId = (form) =>
+  form.dataset.subscriptionAddForm || form.dataset.subscriptionEditForm || "";
+
+const subscriptionFormFieldKey = (providerId, control) => {
+  const field = control.name || control.dataset.fieldKey || "";
+  return field ? `${providerId}\u0000${field}` : "";
+};
+
+/** Preserve an open add/edit form while a background render replaces its DOM. */
+const captureSubscriptionFormDrafts = () => {
+  const drafts = new Map();
+  if (!subscriptionManagement) return drafts;
+  for (const details of subscriptionManagement.querySelectorAll("details[open]")) {
+    const form = details.querySelector("form[data-subscription-add-form], form[data-subscription-edit-form]");
+    if (!(form instanceof HTMLFormElement)) continue;
+    const providerId = subscriptionFormProviderId(form);
+    if (!providerId) continue;
+    for (const control of form.querySelectorAll("input, select, textarea")) {
+      if (!(control instanceof HTMLInputElement || control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement))
+        continue;
+      if (control instanceof HTMLInputElement && control.type === "file") continue;
+      const key = subscriptionFormFieldKey(providerId, control);
+      if (!key) continue;
+      drafts.set(key, {
+        value: control.value,
+        checked: control instanceof HTMLInputElement ? control.checked : undefined,
+      });
+    }
+  }
+  return drafts;
+};
+
+const restoreSubscriptionFormDrafts = (drafts) => {
+  if (!subscriptionManagement || drafts.size === 0) return;
+  for (const form of subscriptionManagement.querySelectorAll(
+    "form[data-subscription-add-form], form[data-subscription-edit-form]"
+  )) {
+    if (!(form instanceof HTMLFormElement)) continue;
+    const providerId = subscriptionFormProviderId(form);
+    if (!providerId) continue;
+    for (const control of form.querySelectorAll("input, select, textarea")) {
+      if (!(control instanceof HTMLInputElement || control instanceof HTMLSelectElement || control instanceof HTMLTextAreaElement))
+        continue;
+      if (control instanceof HTMLInputElement && control.type === "file") continue;
+      const key = subscriptionFormFieldKey(providerId, control);
+      const draft = key ? drafts.get(key) : null;
+      if (!draft) continue;
+      control.value = draft.value;
+      if (control instanceof HTMLInputElement && typeof draft.checked === "boolean") control.checked = draft.checked;
+    }
+  }
+};
+
 const renderSubscriptionManagement = () => {
   if (!subscriptionManagement) return;
   const openAdd = new Set(
@@ -4281,6 +4335,7 @@ const renderSubscriptionManagement = () => {
   for (const providerId of openAdd) subscriptionAddOpen.add(providerId);
   const accessOpen = subscriptionManagement.querySelector("details[data-subscription-access-policy]")?.open === true;
   if (claudeAccessDirty || accessOpen) claudeAccessOpen = true;
+  const formDrafts = captureSubscriptionFormDrafts();
   subscriptionManagement.replaceChildren();
   if (!latestSubscriptions) {
     const empty = document.createElement("p");
@@ -4349,6 +4404,7 @@ const renderSubscriptionManagement = () => {
     if (meta.id === "claude_code") section.append(claudeAccessPolicy());
     subscriptionManagement.append(section);
   }
+  restoreSubscriptionFormDrafts(formDrafts);
 };
 
 const saveClaudeAccessPolicy = async () => {
@@ -4495,7 +4551,7 @@ subscriptionManagement.addEventListener("click", (event) => {
       suffix: "/activate",
       busyKey: `${providerId}:${accountId}:activate`,
       success: "Active account selected.",
-      onApplied: (payload) => applySubscriptionAccountResponse(providerId, payload?.account),
+      onApplied: (payload) => applySubscriptionProviderResponse(providerId, payload?.provider),
     });
     return;
   }
@@ -4508,7 +4564,7 @@ subscriptionManagement.addEventListener("click", (event) => {
       busyKey: `${providerId}:${accountId}:enabled`,
       body: { disabled },
       success: disabled ? "Account disabled." : "Account enabled.",
-      onApplied: (payload) => applySubscriptionEnabledResponse(providerId, payload?.account),
+      onApplied: (payload) => applySubscriptionProviderResponse(providerId, payload?.provider),
     });
     return;
   }
@@ -4521,7 +4577,14 @@ subscriptionManagement.addEventListener("click", (event) => {
       method: "DELETE",
       busyKey: `${providerId}:${accountId}:remove`,
       success: "Account removed.",
-      onApplied: () => removeSubscriptionAccountLocal(providerId, account),
+      onApplied: (payload) => {
+        removeSubscriptionAccountLocal(providerId, account);
+        for (const selectionId of Array.isArray(payload?.stale_selection_ids) ? payload.stale_selection_ids : []) {
+          if (typeof selectionId !== "string" || !selectionId) continue;
+          providerSelection.add(selectionId);
+          providersSavedSelection.add(selectionId);
+        }
+      },
     });
     return;
   }
@@ -4594,6 +4657,10 @@ subscriptionManagement.addEventListener("submit", (event) => {
     onApplied: (payload) => {
       applySubscriptionAccountResponse(providerId, payload?.account);
       form.reset();
+      const details = Array.from(subscriptionManagement?.querySelectorAll("details[data-subscription-add]") ?? []).find(
+        (entry) => entry.dataset.subscriptionAdd === providerId
+      );
+      if (details) details.open = false;
       subscriptionAddOpen.delete(providerId);
     },
   }).finally(() => {
@@ -10705,9 +10772,19 @@ const renderProviderTierFilters = () => {
 /** One configured subscription, merged from the provider roster and the unified account view. */
 const providersSubscriptionsFor = (entry) => {
   const providerId = typeof entry?.id === "string" ? entry.id : "";
+  const provider = subscriptionProviderData(providerId);
+  const unifiedLoaded = provider !== null && typeof provider === "object" && Array.isArray(provider.accounts);
+  const liveIds = unifiedLoaded
+    ? new Set(
+        provider.accounts
+          .filter((account) => account && typeof account === "object" && typeof account.selection_id === "string")
+          .map((account) => account.selection_id)
+      )
+    : null;
   const records = new Map();
   for (const subscription of Array.isArray(entry?.subscriptions) ? entry.subscriptions : []) {
     if (typeof subscription?.id !== "string" || !subscription.id) continue;
+    if (liveIds && !liveIds.has(subscription.id)) continue;
     records.set(subscription.id, { ...subscription });
   }
   for (const account of subscriptionAccounts(providerId)) {

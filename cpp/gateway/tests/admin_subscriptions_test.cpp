@@ -347,12 +347,32 @@ ASYNC_TEST("Codex subscription admin add, activate, disable and delete preserve 
   EXPECT_EQ(activated.status(), 200);
   AWAIT(activatedBody, activated.json());
   expectAccount(*rt::get(activatedBody, "account"), "codex", "acct-b", "Codex account 2", "active", true, true);
+  const auto* activatedProvider = rt::getObject(activatedBody, "provider");
+  ASSERT(activatedProvider != nullptr);
+  const auto* activatedProviderAccounts = rt::getArray(*activatedProvider, "accounts");
+  ASSERT(activatedProviderAccounts != nullptr);
+  ASSERT_EQ(activatedProviderAccounts->size(), std::size_t(2));
+  EXPECT_EQ(rt::getString(*activatedProvider, "active_account_hash"), std::optional<std::string_view>(secondHash));
+  EXPECT(rt::isNumber(*rt::get(*activatedProvider, "generation")));
 
   AWAIT(disabled, admin::handleAdminSubscriptionsEnabled(jsonRequest("POST", "/admin/subscriptions/codex/accounts/acct-b/enabled",
                                                                      json::object{{"disabled", true}}), "codex", "acct-b"));
   EXPECT_EQ(disabled.status(), 200);
   AWAIT(disabledBody, disabled.json());
   expectAccount(*rt::get(disabledBody, "account"), "codex", "acct-b", "Codex account 2", "disabled", false, false);
+  const auto* disabledProvider = rt::getObject(disabledBody, "provider");
+  ASSERT(disabledProvider != nullptr);
+  const auto* disabledProviderAccounts = rt::getArray(*disabledProvider, "accounts");
+  ASSERT(disabledProviderAccounts != nullptr);
+  ASSERT_EQ(disabledProviderAccounts->size(), std::size_t(2));
+  EXPECT_EQ(rt::getString(*disabledProvider, "active_account_hash"), std::optional<std::string_view>(firstHash));
+  EXPECT(rt::isNumber(*rt::get(*disabledProvider, "generation")));
+  const json::value* disabledAccount = nullptr;
+  for (const json::value& entry : *disabledProviderAccounts)
+    if (rt::getString(entry, "account_id") == std::optional<std::string_view>("acct-b")) disabledAccount = &entry;
+  ASSERT(disabledAccount != nullptr);
+  EXPECT_EQ(rt::getBool(*disabledAccount, "disabled"), std::optional<bool>(true));
+  EXPECT_EQ(rt::getBool(*disabledAccount, "active"), std::optional<bool>(false));
 
   AWAIT(promotedResponse, admin::handleAdminSubscriptions());
   AWAIT(promotedBody, promotedResponse.json());
@@ -388,6 +408,35 @@ ASYNC_TEST("Codex subscription admin add, activate, disable and delete preserve 
   const auto* emptyState = providerState(emptyBody, "codex");
   ASSERT(emptyState != nullptr);
   EXPECT(rt::get(*emptyState, "active_account_hash") && rt::get(*emptyState, "active_account_hash")->is_null());
+}
+
+ASYNC_TEST("subscription admin delete preserves a prune-to-empty selection and reports stale ids") {
+  Fixture fixture;
+  const rt::GlobalFetchOverride fetch(codexModelsFetch());
+  AWAIT(added, admin::handleAdminSubscriptionsAdd(
+                 jsonRequest("POST", "/admin/subscriptions/codex/accounts", codexAuthBody("acct-only")), "codex"));
+  ASSERT_EQ(added.status(), 200);
+  AWAIT(addedBody, added.json());
+  const std::string selectionId = textField(*rt::get(addedBody, "account"), "selection_id");
+  AWAIT(stored, sel::storeProviderSelection(fixture.kv, {selectionId}));
+  ASSERT(stored.has_value());
+
+  AWAIT(removed, admin::handleAdminSubscriptionsDelete("codex", selectionId));
+  EXPECT_EQ(removed.status(), 200);
+  AWAIT(removedBody, removed.json());
+  const auto* stale = rt::getArray(removedBody, "stale_selection_ids");
+  ASSERT(stale != nullptr);
+  ASSERT_EQ(stale->size(), std::size_t(1));
+  EXPECT_EQ(rt::getString((*stale)[0]), std::optional<std::string_view>(selectionId));
+  AWAIT(reloaded, sel::loadProviderSelection(fixture.kv));
+  ASSERT(reloaded.has_value());
+  EXPECT_EQ(reloaded->provider_ids, (std::vector<std::string>{selectionId}));
+
+  AWAIT(empty, admin::handleAdminSubscriptions());
+  AWAIT(emptyBody, empty.json());
+  const auto* accounts = providerAccounts(emptyBody, "codex");
+  ASSERT(accounts != nullptr);
+  EXPECT(accounts->empty());
 }
 
 ASYNC_TEST("Claude Code and Gemini subscription admin add routes hot-swap accounts") {
@@ -494,6 +543,35 @@ ASYNC_TEST("provider selection GET prunes stale provider subscription ids and li
   EXPECT_EQ(saved.status(), 200);
   AWAIT(savedBody, saved.json());
   EXPECT_EQ(rt::getArray(savedBody, "provider_ids")->size(), std::size_t(3));
+}
+
+ASYNC_TEST("provider selection GET preserves a prune-to-empty selection and reports stale ids") {
+  Fixture fixture;
+  const std::string staleClaude = sel::subscriptionSelectionId("claude_code", std::string(64, 'e'));
+  AWAIT(stored, sel::storeProviderSelection(fixture.kv, {staleClaude}));
+  ASSERT(stored.has_value());
+
+  codex_admin::CatalogDependencies dependencies;
+  dependencies.buildCatalog = [] { return rt::fulfilledTask(selectionCatalog()); };
+  AWAIT(response, codex_admin::handleAdminProviderSelectionGet(dependencies));
+  EXPECT_EQ(response.status(), 200);
+  AWAIT(body, response.json());
+  const json::value& data = body.at("data");
+  const auto* selection = rt::getObject(data, "selection");
+  ASSERT(selection != nullptr);
+  const auto* ids = rt::getArray(*selection, "provider_ids");
+  ASSERT(ids != nullptr);
+  ASSERT_EQ(ids->size(), std::size_t(1));
+  EXPECT_EQ(rt::getString((*ids)[0]), std::optional<std::string_view>(staleClaude));
+  const auto* stale = rt::getArray(data, "stale_selection_ids");
+  ASSERT(stale != nullptr);
+  ASSERT_EQ(stale->size(), std::size_t(1));
+  EXPECT_EQ(rt::getString((*stale)[0]), std::optional<std::string_view>(staleClaude));
+  EXPECT_EQ(rt::getBool(data, "filter_active"), std::optional<bool>(true));
+
+  AWAIT(reloaded, sel::loadProviderSelection(fixture.kv));
+  ASSERT(reloaded.has_value());
+  EXPECT_EQ(reloaded->provider_ids, (std::vector<std::string>{staleClaude}));
 }
 
 ASYNC_TEST("subscription admin routes require authentication and return typed 404s") {
