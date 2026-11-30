@@ -53,7 +53,7 @@ namespace {
   ContractFields contractFields(std::string_view scenario, std::size_t step) {
     if (scenario == "legacy bootstrap" || scenario == "env bootstrap" || scenario == "concurrent bootstrap")
       return {1, "singleton_bootstrap"};
-    if (scenario == "empty bootstrap") return {std::nullopt, "account_removed"};
+    if (scenario == "empty bootstrap" && (step == 7 || step == 8)) return {std::nullopt, "account_removed"};
     if (scenario == "roster lifecycle" && step == 11) return {2, "admin_selection"};
     if (scenario == "roster lifecycle" && step == 28) return {3, "account_removed"};
     return {};

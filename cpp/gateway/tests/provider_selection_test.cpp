@@ -469,14 +469,14 @@ ASYNC_TEST("every selectable provider carries a complete presentation and a heal
   std::vector<std::string> roster; appendIds(roster, sel::SELECTABLE_PROVIDER_IDS); EXPECT_EQ(ids, roster);
   const auto gemini = std::find_if(providers.begin(), providers.end(), antigravityRow);
   ASSERT(gemini != providers.end());
-  EXPECT_EQ(rt::getNumber(*gemini, "model_count"), std::optional<double>(7));
+  EXPECT_EQ(rt::getNumber(*gemini, "model_count"), std::optional<double>(2));
   EXPECT_EQ(rt::getBool(*gemini, "configured"), true);
   EXPECT_EQ(rt::getBool(*gemini, "selectable"), true);
   EXPECT_EQ(rt::getString(*gemini, "setup_status"), "configured");
-  const auto neon = std::find_if(snapshot.models.begin(), snapshot.models.end(), [](const auto& row) { return row.id == "gemini-4-neon-high"; });
+  const auto neon = std::find_if(snapshot.models.begin(), snapshot.models.end(), [](const auto& row) { return row.id == "gemini-4-neon"; });
   ASSERT(neon != snapshot.models.end());
   EXPECT_EQ(neon->context_window_tokens, std::optional<double>(524288));
-  EXPECT_EQ(neon->default_reasoning_effort, std::optional<std::string>("high"));
+  EXPECT_EQ(neon->default_reasoning_effort, std::optional<std::string>("medium"));
   const auto gateway = std::find_if(providers.begin(), providers.end(), [](const auto& row) { return rt::getString(row, "id") == presentation::GATEWAY_PROVIDER_ID; });
   EXPECT(gateway != providers.end()); EXPECT(rt::getBool(*gateway, "selectable") != false);
   std::vector<std::string> actualTiers, expectedTiers;

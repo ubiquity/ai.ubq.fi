@@ -230,9 +230,20 @@ ASYNC_TEST("admin provider selection set validates input and reports storage out
   AWAIT(stored, a::handleAdminProviderSelectionSet(post("/admin/provider-selection", json::object{{"provider_ids", json::array{"surplus", " deepseek "}}}))); EXPECT_EQ(stored.status(), 200); AWAIT(body, stored.json()); EXPECT(rt::deepEqual(body.at("provider_ids"), json::array{"surplus", "deepseek"}));
   auto failing = std::make_shared<FaultKv>(h::kvStub()); failing->failSet = true; uos::kv::setKvForTest(failing); AWAIT(failed, a::handleAdminProviderSelectionSet(post("/admin/provider-selection", json::object{{"provider_ids", json::array{"surplus"}}}))); EXPECT_EQ(failed.status(), 500); uos::kv::setKvForTest(nullptr); AWAIT(absent, a::handleAdminProviderSelectionSet(post("/admin/provider-selection", json::object{{"provider_ids", json::array{"surplus"}}}))); EXPECT_EQ(absent.status(), 500);
 }
-ASYNC_TEST("admin codex auth rejects a third account in a full auth pool") {
-  Fixture fixture; const rt::GlobalFetchOverride fetch(constantFetch(upstreamCatalog())); const std::vector<std::string> accounts{"acct-a", "acct-b", "acct-c"}; for (std::size_t i = 0; i < accounts.size(); ++i) { AWAIT(response, a::handleAdminCodexAuth(authRequest(accounts[i]))); EXPECT_EQ(response.status(), i < 2 ? 200 : 409); if (i == 2) { AWAIT(body, payloadOf(response)); EXPECT_EQ(rt::getString(body, "code"), "codex_auth_pool_full"); } }
-  const auto* pool = h::kvStore.get(h::keyToString(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY)); ASSERT(pool); EXPECT_EQ(pool->toJson().at("accounts").as_array().size(), 2u);
+ASYNC_TEST("admin codex auth appends accounts to the pool cap and rejects overflow") {
+  Fixture fixture; const rt::GlobalFetchOverride fetch(constantFetch(upstreamCatalog()));
+  const auto limit = static_cast<int>(uos::codex::auth::CODEX_AUTH_POOL_MAX_ACCOUNTS);
+  for (int i = 0; i < limit; ++i) {
+    AWAIT(response, a::handleAdminCodexAuth(authRequest("acct-" + std::to_string(i))));
+    EXPECT_EQ(response.status(), 200);
+  }
+  const auto* pool = h::kvStore.get(h::keyToString(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY)); ASSERT(pool);
+  EXPECT_EQ(pool->toJson().at("accounts").as_array().size(), static_cast<std::size_t>(limit));
+  AWAIT(overflow, a::handleAdminCodexAuth(authRequest("acct-overflow")));
+  EXPECT_EQ(overflow.status(), 409);
+  AWAIT(body, payloadOf(overflow)); EXPECT_EQ(rt::getString(body, "code"), "codex_auth_pool_full");
+  pool = h::kvStore.get(h::keyToString(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY)); ASSERT(pool);
+  EXPECT_EQ(pool->toJson().at("accounts").as_array().size(), static_cast<std::size_t>(limit));
 }
 ASYNC_TEST("admin codex auth reports a KV pool commit that never settles") {
   Fixture fixture; h::setAtomicCommitsToFail(3); const rt::GlobalFetchOverride fetch(constantFetch(upstreamCatalog())); AWAIT(response, a::handleAdminCodexAuth(authRequest())); EXPECT_EQ(response.status(), 500); AWAIT(body, payloadOf(response)); EXPECT_EQ(rt::getString(body, "message"), "Deno KV could not persist Codex auth and models"); EXPECT(!has(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY));

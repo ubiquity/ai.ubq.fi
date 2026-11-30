@@ -253,9 +253,9 @@ ASYNC_TEST("experiment differential: capacity accounts and session start") {
       // valid capacity roster even though the A/B experiment still requires two.
       json::object three{{"name", name}};
       three["accounts"] = json::array{
-        json::object{{"slot", rt::makeNumber(1)}, {"account_id", a.account_id}, {"access_token", a.access_token}, {"email", "a@example.com"}},
-        json::object{{"slot", rt::makeNumber(2)}, {"account_id", b.account_id}, {"access_token", b.access_token}, {"email", "b@example.com"}},
-        json::object{{"slot", rt::makeNumber(3)}, {"account_id", c.account_id}, {"access_token", c.access_token}, {"email", nullptr}}};
+        json::object{{"slot", rt::makeNumber(1.0)}, {"account_id", a.account_id}, {"access_token", a.access_token}, {"email", "a@example.com"}},
+        json::object{{"slot", rt::makeNumber(2.0)}, {"account_id", b.account_id}, {"access_token", b.access_token}, {"email", "b@example.com"}},
+        json::object{{"slot", rt::makeNumber(3.0)}, {"account_id", c.account_id}, {"access_token", c.access_token}, {"email", nullptr}}};
       expected = json::value(std::move(three));
     }
     EXPECT(same(expected, actual, "capacityAccounts " + name));
