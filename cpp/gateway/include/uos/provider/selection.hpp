@@ -10,6 +10,7 @@
 #include "uos/rt/async.hpp"
 #include "uos/rt/kv.hpp"
 #include "uos/rt/prelude.hpp"
+#include "uos/subscription/types.hpp"
 
 #include <array>
 #include <cstddef>
@@ -47,16 +48,19 @@ namespace uos::provider::selection {
   using SelectableProviderId = std::string;
 
   /**
-   * One configured Codex subscription, addressed by the opaque hash of its
-   * account id. A selection may therefore narrow the Codex tier to a subset of
-   * the configured accounts the same way it narrows the whole waterfall:
-   * `codex` alone means every configured subscription, `codex:<hash>` entries
-   * mean exactly those, and neither means the Codex tier is switched off.
+   * One configured subscription account, addressed by the opaque hash of its
+   * account id. A selection may narrow any subscription tier to a subset of its
+   * configured accounts: `codex`, `claude_code` or `gemini` alone means every
+   * configured account of that provider; `<provider>:<hash>` entries mean exactly
+   * those; and neither means the tier is switched off.
    */
-  // `` `codex:${string}` ``
-  using CodexSubscriptionId = std::string;
+  // `` `<provider>:${string}` ``
+  using SubscriptionSelectionId = std::string;
 
-  // `SelectableProviderId | CodexSubscriptionId`
+  // Backwards-compatible spelling for the Codex-only caller.
+  using CodexSubscriptionId = SubscriptionSelectionId;
+
+  // `SelectableProviderId | SubscriptionSelectionId`
   using ProviderSelectionId = std::string;
 
   struct ProviderSelection {
@@ -74,7 +78,18 @@ namespace uos::provider::selection {
    */
   rt::Task<std::string> codexSubscriptionHash(std::string accountId);
 
+  /** `<provider>:<account-hash>` for any supported subscription provider. */
+  SubscriptionSelectionId subscriptionSelectionId(std::string_view provider, std::string_view accountIdHash);
   CodexSubscriptionId codexSubscriptionSelectionId(std::string_view accountIdHash);
+
+  /** Split a valid subscription selection id into `{ provider, hash }`. */
+  std::optional<std::pair<std::string, std::string>> parseSubscriptionSelectionId(std::string_view id);
+
+  // `(value: unknown): value is SubscriptionSelectionId`
+  bool isSubscriptionSelectionId(const json::value& value);
+  bool isSubscriptionSelectionId(const json::value* value);
+  bool isSubscriptionSelectionId(std::string_view value);
+  bool isSubscriptionSelectionIdForProvider(std::string_view value, std::string_view provider);
 
   // `(value: unknown): value is CodexSubscriptionId`
   bool isCodexSubscriptionSelectionId(const json::value& value);
@@ -83,9 +98,17 @@ namespace uos::provider::selection {
 
   /** The account hash inside a subscription id, or `null` for any other id. */
   // std::nullopt is null.
+  std::optional<std::string> subscriptionHashFromSelectionId(std::string_view value, std::string_view provider);
   std::optional<std::string> codexSubscriptionHashFromSelectionId(const json::value& value);
   std::optional<std::string> codexSubscriptionHashFromSelectionId(const json::value* value);
   std::optional<std::string> codexSubscriptionHashFromSelectionId(std::string_view value);
+
+  /**
+   * Remove stale `<provider>:<hash>` entries while preserving every other
+   * provider id, umbrella and subscription id. A `<provider>` umbrella is kept.
+   */
+  std::vector<std::string> pruneStaleSubscriptionSelectionIds(const std::vector<std::string>& selectedIds, std::string_view provider,
+                                                              const std::vector<std::string>& liveHashes);
 
   /** Every id the operator API may store: a roster provider or one subscription. */
   bool isProviderSelectionId(const json::value& value);
@@ -101,9 +124,10 @@ namespace uos::provider::selection {
 
   /**
    * Canonical form of a submitted selection: known provider ids in roster order,
-   * then subscription ids in hash order, de-duplicated. The `codex` umbrella
-   * means every configured subscription, so it absorbs any subscription id
-   * submitted alongside it and storage can never hold an ambiguous pair.
+   * then subscription ids in provider roster and hash order, de-duplicated. Each
+   * provider umbrella means every configured subscription of that provider, so it
+   * absorbs any subscription id of the same provider and storage can never hold
+   * an ambiguous pair.
    */
   // `rawIds: readonly unknown[]`
   std::vector<ProviderSelectionId> normalizeSelectedProviderIds(const json::array& rawIds);
@@ -136,8 +160,9 @@ namespace uos::provider::selection {
    * eligible. That matches the model whitelist contract and keeps an accidental
    * (or stale) empty selection from disabling inference.
    *
-   * `codex` is enabled by its own id or by any single selected subscription, so
-   * narrowing the tier to one account never reads as switching the tier off.
+   * A subscription provider is enabled by its own id or by any single selected
+   * account id, so narrowing the tier to one account never reads as switching
+   * the tier off.
    */
   // `provider: SelectableProviderId`
   bool isProviderEnabled(std::string_view provider, const std::optional<ProviderSelection>& selection);
@@ -165,6 +190,13 @@ namespace uos::provider::selection {
   };
   using CodexAccountEligibility = std::variant<CodexAccountEligibilityAll, CodexAccountEligibilityNone, CodexAccountEligibilityOnly>;
 
+  // Provider-neutral spellings; the underlying variant stays Codex-compatible.
+  using SubscriptionAccountEligibility = CodexAccountEligibility;
+  using SubscriptionAccountEligibilityAll = CodexAccountEligibilityAll;
+  using SubscriptionAccountEligibilityNone = CodexAccountEligibilityNone;
+  using SubscriptionAccountEligibilityOnly = CodexAccountEligibilityOnly;
+
+  SubscriptionAccountEligibility subscriptionAccountEligibility(const std::optional<ProviderSelection>& selection, std::string_view provider);
   CodexAccountEligibility codexAccountEligibility(const std::optional<ProviderSelection>& selection);
 
   bool isCodexSubscriptionEnabled(const std::string& accountIdHash, const std::optional<ProviderSelection>& selection);

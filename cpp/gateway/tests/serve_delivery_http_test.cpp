@@ -362,19 +362,25 @@ ASYNC_TEST("provider read failure persists client failure evidence once and pres
   ASSERT(memory);
   expectProcessMemory(*memory);
   normalized.as_object()["memory"] = nullptr;
+  EXPECT_EQ(rt::getString(normalized, "git_sha"), config::runtimeGitSha());
+  EXPECT_EQ(rt::getString(normalized, "deno_revision"), config::runtimeDeploymentId());
+  normalized.as_object()["git_sha"] = "unknown";
+  normalized.as_object()["deno_revision"] = "unknown";
   const auto expectedLog = rt::jsonParse(R"GOLDEN({"request_id":"provider-read-failure","route":"responses","status":200,"provider":"gateway","latency_ms":0,"admission_wait_ms":null,"admission_stage":null,"first_provider_dispatch_ms":null,"first_provider_headers_ms":null,"first_codex_dispatch_ms":null,"first_codex_headers_ms":null,"first_upstream_sse_event_ms":null,"first_semantic_commitment_ms":null,"stream_terminal_ms":null,"downstream_drain_ms":null,"delivery_outcome":"interrupted","model":null,"reasoning":null,"output_token_allowance":null,"rate_limit_wait_ms":null,"rate_limit_failover_model":null,"provider_request_id":null,"input_tokens":null,"cached_input_tokens":null,"cache_write_input_tokens":null,"output_tokens":null,"total_tokens":null,"usage_observed":false,"usage_telemetry_status":"missing","prompt_cache_key_present":false,"prompt_cache_mode":"unspecified","explicit_breakpoint_count":0,"account_slot":null,"account_cohort_id":null,"active_generation":null,"active_transition_reason":null,"fallback_reason":null,"semantic_output_observed":null,"upstream_event_kinds":[],"in_stream_retries":0,"upstream_failure_events":[],"stream":true,"stream_terminal_type":"error","failure_kind":"gateway_stream_read_error","response_created_observed":false,"synthetic_terminal_type":null,"attempted_providers":[],"removed_provider_trigger_class":null,"removed_provider_circuit_transition":null,"removed_provider_selected_model":null,"removed_provider_task_type":null,"removed_provider_latency_ms":null,"removed_provider_terminal_status":null,"removed_provider_semantic_commitment":null,"memory":null,"git_sha":"unknown","deno_revision":"unknown","router_revision":null})GOLDEN");
   EXPECT_EQ(rt::jsonStringify(normalized), rt::jsonStringify(expectedLog));
   EXPECT_EQ(rt::getString(events[0], "failure_kind"), std::optional<std::string>("gateway_stream_read_error"));
   EXPECT_EQ(rt::getString(events[0], "delivery_outcome"), std::optional<std::string>("interrupted"));
 }
 
-ASYNC_TEST("cancelled downstream drops capture ownership and preserves completed semantic settlement") {
+ASYNC_TEST("cancelled downstream retains a request-only payload and preserves completed semantic settlement") {
   fixture::Isolation isolation;
   rt::console::Capture logs({rt::console::Method::info});
   const auto capture = fixture::acceptedInput();
   const auto pending = rt::withResolvers<void>();
   int cancelled = 0;
   int persisted = 0;
+  int diagnostics = 0;
+  const auto original = *capture.body;
   std::vector<std::string> settlements;
   rt::UnderlyingSource<rt::ByteChunk> source;
   source.start = [](auto controller) { controller.enqueue(rt::encodeUtf8("data: ready\n\n")); };
@@ -389,6 +395,14 @@ ASYNC_TEST("cancelled downstream drops capture ownership and preserves completed
     sentinel::replay_observation::SentinelReplayPersistResult result = sentinel::replay_observation::SentinelReplayPersistResultDisabled{.reason = "kv_unavailable"};
     return rt::Promise<sentinel::replay_observation::SentinelReplayPersistResult>::resolve(result);
   };
+  options.persistFailedRequestPayload = [&](auto snapshot, auto, auto client, bool interrupted) {
+    ++diagnostics;
+    EXPECT(interrupted);
+    EXPECT_EQ(*snapshot.body, original);
+    EXPECT(!snapshot.upstream && !snapshot.upstreamRecorder && !client.terminal_body_base64);
+    return rt::Promise<sentinel::replay_observation::SentinelReplayPersistResult>::resolve(
+      sentinel::replay_observation::SentinelReplayPersistResultDisabled{.reason = "kv_unavailable"});
+  };
   auto wrapped = terminal::withTerminalRequestLog(response, options);
   auto output = co_await wrapped.wait();
   auto reader = output.body()->getReader();
@@ -400,11 +414,68 @@ ASYNC_TEST("cancelled downstream drops capture ownership and preserves completed
   co_await rt::sleep(1);
   EXPECT_EQ(cancelled, 1);
   EXPECT_EQ(persisted, 0);
+  EXPECT_EQ(diagnostics, 1);
   EXPECT_EQ(settlements, std::vector<std::string>{"completed"});
   EXPECT(fixture::zeroed(capture.body));
   const auto events = fixture::terminalPayloads(logs);
   ASSERT(events.size() == 1);
   EXPECT_EQ(rt::getString(events[0], "delivery_outcome"), std::optional<std::string>("interrupted"));
+}
+
+ASYNC_TEST("buffered upstream success retains bytes only if downstream delivery fails") {
+  fixture::Isolation isolation;
+  for (const bool interrupted : {false, true}) {
+    const auto capture = fixture::acceptedInput();
+    const auto original = *capture.body;
+    const auto delivery = rt::withResolvers<void>();
+    const auto recorded = rt::withResolvers<void>();
+    int diagnostics = 0;
+    int settlements = 0;
+    int adminRows = 0;
+    std::shared_ptr<rt::Bytes> persistedBytes;
+    auto options = fixture::terminalOptions("buffered-delivery");
+    options.sentinelReplayInput = capture;
+    options.deliveryCompleted = delivery.promise;
+    options.onTerminal = [&](auto outcome, auto) {
+      ++settlements;
+      EXPECT_EQ(outcome, "completed");
+      return rt::Promise<void>::resolve();
+    };
+    options.persistFailedRequestPayload = [&](auto snapshot, auto observation, auto client, bool deliveryFailed) {
+      ++diagnostics;
+      EXPECT(deliveryFailed);
+      EXPECT(observation.completed && client.completed);
+      EXPECT_EQ(*snapshot.body, original);
+      EXPECT(!snapshot.upstream && !client.terminal_body_base64);
+      persistedBytes = snapshot.body;
+      return rt::Promise<sentinel::replay_observation::SentinelReplayPersistResult>::resolve(
+        sentinel::replay_observation::SentinelReplayPersistResultDisabled{.reason = "kv_unavailable"});
+    };
+    options.recordAdminError = [&](auto row) {
+      if (row.failure_kind) {
+        ++adminRows;
+        EXPECT_EQ(row.status, 200);
+        EXPECT_EQ(row.failure_kind, std::optional<std::string>("downstream_delivery_interrupted"));
+      }
+      recorded.resolve();
+      return rt::Promise<void>::resolve();
+    };
+    auto wrapped = terminal::withTerminalRequestLog(
+      openai_telemetry::setResponseCompletionTelemetry(fixture::jsonResponse("{}"), true), options);
+    auto response = co_await wrapped.wait();
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(*capture.body, original);
+    EXPECT_EQ(diagnostics, 0);
+    if (interrupted) delivery.reject(rt::makeReason(rt::JsError("fixture delivery interrupted")));
+    else delivery.resolve();
+    co_await recorded.promise.wait();
+    co_await rt::microtask();
+    EXPECT_EQ(settlements, 1);
+    EXPECT_EQ(diagnostics, interrupted ? 1 : 0);
+    EXPECT_EQ(adminRows, interrupted ? 1 : 0);
+    EXPECT(fixture::zeroed(capture.body));
+    if (interrupted) EXPECT(fixture::zeroed(persistedBytes));
+  }
 }
 
 ASYNC_TEST("accounting retries three times and a redacted failure never replaces the buffered response") {

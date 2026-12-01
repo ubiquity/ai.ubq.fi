@@ -386,6 +386,11 @@ namespace {
       snapshots["three"] = snapshot(poolWith({a, json::value_from(authB), third}, rt::makeNumber(NOW)));
       snapshots["notRecord"] = snapshot(json::value("pool"));
       out["poolSnapshot"] = json::value(std::move(snapshots));
+      // DECISIONS.md 2026-11-30 multi-subscription pools: the frozen vector
+      // predates standardized N-account pools and records a null third-account
+      // snapshot. Three complete, unique accounts now parse.
+      json::object expectedThree{{"accounts", json::array{a, json::value_from(authB), third}}, {"updated_at_ms", rt::makeNumber(NOW)}};
+      expected.at("poolSnapshot").as_object()["three"] = json::value(std::move(expectedThree));
     }
     {
       routing_state::CodexRouteSelectionEligible eligible;

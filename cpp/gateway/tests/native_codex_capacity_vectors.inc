@@ -3931,7 +3931,8 @@ static const char* const kCodexResults[][2] = {
   {"percent9", "74234e98afe7498f"},
   {"percent10", "74234e98afe7498f"},
   {"percent11", "6b51d431df5d7f14"},
-  {"store0", "7351f5a4dcd71f3f"},
+  // DECISIONS.md 2026-11-30 multi-subscription pools: slot 2 is a valid account.
+  {"store0", "c01ae711c33d9eae"},
   {"store1", "4f53cda18c2baa0c"},
   {"store2", "4f53cda18c2baa0c"},
   {"store3", "4f53cda18c2baa0c"},

@@ -184,16 +184,56 @@ namespace uos::admin::gemini_quota {
     rt::Task<Snapshot> refreshNow(std::string directory, GeminiQuotaOptions options, double nowMs) {
       const rt::AbortSignal deadline = rt::AbortSignal::timeout(GEMINI_QUOTA_REFRESH_DEADLINE_MS);
       const rt::AbortSignal signal = options.signal ? rt::AbortSignal::any({*options.signal, deadline}) : deadline;
-      provider::gemini::GeminiCliOptions command{
-        .model = "gemini-3.8-flash-low", .prompt = "/usage", .signal = signal, .mode = "", .disableSlashCommands = false, .streamJson = false};
-      auto task = provider::gemini::runGeminiCli(command, options.runner);
-      auto turn = co_await std::move(task);
-      auto snapshot = projectUsageCommand(turn.rawResult, nowMs);
+      if (options.runner) {
+        // Test seam: project the documented CLI `/usage` shape.
+        const provider::gemini::GeminiCliOptions command{.model = "gemini-3.8-flash-low", .prompt = "/usage", .signal = signal, .mode = "", .disableSlashCommands = false, .streamJson = false};
+        auto task = options.runner(command);
+        auto turn = co_await std::move(task);
+        auto snapshot = projectUsageCommand(turn.rawResult, nowMs);
+        if (!snapshot) co_return unavailable("invalid_event");
+        auto writing = writeSnapshot(directory, *snapshot);
+        co_await std::move(writing);
+        co_return *snapshot;
+      }
+      json::value value;
+      try {
+        json::object body{{"project", std::string(provider::gemini::GEMINI_CLOUD_PROJECT)}};
+        auto response = co_await provider::gemini::geminiCall("retrieveUserQuotaSummary", std::move(body), signal);
+        if (response.status() != 200) co_return unavailable("unavailable");
+        value = rt::jsonParse(co_await response.text());
+      } catch (...) {
+        co_return unavailable("unavailable");
+      }
+      auto snapshot = projectQuotaSummary(value, nowMs);
       if (!snapshot) co_return unavailable("invalid_event");
       auto writing = writeSnapshot(directory, *snapshot);
       co_await std::move(writing);
       co_return *snapshot;
     }
+  }
+
+  std::optional<Snapshot> projectQuotaSummary(const json::value& result, double observedAtMs) {
+    if (!result.is_object()) return std::nullopt;
+    const auto* groups = rt::getArray(result, "groups");
+    if (!groups) return std::nullopt;
+    Snapshot snapshot{.observed_at_ms = observedAtMs, .status = "observed", .plan_tier = std::string("Antigravity subscription")};
+    for (const auto& group : *groups) {
+      const auto* buckets = rt::getArray(group, "buckets");
+      if (!buckets) continue;
+      for (const auto& value : *buckets) {
+        const auto* raw = value.is_object() ? &value.as_object() : nullptr;
+        if (!raw || snapshot.quota.size() >= MAX_BUCKETS) return std::nullopt;
+        const auto id = shortLabel(rt::get(*raw, "bucketId"));
+        if (!id || snapshot.quota.has(*id)) continue;
+        json::object normalized;
+        if (const auto* fractionValue = rt::get(*raw, "remainingFraction"))
+          normalized["remaining_fraction"] = *fractionValue;
+        if (const auto* resetValue = rt::get(*raw, "resetTime"))
+          normalized["reset_time"] = *resetValue;
+        snapshot.quota.set(*id, bucket(normalized));
+      }
+    }
+    return snapshot;
   }
 
   std::optional<Snapshot> projectUsageCommand(const json::value& result, double observedAtMs) {
@@ -256,7 +296,8 @@ namespace uos::admin::gemini_quota {
   }
 
   rt::Task<rt::Response> handleAdminGeminiQuota() {
-    if (!provider::gemini::geminiCliConfigured())
+    auto ready = provider::gemini::geminiSubscriptionReady();
+    if (!co_await std::move(ready))
       co_return http::openaiError(404, "Gemini subscription controls are not enabled on this gateway.", "gemini_disabled");
     const double now = rt::dateNow();
     auto task = readSnapshot(rt::path::resolve(rt::process::cwd(), ".data"), now);
@@ -270,8 +311,11 @@ namespace uos::admin::gemini_quota {
   }
 
   rt::Task<rt::Response> handleAdminGeminiQuotaRefresh(rt::Request req, GeminiQuotaOptions options) {
-    if (!options.runner && !provider::gemini::geminiCliConfigured())
-      co_return http::openaiError(404, "Gemini subscription controls are not enabled on this gateway.", "gemini_disabled");
+    if (!options.runner) {
+      auto ready = provider::gemini::geminiSubscriptionReady();
+      if (!co_await std::move(ready))
+        co_return http::openaiError(404, "Gemini subscription controls are not enabled on this gateway.", "gemini_disabled");
+    }
     options.signal = openai::downstreamSignalFor(req);
     const double now = rt::dateNow();
     try {

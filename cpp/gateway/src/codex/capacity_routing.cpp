@@ -123,7 +123,8 @@ namespace uos::codex::capacity_routing {
     }
 
     rt::Task<std::optional<CodexCapacityRoutingObservation>> capacityObservationFromInput(CodexCapacityRoutingObservationInput input) {
-      if (!rt::Number::isInteger(input.slot) || input.slot < 0 || input.slot > 1 || rt::trim(input.account_id).empty() || !isSafeMs(input.snapshot_at_ms))
+      if (!rt::Number::isInteger(input.slot) || input.slot < 0 || input.slot >= capacityDecisions::CODEX_CAPACITY_ROUTING_MAX_ACCOUNTS ||
+          rt::trim(input.account_id).empty() || !isSafeMs(input.snapshot_at_ms))
         co_return std::nullopt;
       const json::value stateValue(input.state);
       const std::optional<std::string> state = capacityDecisions::capacityState(&stateValue);
@@ -189,7 +190,7 @@ namespace uos::codex::capacity_routing {
         const double snapshotAtMs = *rt::getNumber(value, "snapshot_at_ms");
         if (!isSafeMs(pool.updated_at_ms) || pool.updated_at_ms > snapshotAtMs) co_return std::vector<CodexCapacityRoutingObservation>{};
         std::vector<CodexCapacityRoutingObservation> observations;
-        for (double slot = 0; slot < rt::Math::min(2.0, static_cast<double>(pool.accounts.size())); slot += 1) {
+        for (double slot = 0; slot < static_cast<double>(pool.accounts.size()); slot += 1) {
           const json::value* source = nullptr;
           for (const json::value& candidate : sources->get_array()) {
             if (utils::isRecord(candidate) && rt::getString(candidate, "source") == std::optional<std::string_view>("codex") &&

@@ -85,7 +85,9 @@ namespace {
     const double count = size == 1 || size == 2 ? static_cast<double>(size) : 0;
     const auto parsed = codex::auth::parseCodexAuthPool(value);
     std::optional<std::string> fingerprint;
-    if (parsed) {
+    // An empty roster carries no account-pool identity. One or more accounts do,
+    // even when the two-slot experiment itself remains unprobeable.
+    if (parsed && !parsed->accounts.empty()) {
       json::array ids;
       for (const auto& account : parsed->accounts) ids.push_back(json::value(account.account_id));
       json::object material{{"v", AUTH_POOL_IDENTITY_FINGERPRINT_VERSION}, {"ordered_account_ids", std::move(ids)}};

@@ -1,4 +1,5 @@
 #include "uos/provider/claude_code_accounts.hpp"
+#include "uos/provider/selection.hpp"
 #include "uos/rt/kv_js.hpp"
 
 #include "uos/rt/clock.hpp"
@@ -18,7 +19,7 @@ namespace uos::provider::claude_code_accounts {
     using rt::record::Reader;
     using rt::record::Writer;
 
-    constexpr double MAX_ACCOUNTS = 32;
+    constexpr double MAX_ACCOUNTS = 64;
     constexpr int MAX_CAS_ATTEMPTS = 12;
 
     const rt::KvGetOptions STRONG{.consistency = rt::KvConsistencyLevel::strong};
@@ -90,6 +91,8 @@ namespace uos::provider::claude_code_accounts {
         workspace = claude_code_credentials::parseClaudeCodeWorkspaceState(workspaceValue);
         if (!workspace) return std::nullopt;
       }
+      const rt::KvValue& disabled = value["disabled"];
+      if (!disabled.isUndefined() && !disabled.isBool()) return std::nullopt;
       return ClaudeCodeAccountBinding{
         .account_id = value["account_id"].asString(),
         .account_cohort_id = value["account_cohort_id"].asString(),
@@ -105,6 +108,7 @@ namespace uos::provider::claude_code_accounts {
             .updated_at_ms = rawUpdatedAtMs.isNull() ? std::nullopt : std::optional<double>(parsed->updated_at_ms),
           },
         .workspace = std::move(workspace),
+        .disabled = disabled.isUndefined() ? false : disabled.asBool(),
       };
     }
 
@@ -127,7 +131,27 @@ namespace uos::provider::claude_code_accounts {
     }
 
     ClaudeCodeAccountStore emptyAccountStore() {
-      return {.v = 1, .accounts = {}, .active_account_id = std::nullopt, .active_reason = "unconfigured", .updated_at_ms = rt::dateNow()};
+      return {.v = 1,
+              .accounts = {},
+              .active_account_id = std::nullopt,
+              .active_reason = "unconfigured",
+              .updated_at_ms = rt::dateNow(),
+              .active_generation = 0,
+              .active_transition_reason = {}};
+    }
+
+    std::optional<std::string> firstEnabledAccountId(const std::vector<ClaudeCodeAccountBinding>& accounts) {
+      for (const ClaudeCodeAccountBinding& account : accounts)
+        if (!account.disabled) return account.account_id;
+      return std::nullopt;
+    }
+
+    void setActiveAccount(ClaudeCodeAccountStore& store, std::optional<std::string> active, std::string reason) {
+      if (store.active_account_id == active) return;
+      store.active_account_id = std::move(active);
+      store.active_reason = reason;
+      store.active_transition_reason = std::move(reason);
+      ++store.active_generation;
     }
 
     std::optional<ClaudeCodeWorkspaceState> bootstrapWorkspace(const rt::KvValue& value, const claude_code::ClaudeCodeEnvLookup& env) {
@@ -190,6 +214,7 @@ namespace uos::provider::claude_code_accounts {
       }
       rt::Promise<ClaudeCodeAccountBinding> making(makeAccount(std::move(*credential), std::move(workspace), previous));
       ClaudeCodeAccountBinding account = co_await making.wait();
+      account.disabled = input.disabled.value_or(previous ? previous->disabled : false);
       if (!previous)
         for (const ClaudeCodeAccountBinding& configured : store.accounts)
           if (configured.credential_fingerprint == account.credential_fingerprint) throw rt::JsError("This credential/workspace binding is already configured");
@@ -200,16 +225,47 @@ namespace uos::provider::claude_code_accounts {
         accounts = store.accounts;
         accounts.push_back(account);
       }
-      const bool activate = input.activate == std::optional<bool>(true) || !store.active_account_id;
-      const std::string newActiveReason = input.activate.value_or(false) ? "admin_selection" : "first_configured";
       ClaudeCodeAccountStore next{
         .v = store.v,
         .accounts = std::move(accounts),
-        .active_account_id = activate ? std::optional<std::string>(account.account_id) : store.active_account_id,
-        .active_reason = activate ? newActiveReason : store.active_reason,
+        .active_account_id = store.active_account_id,
+        .active_reason = store.active_reason,
         .updated_at_ms = rt::dateNow(),
+        .active_generation = store.active_generation,
+        .active_transition_reason = store.active_transition_reason,
       };
+      const bool explicitActivation = input.activate == std::optional<bool>(true);
+      if (explicitActivation && !account.disabled)
+        setActiveAccount(next, account.account_id, "admin_selection");
+      else if (!next.active_account_id && !account.disabled)
+        setActiveAccount(next, account.account_id, "first_configured");
+      const ClaudeCodeAccountBinding* active = findAccount(next, next.active_account_id);
+      if (next.active_account_id && (active == nullptr || active->disabled))
+        setActiveAccount(next, firstEnabledAccountId(next.accounts), "account_disabled");
+      else if (!next.active_account_id)
+        setActiveAccount(next, firstEnabledAccountId(next.accounts), "account_enabled");
       co_return ChangedAccountStore{.account = std::move(account), .next = std::move(next)};
+    }
+
+    /**
+     * A removed account must not remain selectable. Read the live account hashes
+     * first, then prune only this provider's stale subscription ids so every
+     * other provider and umbrella is preserved.
+     */
+    rt::Task<void> pruneRemovedClaudeCodeSelection(std::shared_ptr<rt::Kv> kv, const std::vector<ClaudeCodeAccountBinding>& accounts) {
+      const std::optional<provider::selection::ProviderSelection> selection = co_await provider::selection::loadProviderSelection(kv);
+      if (!selection) co_return;
+      std::vector<std::string> liveHashes;
+      liveHashes.reserve(accounts.size());
+      for (const ClaudeCodeAccountBinding& account : accounts) {
+        rt::Promise<std::string> hashing(provider::selection::codexSubscriptionHash(account.account_id));
+        liveHashes.push_back(co_await hashing.wait());
+      }
+      std::vector<std::string> pruned =
+        provider::selection::pruneStaleSubscriptionSelectionIds(selection->provider_ids, "claude_code", liveHashes);
+      if (pruned == selection->provider_ids) co_return;
+      const std::optional<provider::selection::ProviderSelection> stored = co_await provider::selection::storeProviderSelection(kv, std::move(pruned));
+      if (!stored) throw rt::JsError("Claude account selection could not be pruned");
     }
   }
 
@@ -241,22 +297,37 @@ namespace uos::provider::claude_code_accounts {
     if (ids.size() != valid.size()) return std::nullopt;
     const rt::KvValue& active = value["active_account_id"];
     if (!active.isNull()) {
-      bool configured = false;
+      const ClaudeCodeAccountBinding* configured = nullptr;
       if (active.isString())
         for (const ClaudeCodeAccountBinding& account : valid)
-          if (account.account_id == active.asString()) configured = true;
-      if (!configured) return std::nullopt;
+          if (account.account_id == active.asString()) configured = &account;
+      if (configured == nullptr || configured->disabled) return std::nullopt;
     }
     const rt::KvValue& activeReason = value["active_reason"];
     const rt::KvValue& updatedAtMs = value["updated_at_ms"];
     if (!activeReason.isString() || !updatedAtMs.isNumber() || !rt::Number::isSafeInteger(updatedAtMs.asNumber()) || updatedAtMs.asNumber() <= 0)
       return std::nullopt;
+    std::uint64_t activeGeneration = 0;
+    const rt::KvValue& rawActiveGeneration = value["active_generation"];
+    if (!rawActiveGeneration.isUndefined()) {
+      if (!rawActiveGeneration.isNumber() || !rt::Number::isSafeInteger(rawActiveGeneration.asNumber()) || rawActiveGeneration.asNumber() < 0)
+        return std::nullopt;
+      activeGeneration = static_cast<std::uint64_t>(rawActiveGeneration.asNumber());
+    }
+    std::string activeTransitionReason;
+    const rt::KvValue& rawTransitionReason = value["active_transition_reason"];
+    if (!rawTransitionReason.isUndefined()) {
+      if (!rawTransitionReason.isString()) return std::nullopt;
+      activeTransitionReason = rawTransitionReason.asString();
+    }
     return ClaudeCodeAccountStore{
       .v = 1,
       .accounts = std::move(valid),
       .active_account_id = active.isNull() ? std::nullopt : std::optional<std::string>(active.asString()),
       .active_reason = activeReason.asString(),
       .updated_at_ms = updatedAtMs.asNumber(),
+      .active_generation = activeGeneration,
+      .active_transition_reason = std::move(activeTransitionReason),
     };
   }
 
@@ -305,6 +376,8 @@ namespace uos::provider::claude_code_accounts {
         .active_account_id = std::move(activeAccountId),
         .active_reason = "singleton_bootstrap",
         .updated_at_ms = rt::dateNow(),
+        .active_generation = 1,
+        .active_transition_reason = "singleton_bootstrap",
       };
       store.accounts.push_back(std::move(account));
       std::unique_ptr<rt::AtomicOperation> operation = kv->atomic();
@@ -376,7 +449,9 @@ namespace uos::provider::claude_code_accounts {
     for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
       const rt::KvEntryMaybe<> entry = co_await kv->get(CLAUDE_CODE_ACCOUNTS_KEY, STRONG);
       const std::optional<ClaudeCodeAccountStore> store = parseClaudeCodeAccountStore(entry.value);
-      if (!store || !hasAccount(*store, accountId)) co_return false;
+      if (!store) co_return false;
+      const ClaudeCodeAccountBinding* target = findAccount(*store, accountId);
+      if (target == nullptr || target->disabled) co_return false;
       if (expected) {
         if (store->active_account_id != std::optional<std::string>(expected->account_id)) co_return false;
         rt::Promise<bool> checking(isClaudeCodeAccountCurrent(kv, *expected));
@@ -385,8 +460,7 @@ namespace uos::provider::claude_code_accounts {
       }
       if (store->active_account_id == std::optional<std::string>(accountId)) co_return true;
       ClaudeCodeAccountStore next = *store;
-      next.active_account_id = accountId;
-      next.active_reason = reason;
+      setActiveAccount(next, accountId, reason);
       next.updated_at_ms = rt::dateNow();
       std::unique_ptr<rt::AtomicOperation> operation = kv->atomic();
       operation->check(entry).set(CLAUDE_CODE_ACCOUNTS_KEY, storedRoster(next));
@@ -426,29 +500,68 @@ namespace uos::provider::claude_code_accounts {
         .active_account_id = store->active_account_id,
         .active_reason = store->active_reason,
         .updated_at_ms = rt::dateNow(),
+        .active_generation = store->active_generation,
+        .active_transition_reason = store->active_transition_reason,
       };
       if (removedActive) {
-        next.active_account_id = next.accounts.empty() ? std::nullopt : std::optional<std::string>(next.accounts.front().account_id);
-        next.active_reason = "account_removed";
+        const std::optional<std::string> promoted = firstEnabledAccountId(next.accounts);
+        if (promoted != next.active_account_id)
+          setActiveAccount(next, promoted, "account_removed");
+        else {
+          next.active_reason = "account_removed";
+          next.active_transition_reason = "account_removed";
+        }
       }
       std::unique_ptr<rt::AtomicOperation> operation = kv->atomic();
       operation->check(entry).set(CLAUDE_CODE_ACCOUNTS_KEY, storedRoster(next));
       const rt::KvCommitResult committed = co_await operation->commit();
-      if (committed.ok) co_return remaining != store->accounts.size();
+      if (committed.ok) {
+        rt::Promise<void> pruning(pruneRemovedClaudeCodeSelection(kv, next.accounts));
+        co_await pruning.wait();
+        co_return remaining != store->accounts.size();
+      }
     }
     co_return false;
   }
   rt::Task<bool> removeClaudeCodeAccount(std::shared_ptr<rt::Kv> kv) { return removeClaudeCodeAccount(std::move(kv), std::nullopt); }
 
+  rt::Task<bool> setClaudeCodeAccountDisabled(std::shared_ptr<rt::Kv> kv, std::string accountId, bool disabled) {
+    for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
+      const rt::KvEntryMaybe<> entry = co_await kv->get(CLAUDE_CODE_ACCOUNTS_KEY, STRONG);
+      const std::optional<ClaudeCodeAccountStore> store = parseClaudeCodeAccountStore(entry.value);
+      if (!store) co_return false;
+      const ClaudeCodeAccountBinding* target = findAccount(*store, accountId);
+      if (target == nullptr) co_return false;
+      if (target->disabled == disabled) co_return true;
+      ClaudeCodeAccountStore next = *store;
+      for (ClaudeCodeAccountBinding& account : next.accounts)
+        if (account.account_id == accountId) account.disabled = disabled;
+      if (disabled && next.active_account_id == std::optional<std::string>(accountId)) {
+        setActiveAccount(next, firstEnabledAccountId(next.accounts), "account_disabled");
+      } else if (!disabled) {
+        const ClaudeCodeAccountBinding* active = findAccount(next, next.active_account_id);
+        if (next.active_account_id == std::nullopt || active == nullptr || active->disabled)
+          setActiveAccount(next, firstEnabledAccountId(next.accounts), "account_enabled");
+      }
+      next.updated_at_ms = rt::dateNow();
+      std::unique_ptr<rt::AtomicOperation> operation = kv->atomic();
+      operation->check(entry).set(CLAUDE_CODE_ACCOUNTS_KEY, storedRoster(next));
+      const rt::KvCommitResult committed = co_await operation->commit();
+      if (committed.ok) co_return true;
+    }
+    co_return false;
+  }
+
   void tag_invoke(const json::value_from_tag&, json::value& out, const ClaudeCodeAccountBinding& value) {
-    out = Writer()
-            .required("account_id", value.account_id)
-            .required("account_cohort_id", value.account_cohort_id)
-            .required("credential_fingerprint", value.credential_fingerprint)
-            .required("evidence_generation", value.evidence_generation)
-            .required("credential", value.credential)
-            .orNull("workspace", value.workspace)
-            .done();
+    Writer writer;
+    writer.required("account_id", value.account_id)
+      .required("account_cohort_id", value.account_cohort_id)
+      .required("credential_fingerprint", value.credential_fingerprint)
+      .required("evidence_generation", value.evidence_generation)
+      .required("credential", value.credential)
+      .orNull("workspace", value.workspace);
+    if (value.disabled) writer.required("disabled", true);
+    out = writer.done();
   }
   ClaudeCodeAccountBinding tag_invoke(const json::value_to_tag<ClaudeCodeAccountBinding>&, const json::value& value) {
     const Reader in(value, "ClaudeCodeAccountBinding");
@@ -459,17 +572,24 @@ namespace uos::provider::claude_code_accounts {
       .evidence_generation = in.required<std::string>("evidence_generation"),
       .credential = in.required<ClaudeCodeResolvedCredential>("credential"),
       .workspace = in.orNull<ClaudeCodeWorkspaceState>("workspace"),
+      .disabled = in.orUndefined<bool>("disabled").value_or(false),
     };
   }
 
+  // Deterministic wire order: v, accounts, active_account_id, active_reason,
+  // updated_at_ms, then the additive active_generation/active_transition_reason
+  // fields only when they carry information. Credentials emit kind, secret,
+  // hint, label, source, updated_at_ms in that order.
   void tag_invoke(const json::value_from_tag&, json::value& out, const ClaudeCodeAccountStore& value) {
-    out = Writer()
-            .required("v", value.v)
-            .required("accounts", value.accounts)
-            .orNull("active_account_id", value.active_account_id)
-            .required("active_reason", value.active_reason)
-            .required("updated_at_ms", value.updated_at_ms)
-            .done();
+    Writer writer;
+    writer.required("v", value.v)
+      .required("accounts", value.accounts)
+      .orNull("active_account_id", value.active_account_id)
+      .required("active_reason", value.active_reason)
+      .required("updated_at_ms", value.updated_at_ms);
+    if (value.active_generation != 0) writer.required("active_generation", value.active_generation);
+    if (!value.active_transition_reason.empty()) writer.required("active_transition_reason", value.active_transition_reason);
+    out = writer.done();
   }
   ClaudeCodeAccountStore tag_invoke(const json::value_to_tag<ClaudeCodeAccountStore>&, const json::value& value) {
     const Reader in(value, "ClaudeCodeAccountStore");
@@ -481,6 +601,8 @@ namespace uos::provider::claude_code_accounts {
       .active_account_id = in.orNull<std::string>("active_account_id"),
       .active_reason = in.required<std::string>("active_reason"),
       .updated_at_ms = in.required<double>("updated_at_ms"),
+      .active_generation = in.orUndefined<std::uint64_t>("active_generation").value_or(0),
+      .active_transition_reason = in.orUndefined<std::string>("active_transition_reason").value_or(""),
     };
   }
 

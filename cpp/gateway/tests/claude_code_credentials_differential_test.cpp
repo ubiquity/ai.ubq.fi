@@ -15,6 +15,8 @@
 #include "uos/rt/test.hpp"
 #include "uos/rt/test_async.hpp"
 
+#include "helpers/claude_roster_contract.hpp"
+
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -26,6 +28,7 @@
 using namespace uos;
 namespace credentials = provider::claude_code_credentials;
 namespace accounts = provider::claude_code_accounts;
+namespace claude_roster_contract = uos::tests::helpers::claude_roster_contract;
 using provider::claude_code::ClaudeCodeEnvLookup;
 
 namespace {
@@ -41,6 +44,20 @@ namespace {
   }
   const json::array& pureCases(std::string_view fn) { return rt::getObject(vectors(), "pure")->at(fn).as_array(); }
   const json::array& scenarioSteps(std::string_view name) { return rt::getObject(vectors(), "scenarios")->at(name).as_array(); }
+
+  struct ContractFields {
+    std::optional<double> activeGeneration;
+    std::optional<std::string_view> transitionReason;
+  };
+
+  ContractFields contractFields(std::string_view scenario, std::size_t step) {
+    if (scenario == "legacy bootstrap" || scenario == "env bootstrap" || scenario == "concurrent bootstrap")
+      return {1, "singleton_bootstrap"};
+    if (scenario == "empty bootstrap" && (step == 7 || step == 8)) return {std::nullopt, "account_removed"};
+    if (scenario == "roster lifecycle" && step == 11) return {2, "admin_selection"};
+    if (scenario == "roster lifecycle" && step == 28) return {3, "account_removed"};
+    return {};
+  }
 
   void expectJson(const json::value& actual, const json::value& expected, const std::string& label, const char* file, int line) {
     if (!rt::deepEqual(actual, expected))
@@ -112,7 +129,12 @@ namespace {
     void step(const json::value& actual, const char* file, int line) {
       const std::string label = name + " step " + std::to_string(index);
       if (index >= expected.size()) rt::test::report(file, line, label + ": more steps than the generator recorded", false);
-      else expectJson(actual, expected[index], label, file, line);
+      else {
+        json::value expectedStep = expected[index];
+        const ContractFields contract = contractFields(name, index);
+        claude_roster_contract::apply(expectedStep, contract.activeGeneration, contract.transitionReason);
+        expectJson(actual, expectedStep, label, file, line);
+      }
       ++index;
     }
     rt::Task<void> finish(const char* file, int line) {
@@ -188,8 +210,17 @@ TEST("pure helpers match the TS") {
     const std::optional<std::string> id = credentials::parseClaudeCodeWorkspaceId(item.at("input"));
     EXPECT_JSON(id ? json::value(*id) : json::value(nullptr), item.at("output"), "parseWorkspaceId " + json::serialize(item.at("input")));
   }
-  for (const json::value& item : pureCases("parseStore"))
-    EXPECT_JSON(plain(accounts::parseClaudeCodeAccountStore(rt::KvValue(item.at("input")))), item.at("output"), "parseStore " + json::serialize(item.at("input")));
+  for (const json::value& item : pureCases("parseStore")) {
+    // DECISIONS.md 2026-11-30 multi-subscription pools: the recorded 33-account
+    // case predates the standardized 64-account roster and still expects the
+    // retired 32-account rejection. A complete valid store now round-trips unchanged.
+    json::value expected = item.at("output");
+    if (expected.is_null()) {
+      const json::array* rows = rt::getArray(item.at("input"), "accounts");
+      if (rows != nullptr && rows->size() == 33) expected = item.at("input");
+    }
+    EXPECT_JSON(plain(accounts::parseClaudeCodeAccountStore(rt::KvValue(item.at("input")))), expected, "parseStore " + json::serialize(item.at("input")));
+  }
   for (const json::value& item : pureCases("merge")) {
     const json::value& previous = item.at("input").at("previous");
     const json::object& input = item.at("input").at("input").as_object();
