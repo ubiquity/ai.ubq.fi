@@ -29,7 +29,18 @@ take_breaker() {
   # Some mkdir implementations report success after a concurrent EEXIST. Shell noclobber creates a
   # regular gate file exclusively instead. Reject existing special nodes before opening anything.
   [ ! -e "$lock.break" ] && [ ! -L "$lock.break" ] || return 1
-  (set -C; : > "$lock.break") 2>/dev/null
+  # Defer interruption until the parent records whether it owns the new gate. The creator must
+  # also survive group signals after creation, so its exit status remains authoritative.
+  gate_interrupted=
+  trap 'gate_interrupted=1' HUP INT TERM
+  gate_status=1
+  if (trap '' HUP INT TERM; set -C; : > "$lock.break") 2>/dev/null; then
+    breaker=$lock.break
+    gate_status=0
+  fi
+  trap 'die "interrupted"' HUP INT TERM
+  [ -z "$gate_interrupted" ] || die "interrupted"
+  return "$gate_status"
 }
 
 release_breaker() {
@@ -48,7 +59,6 @@ release_lock() {
   release_start=$(date +%s) || return 1
   while [ -z "$breaker" ]; do
     if take_breaker; then
-      breaker=$lock.break
       break
     fi
     # A stale holder may already have lost its lock; it must not remove the replacement.
@@ -175,7 +185,10 @@ has_legacy_seed() {
 
 discard_legacy_seed() {
   has_legacy_seed || return 0
-  gpgconf --homedir "$legacy_seed" --kill gpg-agent >/dev/null 2>&1 || :
+  # An owned sibling can trigger cleanup even when the legacy homedir itself is unsafe.
+  if owned_dir "$legacy_seed"; then
+    gpgconf --homedir "$legacy_seed" --kill gpg-agent >/dev/null 2>&1 || :
+  fi
   for path in "$legacy_seed" "$legacy_seed".lock "$legacy_seed".lock.break "$legacy_seed".new.* "$legacy_seed".old.*; do
     if owned_dir "$path"; then
       rm -rf "$path" || die "cannot discard the legacy seed copy $path"
@@ -233,7 +246,6 @@ take_lock() {
       continue
     fi
     if take_breaker; then
-      breaker=$lock.break
       if mkdir "$lock" 2>/dev/null; then
         lock_token="$$ $(date +%s)" || die "cannot read the clock"
         printf '%s\n' "$lock_token" >"$lock/owner" || die "cannot record $lock/owner"

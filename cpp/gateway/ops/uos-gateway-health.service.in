@@ -1,0 +1,16 @@
+# UNINSTALLED TEMPLATE. Rendering and enabling require owner authorization.
+[Unit]
+Description=Independent native gateway health alert
+After=network-online.target
+
+[Service]
+Type=oneshot
+# Install release.py in this root-owned, publicly readable operations directory.
+ExecStart=/usr/bin/python3 -B @OPS_ROOT@/release.py check --service @GATEWAY_SERVICE@ --url @HEALTH_URL@ --ntfy-url @NTFY_URL@
+DynamicUser=yes
+NoNewPrivileges=yes
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+UMask=0077
+TimeoutStartSec=20
