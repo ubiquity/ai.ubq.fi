@@ -88,6 +88,45 @@ exit "${TEST_GPGCONF_STATUS:-0}"
         self.assertFalse(Path(str(self.seed) + ".lock").exists())
         self.assertFalse(Path(str(self.seed) + ".lock.break").exists())
 
+    def test_interrupted_gate_acquisition_removes_its_own_gate(self):
+        gate = Path(str(self.seed) + ".lock.break")
+        interrupted = self.root / "interrupted-acquisition"
+        # An inherited DEBUG trap signals the first parent command after noclobber succeeds,
+        # before the caller can record ownership. This reproduces the window without sleeps.
+        script = """set -T
+trap 'if [ "$BASH_SUBSHELL" -eq 0 ] && [ -f "$TEST_GATE" ] && [ ! -e "$TEST_INTERRUPTED" ]; then
+  : >"$TEST_INTERRUPTED"
+  kill -"$TEST_SIGNAL" "$$"
+fi' DEBUG
+helper=$1
+shift
+. "$helper"
+"""
+        for signal in ("HUP", "INT", "TERM"):
+            with self.subTest(signal=signal):
+                self.run_helper()
+                self.keyring.write_text(f"changed public keyring {signal}\n")
+                self.gpg_log.unlink()
+                interrupted.unlink(missing_ok=True)
+                result = subprocess.run(
+                    ["/bin/bash", "--posix", "-c", script, "gate-acquisition-test",
+                     str(HELPER), "--detach-sign", "fixture"],
+                    cwd=self.root,
+                    env=dict(self.env, TEST_GATE=str(gate), TEST_INTERRUPTED=str(interrupted),
+                             TEST_SIGNAL=signal),
+                    capture_output=True,
+                    text=True,
+                    timeout=10,
+                    check=False,
+                )
+                self.assertTrue(interrupted.exists(), "signal was injected after gate creation")
+                self.assertEqual(result.returncode, 2, result.stderr)
+                self.assertEqual(result.stdout, "")
+                self.assertIn("gpg-dsh: interrupted", result.stderr)
+                self.assertFalse(self.gpg_log.exists(), "interrupted signing must not invoke gpg")
+                self.assertFalse(gate.exists(), "cleanup must remove the acquired gate")
+                self.run_helper(self.seed)
+
     def test_linked_seed_with_each_owned_sibling_does_not_stop_agent(self):
         self.legacy_seed.symlink_to(self.real_home, target_is_directory=True)
         for suffix in (".lock", ".lock.break", ".new.fixture", ".old.fixture"):
