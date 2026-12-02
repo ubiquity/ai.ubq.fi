@@ -1,0 +1,12 @@
+# UNINSTALLED TEMPLATE. This timer must remain independent of the gateway unit.
+[Unit]
+Description=Check the native gateway every minute, including during restart loops
+
+[Timer]
+OnBootSec=1min
+OnUnitActiveSec=1min
+AccuracySec=5s
+Unit=uos-gateway-health.service
+
+[Install]
+WantedBy=timers.target
