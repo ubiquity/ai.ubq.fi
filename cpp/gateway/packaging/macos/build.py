@@ -173,6 +173,9 @@ def build(work, output, jobs):
             source = GATEWAY / "packaging/macos/gateway-version.cpp"
             definitions = [f'-DUOS_PACKAGE_GIT_COMMIT="{commit}"']
             objects.append(gateway_entry)
+            mac_service = work / "mac-service.o"
+            run(*compile_flags, "-c", GATEWAY / "packaging/macos/mac-service.cpp", "-o", mac_service, env=build_env)
+            objects.append(mac_service)
         run(*compile_flags, *definitions, "-c", source, "-o", entry, env=build_env)
         startup = work / "startup.o"
         run(*compile_flags, "-c", GATEWAY / "runtime/startup.cpp", "-o", startup, env=build_env)
@@ -191,6 +194,17 @@ def build(work, output, jobs):
         reported = capture(str(target), "--version", env=env)
         if reported != f"uos-gateway {commit}":
             raise ValueError(f"{name} does not report the packaged Git commit: {reported}")
+        if name == "uos-gateway":
+            # a version-only binary still reports correctly while being unable to serve, so probe the
+            # owner-local service entrypoint explicitly. the arguments are deliberately invalid: the
+            # binary must reject the arguments rather than reject the flag itself.
+            probe = subprocess.run([str(target), "--mac-service", "/nonexistent", "/nonexistent"],
+                                   cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
+            probe_output = probe.stdout + probe.stderr
+            if "expected exactly --runtime-manifest" in probe_output:
+                raise ValueError(f"{name} is version-only; it has no --mac-service entrypoint and cannot serve")
+            if probe.returncode == 0 or "Native macOS service refused" not in probe_output:
+                raise ValueError(f"{name} --mac-service did not reach the native macOS service: {probe_output.strip()}")
 
     assets = capture("git", "ls-files", "-z", "--", "static/", "favicon.png", "favicon-32.png", env=env)
     for relative in assets.rstrip("\0").split("\0"):
