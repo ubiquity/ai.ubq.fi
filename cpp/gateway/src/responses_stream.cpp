@@ -254,6 +254,9 @@ namespace uos::responses_stream {
         if (!framer.hasPending()) return std::nullopt;
         std::optional<ResponsesStreamEvent> parsed = parseEventBlock(framer.flush());
         if (!parsed) return std::nullopt;
+        // Accept an EOF-flushed event, but never forward an unterminated SSE block.
+        // A downstream SSE client dispatches only after a closing blank line.
+        parsed->raw += "\n\n";
         markParsedEvent(*parsed);
         return parsed;
       }
