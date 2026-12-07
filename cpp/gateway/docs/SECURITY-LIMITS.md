@@ -6,7 +6,7 @@ The acceptance tests below are registered existing binaries with additional boun
 
 ## Service-manager confinement
 
-This opt-in mode is weaker than Landlock. The filesystem boundary comes from the service manager before launch. The gateway checks read-only system mounts and the sealed release, the home masks and common home secret paths, the non-root identity, empty capability sets and `NoNewPrivileges`. It installs its usual thread-synchronized seccomp filter, including child process and executable launch denial. The Antigravity CLI profile requires Landlock.
+This opt-in mode is weaker than Landlock. The filesystem boundary comes from the service manager before launch. The gateway checks read-only system mounts and the sealed release, the home masks and common home secret paths, the non-root identity, empty capability sets and `NoNewPrivileges`. It installs its usual thread-synchronized seccomp filter, including child process and executable launch denial. Child-process grants require Landlock.
 
 The unit masks `/home`, `/root` and `/run/user` and allows writes to the dedicated state tree. Unix permissions still govern reads of visible host files outside those masks. Place private data in protected locations, including home directories on custom paths. The gateway applies no Landlock filesystem allowlist, device `ioctl` restrictions or Unix socket and signal scoping in this mode.
 
