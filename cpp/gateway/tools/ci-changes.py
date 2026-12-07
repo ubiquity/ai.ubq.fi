@@ -27,6 +27,7 @@ INDEPENDENT_PATHS = {
 }
 PUBLIC_ASSETS = {"README.md", "favicon.png", "favicon-32.png"}
 MEMORY_FILES = {
+    "entrypoints/gateway.cpp", "runtime/startup.cpp", "runtime/startup.hpp", "runtime/launch-schema.json",
     "docs/RUNTIME.md", "ops/README.md", "ops/launch-native.sh", "ops/uos-gateway-native.service",
     "packaging/DENOKV-LICENSE", "packaging/SQLITE-LICENSE", "tools/package.py", "tools/runtime-manifest.py",
 }
