@@ -135,6 +135,8 @@ namespace uos::openai_telemetry {
     std::vector<std::string> upstreamEventKinds;
     std::optional<ResponseStreamTerminalType> streamTerminalType;
     std::optional<std::string> failureKind;
+    /** Mapped public error code, when a non-streaming dispatch fails. */
+    std::optional<std::string> errorCode{};
     bool responseCreatedObserved;
     std::optional<std::string> syntheticTerminalType;  // "response.failed" | "error" | null
     std::optional<bool> stream;
@@ -190,6 +192,8 @@ namespace uos::openai_telemetry {
     std::vector<std::string> upstreamEventKinds;
     std::optional<ResponseStreamTerminalType> streamTerminalType;
     std::optional<std::string> failureKind;
+    /** Mapped public error code, when a non-streaming dispatch fails. */
+    std::optional<std::string> errorCode{};
     bool responseCreatedObserved;
     std::optional<std::string> syntheticTerminalType;  // "response.failed" | "error" | null
     std::optional<bool> stream;

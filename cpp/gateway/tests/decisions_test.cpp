@@ -48,6 +48,7 @@
 #include "uos/kv.hpp"
 #include "uos/models/openrouter_models.hpp"
 #include "uos/rt/clock.hpp"
+#include "uos/rt/console.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/string.hpp"
@@ -757,4 +758,90 @@ ASYNC_TEST("Decisions source dispatch: usage-fractional") {
 ASYNC_TEST("Decisions source dispatch: existing-state") {
   const auto row = rt::jsonParse(R"json({"name":"existing-state","status":200,"expected":{"outcome":{"status":200,"body":{"answers":{},"usage":{"input_tokens":5,"output_tokens":2,"cost":0}},"attached":true},"counts":{"before":1,"started":1,"cancelled":0,"fetch":1},"health":{"state":"healthy","event":"success","status":200},"telemetry":{"provider":"openrouter","model":"baseten/elephant-1:free","completed":true,"usageObserved":true,"usageTelemetryStatus":"reported","input":5,"cached":0,"output":2,"total":7,"attempted":["openrouter"],"dispatched":true,"headers":true}}})json");
   auto running = runSourceDispatch(row); co_await std::move(running);
+}
+
+namespace {
+  rt::Task<std::optional<uos::api_key_policy::ApiKeyProviderDispatch>> retryAdmission(
+      std::string scenario, std::shared_ptr<DispatchCounts> counts, rt::AbortController caller) {
+    ++counts->before;
+    if (scenario == "quota") throw uos::api_key_policy::ApiKeyQuotaDispatchError("fixture quota");
+    if (scenario == "timeout") throw rt::DOMException("fixture timeout", "TimeoutError");
+    if (scenario == "cancelled") caller.abort();
+    if (scenario == "exhausted" || scenario == "cancelled" || (scenario == "recover" && counts->before == 1)) {
+      upstream::OpenRouterError error("openrouter_upstream_unreachable", 502, std::nullopt, true);
+      error.message = "fixture transient pre-dispatch failure\nsecond line";
+      throw error;
+    }
+    uos::api_key_policy::ApiKeyProviderDispatch dispatch;
+    dispatch.markTransportStarted = [counts] { ++counts->started; };
+    dispatch.cancelBeforeTransport = [counts] { ++counts->cancelled; return rt::fulfilledTask(); };
+    co_return std::optional<uos::api_key_policy::ApiKeyProviderDispatch>(dispatch);
+  }
+}
+
+ASYNC_TEST("Decisions retries only one classified transient pre-dispatch failure and logs each failed attempt") {
+  const std::vector<std::string> scenarios{"recover", "exhausted", "cancelled", "quota", "timeout", "missing-key", "network", "http-503"};
+  for (const auto& scenario : scenarios) {
+    ServedCatalogue scope;
+    co_await scope.prepare();
+    const auto counts = std::make_shared<DispatchCounts>();
+    const rt::AbortController caller;
+    auto state = telemetry::createResponseTelemetryState();
+    telemetry::UsageContext context{.keyId = std::nullopt, .kernelRepo = std::nullopt, .kernelOrg = std::nullopt};
+    context.requestId = "decisions-retry-" + scenario;
+    context.responseTelemetry = state;
+    context.downstreamSignal = caller.signal();
+    int terminalUsage = 0;
+    context.onTerminalUsage = [&terminalUsage](std::optional<telemetry::UsageTokens>, bool) { ++terminalUsage; };
+    context.beforeProviderDispatch = [scenario, counts, caller](std::string provider) {
+      EXPECT_EQ(provider, "openrouter");
+      return retryAdmission(scenario, counts, caller);
+    };
+    auto deps = successfulDeps();
+    if (scenario == "missing-key") deps.apiKey = [] { return std::optional<std::string>{}; };
+    deps.fetcher = rt::Fetch([scenario, counts](rt::RequestInfo, rt::RequestInit) -> rt::Response {
+      ++counts->fetch;
+      if (scenario == "network") throw rt::JsError("fixture network");
+      return rt::Response::json(decisionPayload(), rt::ResponseInit{.status = scenario == "http-503" ? 503 : 200});
+    });
+    rt::console::Capture logs({rt::console::Method::error});
+    auto handling = decisions::handleDecisions(request(minimalBody()), &context, deps);
+    const auto response = co_await std::move(handling);
+    const auto body = co_await response.json();
+    const bool recovered = scenario == "recover";
+    EXPECT_EQ(response.status(), recovered ? 200 : scenario == "missing-key" ? 503 : scenario == "quota" ? 503 : scenario == "timeout" ? 499 : 502);
+    EXPECT_EQ(counts->before, recovered || scenario == "exhausted" ? 2 : scenario == "missing-key" ? 0 : 1);
+    const int transports = recovered || scenario == "network" || scenario == "http-503" ? 1 : 0;
+    EXPECT_EQ(counts->started, transports);
+    EXPECT_EQ(counts->fetch, transports);
+    EXPECT_EQ(counts->cancelled, 0);
+    EXPECT_EQ(state->attemptedProviders.size(), static_cast<std::size_t>(transports));
+    EXPECT_EQ(state->completed, recovered);
+    EXPECT_EQ(terminalUsage, recovered ? 1 : 0);
+    if (recovered) {
+      EXPECT(!state->failureKind);
+      EXPECT(!state->errorCode);
+    } else {
+      const auto code = rt::getString(body.at("error"), "code");
+      EXPECT(code);
+      EXPECT_EQ(state->failureKind, code);
+      EXPECT_EQ(state->errorCode, code);
+    }
+    std::vector<json::value> diagnostics;
+    for (const auto& call : logs.calls()) {
+      if (call.args.size() < 2 || !(call.args[0] == "[ai.ubq.fi] decisions_dispatch_failed")) continue;
+      EXPECT(call.args[1].string().find('\n') == std::string::npos);
+      diagnostics.push_back(rt::jsonParse(call.args[1].string()));
+    }
+    ASSERT_EQ(diagnostics.size(), scenario == "exhausted" ? 2U : 1U);
+    EXPECT_EQ(rt::getString(diagnostics[0], "request_id"), context.requestId);
+    EXPECT_EQ(diagnostics[0].at("retrying").as_bool(), recovered || scenario == "exhausted");
+    EXPECT_EQ(diagnostics.back().at("before_transport").as_bool(), transports == 0 || recovered);
+    if (recovered || scenario == "exhausted") {
+      EXPECT_EQ(rt::getString(diagnostics[0], "error_code"), "openrouter_upstream_unreachable");
+      EXPECT_EQ(rt::getString(diagnostics[0], "exception"), "fixture transient pre-dispatch failure\nsecond line");
+    }
+    if (!recovered) EXPECT(!diagnostics.back().at("retrying").as_bool());
+    co_await rt::sleep(1);
+  }
 }

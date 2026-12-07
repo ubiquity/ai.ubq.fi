@@ -15,6 +15,7 @@
 #include "uos/upstream_wire.hpp"
 #include "uos/utils.hpp"
 #include "uos/rt/clock.hpp"
+#include "uos/rt/console.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/limits.hpp"
 #include "uos/rt/regex.hpp"
@@ -212,20 +213,41 @@ namespace uos::decisions::handlers {
       {"openrouter_upstream_error", "Decisions upstream error"},
       {"openrouter_upstream_invalid_response", "Decisions upstream invalid response"}}};
 
-    rt::Response decisionsDispatchFailure(const rt::Reason& failure) {
+    void logDecisionsDispatchFailure(const rt::Reason& failure, const telemetry::UsageContext& context,
+                                     const std::string& code, bool dispatched, bool retrying = false) {
+      rt::console::error("[ai.ubq.fi] decisions_dispatch_failed", rt::jsonStringify(json::object{
+        {"request_id", rt::orNull(context.requestId).toJson().value()}, {"error_code", code},
+        {"before_transport", !dispatched}, {"retrying", retrying},
+        {"exception", upstream_wire::formatErrorSnippet(failure)}}));
+    }
+
+    bool isTransientPreDispatchFailure(const rt::Reason& failure) {
       try { std::rethrow_exception(failure); }
-      catch (const api_key_policy::ApiKeyQuotaDispatchError& error) { return upstream_wire::apiKeyQuotaDispatchErrorResponse(error); }
+      catch (const router::OpenRouterError& error) {
+        return error.beforeTransport && error.code == "openrouter_upstream_unreachable" && error.status == 502 && !error.upstreamStatus;
+      } catch (...) { return false; }
+    }
+
+    rt::Response decisionsDispatchFailure(const rt::Reason& failure, const telemetry::UsageContext& context, bool dispatched) {
+      const auto mapped = [&](rt::Response response, const std::string& code) {
+        context.responseTelemetry->failureKind = code;
+        context.responseTelemetry->errorCode = code;
+        logDecisionsDispatchFailure(failure, context, code, dispatched);
+        return response;
+      };
+      try { std::rethrow_exception(failure); }
+      catch (const api_key_policy::ApiKeyQuotaDispatchError& error) { return mapped(upstream_wire::apiKeyQuotaDispatchErrorResponse(error), error.code); }
       catch (...) {}
       if (rt::isError(failure) && (rt::errorName(failure) == "AbortError" || rt::errorName(failure) == "TimeoutError"))
-        return http::openaiError(499, "Request was cancelled.", "request_cancelled", {.type = "server_error", .param = std::optional<std::string>{}});
+        return mapped(http::openaiError(499, "Request was cancelled.", "request_cancelled", {.type = "server_error", .param = std::optional<std::string>{}}), "request_cancelled");
       try { std::rethrow_exception(failure); }
       catch (const router::OpenRouterError& error) {
         if (error.code == "openrouter_upstream_error" && error.upstreamStatus) recordDecisionsResponseHealth(*error.upstreamStatus);
         else if (!error.beforeTransport && error.code != "openrouter_api_key_missing")
           (void)provider::health::recordOpenRouterProviderHealth("upstream_error", std::nullopt, rt::dateNow);
         for (const auto& [code, message] : DECISIONS_ERROR_MESSAGES)
-          if (code == error.code) return http::openaiError(error.status, std::string(message), error.code);
-        return http::openaiError(error.status, "", error.code);
+          if (code == error.code) return mapped(http::openaiError(error.status, std::string(message), error.code), error.code);
+        return mapped(http::openaiError(error.status, "", error.code), error.code);
       }
     }
 
@@ -256,24 +278,33 @@ namespace uos::decisions::handlers {
       co_await recording.wait();
       json::object payload;
       rt::Reason failure;
-      try {
-        router::OpenRouterDecisionInput input;
-        input.body = forwardBody(request, *upstreamModel);
-        if (deps.apiKey) input.apiKey = rt::orNull(deps.apiKey());
-        if (deps.fetcher) input.fetcher = deps.fetcher;
-        input.signal = openai::inferenceSignal(req, usageContext ? &*usageContext : nullptr);
-        router::OpenRouterDispatchHooks hooks;
-        hooks.beforeDispatch = [context] {
-          if (context->beforeProviderDispatch) return context->beforeProviderDispatch("openrouter");
-          return rt::fulfilledTask(std::optional<api_key_policy::ApiKeyProviderDispatch>{});
-        };
-        hooks.onDispatch = [context] { telemetry::recordAttemptedProvider(context.get(), "openrouter"); telemetry::recordFirstProviderDispatch(context.get()); };
-        hooks.onHeaders = [context] { telemetry::recordFirstProviderHeaders(context.get()); };
-        input.hooks = hooks;
-        rt::Promise<json::object> fetching(router::fetchOpenRouterDecisions(input));
-        payload = co_await fetching.wait();
-      } catch (...) { failure = std::current_exception(); }
-      if (failure) co_return decisionsDispatchFailure(failure);
+      const auto signal = openai::inferenceSignal(req, usageContext ? &*usageContext : nullptr);
+      bool dispatched = false;
+      for (int attempt = 0; attempt < 2; ++attempt) {
+        failure = {};
+        try {
+          router::OpenRouterDecisionInput input;
+          input.body = forwardBody(request, *upstreamModel);
+          if (deps.apiKey) input.apiKey = rt::orNull(deps.apiKey());
+          if (deps.fetcher) input.fetcher = deps.fetcher;
+          input.signal = signal;
+          router::OpenRouterDispatchHooks hooks;
+          hooks.beforeDispatch = [context] {
+            if (context->beforeProviderDispatch) return context->beforeProviderDispatch("openrouter");
+            return rt::fulfilledTask(std::optional<api_key_policy::ApiKeyProviderDispatch>{});
+          };
+          hooks.onDispatch = [context, &dispatched] { dispatched = true; telemetry::recordAttemptedProvider(context.get(), "openrouter"); telemetry::recordFirstProviderDispatch(context.get()); };
+          hooks.onHeaders = [context] { telemetry::recordFirstProviderHeaders(context.get()); };
+          input.hooks = hooks;
+          rt::Promise<json::object> fetching(router::fetchOpenRouterDecisions(input));
+          payload = co_await fetching.wait();
+        } catch (...) { failure = std::current_exception(); }
+        if (!failure || attempt != 0 || dispatched || signal.aborted() || !isTransientPreDispatchFailure(failure)) break;
+        // Only retry a classified transient failure that provably never started
+        // transport. Cancellation, admission rejection and upstream errors do not retry.
+        logDecisionsDispatchFailure(failure, *context, "openrouter_upstream_unreachable", false, true);
+      }
+      if (failure) co_return decisionsDispatchFailure(failure, *context, dispatched);
       if (!isPlainRecord(rt::get(payload, "answers"))) {
         (void)provider::health::recordOpenRouterProviderHealth("upstream_error", std::nullopt, rt::dateNow);
         co_return http::openaiError(502, "Decisions upstream invalid response", "openrouter_upstream_invalid_response");

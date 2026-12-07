@@ -66,6 +66,7 @@ namespace uos::openai_telemetry {
       .upstreamEventKinds = {},
       .streamTerminalType = std::nullopt,
       .failureKind = std::nullopt,
+      .errorCode = std::nullopt,
       .responseCreatedObserved = false,
       .syntheticTerminalType = std::nullopt,
       .stream = std::nullopt,
@@ -309,6 +310,7 @@ namespace uos::openai_telemetry {
     aggregate->streamTerminalType = aggregate->completed ? std::optional<std::string>("response.completed")
                                                          : commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::streamTerminalType));
     aggregate->failureKind = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::failureKind));
+    aggregate->errorCode = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::errorCode));
     aggregate->upstreamAuthFollowerStale = std::any_of(states.begin(), states.end(), [](const auto& state) { return state->upstreamAuthFollowerStale; });
     aggregate->responseCreatedObserved =
       states.size() == sources.size() &&
@@ -374,6 +376,7 @@ namespace uos::openai_telemetry {
       .upstreamEventKinds = state.upstreamEventKinds,
       .streamTerminalType = state.streamTerminalType,
       .failureKind = state.failureKind,
+      .errorCode = state.errorCode,
       .responseCreatedObserved = state.responseCreatedObserved,
       .syntheticTerminalType = state.syntheticTerminalType,
       .stream = state.stream,
