@@ -6,6 +6,10 @@ on:
   push:
     tags: [cpp-gateway-v*]
 
+concurrency:
+  group: cpp-gateway-release-${{ github.ref }}-${{ github.sha }}
+  cancel-in-progress: false
+
 permissions:
   contents: read
 
