@@ -39,6 +39,7 @@
 #include "uos/rt/env.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/memory.hpp"
 #include "uos/rt/number.hpp"
 #include "uos/rt/regex.hpp"
 #include "uos/rt/string.hpp"
@@ -48,6 +49,7 @@
 
 #include <cmath>
 #include <cstdio>
+#include <cstdint>
 #include <functional>
 #include <limits>
 #include <map>
@@ -728,7 +730,40 @@ TEST("abandoning a shared Codex refresh wait releases the abort signal") {
   EXPECT(signalState.expired());
 }
 
+namespace {
+  std::uint64_t pendingPromiseCount() {
+    const auto memory = rt::memory::snapshot(false);
+    return memory.at("caches").as_object().at("runtime_pending_promises").as_object().at("entries").as_uint64();
+  }
+}
+
+ASYNC_TEST("completed Codex retry waits release private abort promises") {
+  const auto baseline = pendingPromiseCount();
+  const rt::AbortController controller;
+  const auto waitWithSleeper = [&controller](rt::Promise<void> sleeper) {
+    return rt::Promise<void>(dispatch::waitForCodexRetry(10, controller.signal(), [sleeper](double) { return sleeper.wait(); }));
+  };
+
+  const auto successfulSleep = rt::withResolvers<void>();
+  const auto successfulWait = waitWithSleeper(successfulSleep.promise);
+  successfulSleep.resolve();
+  co_await successfulWait.wait();
+  co_await rt::microtask();
+  const auto afterSuccess = pendingPromiseCount();
+  EXPECT_EQ(afterSuccess, baseline);
+
+  const auto failure = rt::makeReason(rt::JsError("retry sleeper failed"));
+  const auto rejectedSleep = rt::withResolvers<void>();
+  const auto rejectedWait = waitWithSleeper(rejectedSleep.promise);
+  rejectedSleep.reject(failure);
+  EXPECT_REJECTS_REASON(rejectedWait.wait(), failure);
+  co_await rt::microtask();
+  const auto afterRejection = pendingPromiseCount();
+  EXPECT_EQ(afterRejection, baseline);
+}
+
 ASYNC_TEST("an aborted Codex retry lets the sleeper finish with its captures alive") {
+  const auto baseline = pendingPromiseCount();
   const rt::AbortController controller;
   const auto entered = rt::withResolvers();
   const auto gate = rt::withResolvers();
@@ -748,6 +783,8 @@ ASYNC_TEST("an aborted Codex retry lets the sleeper finish with its captures ali
   gate.resolve();
   const auto milliseconds = co_await finished.promise.wait();
   EXPECT_EQ(milliseconds, 37);
+  co_await rt::microtask();
+  EXPECT_EQ(pendingPromiseCount(), baseline);
 }
 
 namespace {
