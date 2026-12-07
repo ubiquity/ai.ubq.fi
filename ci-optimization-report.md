@@ -121,7 +121,7 @@ timeout --kill-after=15s 9m sudo -n unshare --net -- setpriv --reuid="$(id -u)" 
 
 </details>
 
-Follow-up checks traced the package-only entrypoint, startup implementation, startup header and launch schema to the Release memory build. Each now selects one PR shard and the full native suite on an affected push. The shared `runtime/paths.hpp` still selects all native shards because `src/static.cpp` and `tests/static_differential_test.cpp` include it. Re-ran all 34 Git fixtures, checked the five paths on both push and PR (10/10 exact matrices), and repeated actionlint, the YAML comparisons, registration, historical savings replay and whitespace checks after this refinement.
+Follow-up checks traced the package-only entrypoint, startup implementation, startup header and launch schema to the Release memory build. Each now selects one PR shard and the full native suite on an affected push. The shared `runtime/paths.hpp` still selects all native shards because `src/static.cpp` and `tests/static_differential_test.cpp` include it. The final implementation is commit `f5b5e3c973f876c596d9b3375fcdd70dadb7aee7`, tree `db1f9162156f3c9f4e3571fe8a016e3ad2546996`. Re-ran all 34 Git fixtures, checked the five paths on both push and PR (10/10 exact matrices), and repeated actionlint, the YAML comparisons, registration, historical savings replay and whitespace checks after this refinement.
 
 ## Estimated savings and owner settings
 
