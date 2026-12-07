@@ -261,11 +261,65 @@ namespace uos::provider::surplus_claude_request {
       return withBlockCache(textBlock(rt::jsonStringify(json::value(std::move(projected)))), item);
     }
 
+    bool sealedAgentPayload(std::string_view value) { return value.size() >= 100 && value.rfind("gAAAAA", 0) == 0; }
+
+    /**
+     * Codex inter-agent messages have no native Anthropic item type. Project them
+     * as labeled user context like the DeepSeek lane, including forwarded
+     * encrypted payload bytes that are actually readable and a notice for sealed
+     * payloads that are not.
+     */
+    std::optional<JsonRecord> nativeAgentMessage(const JsonRecord& item) {
+      const json::value* authorValue = rt::get(item, "author");
+      const json::value* recipientValue = rt::get(item, "recipient");
+      const std::string author = authorValue && authorValue->is_string() ? std::string(authorValue->get_string()) : "agent";
+      const std::string recipient = recipientValue && recipientValue->is_string() ? std::string(recipientValue->get_string()) : "root";
+      std::vector<std::string> texts;
+      double unreadable = 0;
+      const json::value* content = rt::get(item, "content");
+      if (content && content->is_string()) {
+        texts.push_back(std::string(content->get_string()));
+      } else if (const json::array* parts = rt::getArray(item, "content")) {
+        for (const json::value& part : *parts) {
+          if (!isRecord(&part)) continue;
+          const json::value* textPart = rt::get(part, "text");
+          if (textPart && textPart->is_string()) {
+            texts.push_back(std::string(textPart->get_string()));
+            continue;
+          }
+          const json::value* encrypted = rt::get(part, "encrypted_content");
+          if (!encrypted || !encrypted->is_string()) continue;
+          if (sealedAgentPayload(std::string_view(encrypted->get_string()))) {
+            ++unreadable;
+            continue;
+          }
+          texts.push_back(std::string(encrypted->get_string()));
+        }
+      }
+      std::string projected = "[agent message] " + author + " -> " + recipient + ":\n";
+      bool first = true;
+      for (const std::string& value : texts) {
+        if (!first) projected += "\n";
+        projected += value;
+        first = false;
+      }
+      if (unreadable != 0) projected += "\n[gateway: " + rt::numberToString(unreadable) + " sealed agent-message part(s) were not readable and omitted]";
+      return textBlock(projected);
+    }
+
     bool appendInputItem(const json::value& value, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages, const ToolProjection& projection) {
       if (!isRecord(&value)) return false;
       const JsonRecord& item = value.get_object();
       const json::value* type = rt::get(item, "type");
       if (equals(type, "message") || !type) return appendInputMessage(item, system, messages);
+      if (equals(type, "agent_message")) {
+        std::optional<JsonRecord> block = nativeAgentMessage(item);
+        if (!block) return false;
+        std::vector<JsonRecord> blocks;
+        blocks.push_back(std::move(*block));
+        appendMessage(messages, "user", std::move(blocks));
+        return true;
+      }
       const std::string_view role = equals(type, "function_call") ? "assistant" : "user";
       std::optional<JsonRecord> block;
       if (equals(type, "function_call")) block = nativeToolUse(item, projection);
