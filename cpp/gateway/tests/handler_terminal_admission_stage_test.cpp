@@ -29,10 +29,14 @@
 // src/deepseek/responses_stream.cpp src/codex/responses_runners.cpp src/lib/jev_compaction/state.cpp src/catalog/types.cpp src/deepseek/waterfall_handler.cpp src/auth/local_development_key.cpp src/lib/jev_compaction/types.cpp src/codex/banked_reset_pool.cpp
 // src/codex/banked_reset_claim.cpp src/provider/anthropic_chat_stream.cpp src/codex/banked_reset_provider.cpp src/codex/banked_reset_submission.cpp src/codex/responses_state.cpp src/auth/local_admin.cpp src/analytics.cpp
 // src/lib/jev_compaction/request.cpp src/codex/reset_settings.cpp src/codex/overage_settings.cpp src/runtime/websocket.cpp src/provider/lithos_models.cpp
+// tests/helpers/counting_kv.cpp
+#include "tests/helpers/counting_kv.hpp"
 #include "tests/helpers/terminal_log_harness.hpp"
 #include "uos/handler/terminal_route.hpp"
 #include "uos/handler/admission.hpp"
 #include "uos/rt/fetch.hpp"
+#include "uos/models/openrouter_models.hpp"
+#include "uos/provider/selection.hpp"
 
 using namespace uos;
 namespace fixture = tests::helpers::terminal_log_harness;
@@ -92,4 +96,83 @@ ASYNC_TEST("route-less rejections release the resource once and emit no terminal
   auto response = co_await wrapped.wait();
   EXPECT(response == original);
   EXPECT(fixture::terminalPayloads(logs).empty());
+}
+
+ASYNC_TEST("Decisions pre-dispatch errors retain their mapped terminal code and one correlated exception diagnostic") {
+  namespace catalogue = models::openrouter_models;
+  const std::vector<std::string> scenarios{"cancelled", "missing-key"};
+  for (const auto& scenario : scenarios) {
+    fixture::Isolation isolation;
+    auto store = std::make_shared<tests::helpers::counting_kv::CountingKv>();
+    kv::setKvForTest(store);
+    provider::selection::resetProviderSelectionCacheForTest();
+    catalogue::resetOpenRouterModelsCacheForTest();
+    const std::string token = "terminal-decisions-fixture";
+    EXPECT(!config::config.authTokens.contains(token));
+    config::config.authTokens.insert(token);
+    const inference_admission::PartialInferenceAdmissionLimits limits{.maxActive = 1, .maxWaiting = 0};
+    auto controller = inference_admission::createInferenceAdmissionController(limits);
+    handler::admission::setInferenceAdmissionControllerForTest(controller);
+    const auto cleanup = rt::scopeExit([token] {
+      handler::admission::setInferenceAdmissionControllerForTest(std::nullopt);
+      config::config.authTokens.erase(token);
+      catalogue::setOpenRouterModelsFetchForTest({});
+      catalogue::resetOpenRouterModelsCacheForTest();
+      provider::selection::resetProviderSelectionCacheForTest();
+      kv::setKvForTest(nullptr);
+    });
+    rt::env::ScopedEnvironment environment(std::vector<std::pair<std::string, std::string>>{{"OPENROUTER_API_KEY", "fixture-key"}});
+    const rt::AbortController caller;
+    catalogue::setOpenRouterModelsFetchForTest(rt::Fetch([caller, scenario](rt::RequestInfo, rt::RequestInit) {
+      // Abort during cold resolution, after the route admission cancellation check.
+      if (scenario == "cancelled") caller.abort();
+      return rt::Response::json(json::object{{"data", json::array{json::object{
+        {"id", "baseten/elephant-1:free"}, {"architecture", json::object{{"output_modalities", json::array{"decisions"}}}}}}}});
+    }));
+    if (scenario == "missing-key") {
+      const auto loaded = co_await catalogue::fetchOpenRouterModels();
+      ASSERT(loaded);
+    }
+    rt::env::ScopedEnvironment selectedKey(std::vector<std::pair<std::string, std::string>>{
+      {"OPENROUTER_API_KEY", scenario == "missing-key" ? "" : "fixture-key"}});
+    int fetches = 0;
+    rt::GlobalFetchOverride fetch(rt::Fetch([&fetches](rt::RequestInfo, rt::RequestInit) -> rt::Response {
+      ++fetches;
+      throw rt::JsError("fixture must never dispatch");
+    }));
+    rt::console::Capture logs({rt::console::Method::info, rt::console::Method::error});
+    const std::string requestId = "terminal-decisions-" + scenario;
+    const rt::Request request("https://fixture.invalid/v1/decisions", rt::RequestInit{
+      .method = "POST", .headers = rt::Headers{{"Authorization", "Bearer " + token}, {"Content-Type", "application/json"}},
+      .body = R"({"model":"baseten/elephant-1:free","state":"fixture","questions":{"yes":{"type":"noul","instructions":"Is this true?"}}})",
+      .signal = caller.signal()});
+    auto handling = handler::terminal_route::handleTerminalRoute(request, "/v1/decisions", std::nullopt, requestId,
+      rt::dateNow(), rt::performanceNow());
+    const auto response = co_await std::move(handling);
+    const auto body = co_await response.json();
+    const auto code = rt::getString(body.at("error"), "code");
+    EXPECT_EQ(response.status(), scenario == "missing-key" ? 503 : 502);
+    EXPECT_EQ(code, scenario == "missing-key" ? "openrouter_api_key_missing" : "openrouter_upstream_unreachable");
+    EXPECT_EQ(fetches, 0);
+    const auto events = fixture::terminalPayloads(logs, requestId);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(rt::getString(events[0], "failure_kind"), code);
+    EXPECT_EQ(rt::getString(events[0], "error_code"), code);
+    EXPECT_EQ(rt::getString(events[0], "model"), "baseten/elephant-1:free");
+    EXPECT_EQ(rt::getString(events[0], "provider"), "openrouter");
+    EXPECT(events[0].at("attempted_providers").as_array().empty());
+    std::vector<json::value> diagnostics;
+    for (const auto& call : logs.calls()) {
+      if (call.args.size() >= 2 && call.args[0] == "[ai.ubq.fi] decisions_dispatch_failed")
+        diagnostics.push_back(rt::jsonParse(call.args[1].string()));
+    }
+    ASSERT_EQ(diagnostics.size(), 1U);
+    EXPECT_EQ(rt::getString(diagnostics[0], "request_id"), requestId);
+    EXPECT_EQ(rt::getString(diagnostics[0], "error_code"), code);
+    EXPECT_EQ(rt::getString(diagnostics[0], "exception"), code);
+    EXPECT(diagnostics[0].at("before_transport").as_bool());
+    EXPECT(!diagnostics[0].at("retrying").as_bool());
+    EXPECT_EQ(controller.snapshot().active, 0);
+    EXPECT_EQ(controller.snapshot().waiting, 0);
+  }
 }

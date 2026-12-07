@@ -459,7 +459,11 @@ namespace uos::handler::terminal_route {
         co_return result;
       }
       rt::Task<rt::Response> runDecisionsRoute() {
-        std::function<rt::Task<rt::Response>()> run = [self = shared_from_this()] { return decisions::handlers::handleDecisions(self->req, &self->usageContext); };
+        std::function<rt::Task<rt::Response>()> run = [self = shared_from_this()] {
+          return openai_telemetry::runWithResponseTelemetry(self->usageContext, [self](openai_telemetry::UsageContext context) {
+            return decisions::handlers::handleDecisions(self->req, &context);
+          });
+        };
         rt::Promise<rt::Response> pending(executeInference(run));
         auto response = co_await pending.wait();
         rt::Promise<void> settled(bestEffortSettleKernelQuota(response.ok() ? "completed" : "incomplete", "decisions_failed"));
