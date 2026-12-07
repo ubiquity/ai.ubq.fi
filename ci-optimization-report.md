@@ -6,5 +6,6 @@ Base branch `development` at `db8f091d3f2d7e3cd6b2b9c248837abb73bd5ee5`, tree `a
 
 - [x] Read project guidance, CI documentation and the two tracked workflow definitions. Assign workflow inventory, implementation and independent validation.
 - [ ] Reconcile the public catalog and record job costs.
-- [ ] Scope the PR and push checks and serialize package assembly.
+- [x] Serialize overlapping package requests for the same ref and commit. Both tag and manual triggers still build and verify both archives.
+- [ ] Scope the PR and push checks.
 - [ ] Verify workflow syntax, check names, changed-path decisions and native registration. Record commands, estimates and owner actions.
