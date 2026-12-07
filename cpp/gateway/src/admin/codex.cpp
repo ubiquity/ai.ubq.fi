@@ -269,6 +269,7 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
       }
     }
   }
+  (void)co_await provider::gemini::geminiSubscriptionReady();
   rt::OrderedMap<std::string, double> counts; for (auto id : sel::SELECTABLE_PROVIDER_IDS) counts.set(std::string(id), 0);
   for (const auto& entry : catalog.models) for (const auto& providerRow : entry.providers) if (auto* count = counts.get(providerRow.id)) ++*count;
   json::array providers;
@@ -283,11 +284,19 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
       if (subscription::providerId(state.provider) == id) providerSubscriptions = ::uos::admin::subscriptions::selectionRows(state);
     json::object row{{"id", id}, {"label", presentation.label}, {"tier", presentation.tier}, {"tier_label", tierLabel(presentation.tier)}, {"detail", presentation.detail}, {"endpoints", json::value_from(presentation.endpoints)}, {"health_key", presentation.health_key}, {"model_count", *counts.get(id)}, {"status", credential ? (*credential ? "available" : "unavailable") : source ? source->status : "unavailable"}, {"configured", credential.value_or(source ? source->configured.value_or(source->status == "available") : false)}, {"subscriptions", std::move(providerSubscriptions)}};
     if (id == provider::gemini::GEMINI_PROVIDER_ID) {
-      const bool configured = provider::gemini::geminiCliConfigured();
-      const char* setupStatus = "disabled";
+      const bool configured = provider::gemini::geminiSubscriptionConfigured();
+      const char* setupStatus = "unconfigured";
       if (configured) setupStatus = "configured";
       else if (upstream_auth::followerMode()) setupStatus = "follower";
-      else if (provider::gemini::geminiOperatorOptIn()) setupStatus = "cli_unconfigured";
+      for (const auto& state : subscriptionStates) {
+        if (state.provider != subscription::SubscriptionProvider::gemini) continue;
+        for (const auto& account : state.accounts) {
+          if (account.reason && !account.reason->empty()) {
+            row["reason"] = *account.reason;
+            break;
+          }
+        }
+      }
       row["label"] = "Google Antigravity (Gemini)";
       row["detail"] = "Gemini 4 Neon and Gemini 3.8 Flash with Codex tool execution through the Antigravity subscription.";
       row["setup_status"] = setupStatus;

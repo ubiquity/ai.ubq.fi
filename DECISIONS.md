@@ -1,5 +1,11 @@
 # Gateway decisions
 
+## 2026-12-07 — Gemini subscription is normal gateway behaviour
+
+The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.
+
+The gateway owns the account. Refreshed access tokens, expiry and rotated refresh tokens are persisted to `uos_ai/subscription_pool/v1/gemini/roster` for every account source under the existing per-account lease and compare-and-set discipline. A loaded `source: "cli-shared"` account is adopted one way to `source: "kv"` when its token file and an OAuth client are readable and valid; the refresh token, client id and client secret are stored in the roster, the transition is recorded, and the legacy files are no longer read or written. A missing file or client keeps the account and models visible and reports `gemini_credential_file_missing` or `gemini_oauth_client_missing` in health and admin. The authenticated admin upsert stays the supported add and replace path and accepts the client id and secret. No child process, CLI execution or `$HOME/.gemini` grant remains. This supersedes the 2026-11-26 opt-in decision and the 2026-11-30 Gemini CLI write-back contract.
+
 ## 2026-11-25 — Concurrent inference streams
 
 Each gateway process admits up to 512 active inference requests so a burst of 500 coding agents can each hold a stream. A further 128 requests can wait up to five seconds for a permit. The gateway returns HTTP 503 before contacting a provider when that queue fills or a wait expires.

@@ -124,7 +124,7 @@ namespace {
   struct CredentialCounts { double deepseek = 0; double cerebras = 0; double lithos = 0; double gemini = 0; };
   CredentialCounts addCredentialGatedCatalogProviders(ModelMap& models) {
     CredentialCounts count;
-    if (provider::gemini::geminiCliConfigured()) {
+    if (provider::gemini::geminiSubscriptionConfigured()) {
       PublicModelProvider provider{"gemini", "google", {"/v1/chat/completions", "/v1/responses"}};
       for (const auto& definition : provider::gemini::GEMINI_MODELS) {
         metadata::ModelMetadataHint hint;
@@ -225,6 +225,7 @@ namespace {
 rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   if (req) { const auto version = ::uos::catalog::index::getCatalogClientVersion(*req); if (version) { auto task = ::uos::catalog::index::handleCodexCatalogModels(*req, *version); auto response = co_await std::move(task); co_return response; } }
   openrouter_models::warmOpenRouterModels();
+  (void)co_await provider::gemini::geminiSubscriptionReady();
   auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await cm::loadCodexModelsSnapshot();
   std::optional<json::object> normalized; if (snapshot) if (const auto* rows = rt::getArray(*snapshot, "models"); rows && !rows->empty()) normalized = norm::normalizeModelList(json::value(*snapshot));
   json::array codexModels; if (sel::isProviderEnabled("codex", selection) && normalized) if (auto* rows = rt::getArray(*normalized, "data")) codexModels = *rows;
@@ -260,7 +261,7 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   co_return http::json(200, json::object{{"object", "list"}, {"data", data}}, rt::Headers{{"x-uos-upstream", snapshotUpstreamSource(snapshot)}});
 }
 static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVenice) {
-  openrouter_models::warmOpenRouterModels(); auto snapshot = co_await fullOrRuntimeSnapshot();
+  openrouter_models::warmOpenRouterModels(); (void)co_await provider::gemini::geminiSubscriptionReady(); auto snapshot = co_await fullOrRuntimeSnapshot();
   std::optional<json::object> normalized; if (snapshot) if (const auto* rows = rt::getArray(*snapshot, "models"); rows && !rows->empty()) normalized = norm::normalizeModelList(json::value(*snapshot));
   rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>> m(provider::metered::fetchMeteredModels());
   provider::surplus::FetchSurplusModelsOptions options; options.requireApiKey = false;
@@ -336,7 +337,7 @@ rt::Task<rt::Response> handlePublicModelCatalog() {
   co_return http::json(200, json::object{{"object", "uos.model_catalog"}, {"data", json::value_from(data)}, {"sources", *rt::get(encoded, "sources")}});
 }
 rt::Task<rt::Response> handleModelCapabilities() {
-  openrouter_models::warmOpenRouterModels(); auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await fullOrRuntimeSnapshot(); json::array data;
+  openrouter_models::warmOpenRouterModels(); (void)co_await provider::gemini::geminiSubscriptionReady(); auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await fullOrRuntimeSnapshot(); json::array data;
   if (snapshot && sel::isProviderEnabled("codex", selection)) if (const auto* rows = rt::getArray(*snapshot, "models")) for (const auto& row : *rows) { auto entry = norm::normalizeModelCapabilitiesEntry(row); if (entry) data.push_back(*entry); }
   if (sel::isProviderEnabled("cerebras", selection)) for (auto id : provider::cerebras::CEREBRAS_MODELS) { auto row = norm::configuredCerebrasModelCapabilities(std::string(id)); if (row && !hasId(data, id)) data.push_back(*row); }
   auto m = sel::isProviderEnabled("openlux", selection) ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);

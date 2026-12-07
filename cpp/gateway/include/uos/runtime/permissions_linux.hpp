@@ -60,11 +60,9 @@ namespace uos::runtime::permissions_linux {
 
   struct LinuxGatewayPermissions {
     LinuxPermissions gateway;
-    std::optional<LinuxPermissions> antigravity;
   };
 
-  // Compute the service policy without applying it. The optional profile is used
-  // to apply an additional restriction to each Antigravity child.
+  // Compute the service policy without applying it.
   LinuxGatewayPermissions gatewayLinuxPermissions(const std::string& package, const std::string& state);
   void restrictLinuxChildThread(const LinuxPermissions& permissions);
 
