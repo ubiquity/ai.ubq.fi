@@ -8,7 +8,7 @@ Base branch `development` at `db8f091d3f2d7e3cd6b2b9c248837abb73bd5ee5`, tree `a
 - [x] Reconcile the public catalog and record job costs.
 - [x] Serialize overlapping package requests for the same ref and commit. Both tag and manual triggers still build and verify both archives.
 - [x] Scope the PR and push checks.
-- [ ] Verify workflow syntax, check names, changed-path decisions and native registration. Record commands, estimates and owner actions.
+- [x] Verify workflow syntax, check names, changed-path decisions and native registration. Record commands, estimates and owner actions.
 
 ## Workflow inventory
 
@@ -81,3 +81,45 @@ The classifier takes native and fuzz inputs from the repository. The fuzz builde
 Pushes to `development`, `main` and `claude/cpp-gateway-port` compare the before and after trees. Any applicable suite runs all eight shards. Any applicable fuzz campaign runs the full registered matrix at 40 minutes per target. This retains the three branches' longer qualification runs. PRs and manual dispatches retain five-minute campaigns, and dispatch selects every shard and target. Removing `pool-merge/**` and `agent-jobs/**` push triggers leaves their PRs as the verification entry point. There are no scheduled jobs in the checkout.
 
 A new PR run cancels its predecessor. On branch pushes, cancellation groups include the ref and native shard or fuzz target. A documentation-only push therefore lets an in-flight code verification finish. Package runs use non-cancelling concurrency by ref and SHA. The Linux and macOS package jobs retain their tag and manual triggers and 60-minute limits. The suites retain their 240-minute limits, fuzz jobs their 120-minute limits, and all native jobs keep their ARM64 runners for the platform contracts. Discovery and the failure-reporting job each have a five-minute limit.
+
+## Verification
+
+The workflow and script checks below apply to commit `688b448b48f7cb0b70d762860b11249f6a592f34`, tree `733297f1acf091ae0c1693c5b1bdc661b8a10555`. The baseline is the `development` SHA above.
+
+| Local command or comparison | Result |
+| --- | --- |
+| `actionlint -config-file cpp/gateway/tools/ci-actionlint.yaml .github/workflows/*.yml` | Exit 0, zero diagnostics on both files, with ShellCheck available. Used the official actionlint 1.7.12 Linux amd64 release, verified against its published SHA-256. The existing config supplies the qualified ARM runner label. |
+| `python3 -c 'from pathlib import Path; import yaml; [yaml.load(p.read_bytes(), Loader=yaml.BaseLoader) for p in Path(".github/workflows").glob("*.yml")]'` | Parsed both files. A separate comparison rejected duplicate YAML keys and compared job names, runnable commands, release artifacts and permissions against the base. |
+| `python3 -B cpp/gateway/tools/links.py --check` and `bash cpp/gateway/tools/ci-build.sh --list` | Exit 0 for both. All 459 registrations resolve. The four driver shards list 115, 115, 115 and 114 unique tests. The extracted fuzz source-list function produced the original ordered compiler inputs for each of the 25 registered targets. |
+| `CXX=clang++ python3 -B cpp/gateway/cmake/ci/test_driver.py` repeated with `UOS_CI_SELFTEST_CONFIG=asan` | 7/7 passed in each run on x86_64 with Clang 21.1.8. Used `env -i` with an empty home and fresh temp directory and the driver's Linux namespaces. |
+| `git diff --check origin/development..HEAD` | Passed. The diff contains workflow files, two CI-only Python scripts and this report. |
+
+In a temporary Git repository, `python3 -B cpp/gateway/tools/ci-changes.py --event "$event" --base "$base" --head "$head" --matrix-file "$matrix"` produced the expected flags, exact matrix rows and target artifact in 34 cases. These covered distinct PR and force-push comparisons, multiple or missing merge bases, a new branch, renames and deletions, tabs and newlines in paths, inherited link declarations, packaged docs, vendor-consumer deletion, manual dispatch and unknown shared inputs. Two reproducible PR comparisons from this history are `f8e4a8de..0392817d` (report only) and `0392817d..688b448b` (CI workflow and selector). Pass the full SHAs from `git rev-parse` to the command.
+
+On Ubuntu 26.04.1 x86_64, the real JSON campaign used the workflow's four workers, fresh home and temp directory, stripped environment and private Linux network namespace. The source snapshot's fuzz runner and compilation inputs matched the verification commit. The command below exited 0. The build took 201.9 seconds, the campaign recorded 304 fuzzed seconds, and there were zero findings. The ARM64 suites, memory qualification and platform package jobs require the hosted runners. Their definitions were checked locally.
+
+```sh
+fuzz_out=$(mktemp -d)
+mkdir -p "$fuzz_out/home" "$fuzz_out/tmp"
+timeout --kill-after=15s 9m sudo -n unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --clear-groups --no-new-privs \
+  env -i PATH=/usr/local/bin:/usr/bin:/bin LANG=C.UTF-8 HOME="$fuzz_out/home" TMPDIR="$fuzz_out/tmp" \
+  python3 -B cpp/gateway/fuzz/ci.py json --seconds 300 --jobs 4 --out "$fuzz_out"
+```
+
+## Estimated savings and owner settings
+
+The table replays the five distinct merged changes represented in the successful PR sample. For each replay, run `python3 -B cpp/gateway/tools/ci-changes.py --event pull_request --base "$(git rev-parse "$merge^1")" --head "$(git rev-parse "$merge")"` at the verification commit. The after estimate sums the original durations of selected jobs and allows one runner-minute for discovery. It excludes savings from a warm SQLite cache. A negative saving reflects this conservative discovery allowance.
+
+| Merged change (`merge`) | Full PR runner minutes | Estimated after | Estimated saved |
+| --- | ---: | ---: | ---: |
+| Sentinel issue 1210, root operator tool (`db8f091d`) | 238.7 | 1.0 | 237.7 |
+| Sentinel issue 1211, root operator tool (`00308e7f`) | 235.7 | 1.0 | 234.7 |
+| Sentinel issue 1430, packaged operations README and release tooling (`a42daa73`) | 188.9 | 4.2 | 184.7 |
+| Subscription pools and shared inputs (`4fe878eb`) | 295.8 | 296.7 | −0.9 |
+| Venice provider and shared inputs (`5edc78b6`) | 251.6 | 252.5 | −0.9 |
+
+**Estimated saving per typical PR run is 185 runner-minutes**, the median of these five distinct changes. The mean is 131 minutes. The mix matters: a shared-header change retains every job. [Issue 1210 run](https://github.com/ubiquity/ai.ubq.fi/actions/runs/46817705750) · [Issue 1211 run](https://github.com/ubiquity/ai.ubq.fi/actions/runs/46803698455) · [Issue 1430 run](https://github.com/ubiquity/ai.ubq.fi/actions/runs/46622485941) · [Subscription pools run](https://github.com/ubiquity/ai.ubq.fi/actions/runs/46607986574) · [Venice run](https://github.com/ubiquity/ai.ubq.fi/actions/runs/46353802481)
+
+**Estimated monthly saving is about 6,000 runner-minutes** at the observed volume and sample mix. From November 8 through December 7, Actions recorded 34 PR runs, including 18 successes. Applying the 131-minute sample mean to 18 gives about 2,360 minutes. Separately, 13 `pool-merge/**` or `agent-jobs/**` push runs shared a head SHA with a PR run in the same window. Their public jobs used 3,667 minutes. The estimate adds those two disjoint groups and excludes savings from failed PRs, scoped post-merge pushes and cache hits. These are summed elapsed runner-minutes. Actual billing depends on plan and job-level rounding. [PR runs in the window](https://api.github.com/repos/ubiquity/ai.ubq.fi/actions/workflows/cpp-gateway-ci.yml/runs?event=pull_request&created=2026-11-08..2026-12-07&per_page=100) · [Push runs in the window](https://api.github.com/repos/ubiquity/ai.ubq.fi/actions/workflows/cpp-gateway-ci.yml/runs?event=push&created=2026-11-08..2026-12-07&per_page=100)
+
+**Owner settings.** Public metadata for `development`, `main` and `claude/cpp-gateway-port` showed protection off and empty required-check lists. Existing display names are preserved when their jobs run. GitHub evaluates a job condition before expanding its matrix, so a skipped shard or target may have no individual child context. For any ruleset or external merge policy that requires each expanded matrix name, require **Gateway CI result** in their place. This job waits for discovery and both matrices, fails on a failed or cancelled prerequisite, and reports skipped on success, an accepted required-check conclusion. Sentinel still receives a PR check from discovery on every change. No secret, workflow dispatch, deployment or Copilot setting change is required. [Branch metadata](https://api.github.com/repos/ubiquity/ai.ubq.fi/branches/development) · [Required check conclusions](https://docs.github.com/en/repositories/configuring-branches-and-merges-in-your-repository/managing-protected-branches/about-protected-branches#require-status-checks-before-merging)
