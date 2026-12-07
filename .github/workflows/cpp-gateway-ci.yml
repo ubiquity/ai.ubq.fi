@@ -44,13 +44,26 @@ jobs:
           sudo apt-get install -y -qq clang llvm ninja-build pkg-config ccache mold util-linux libboost-json-dev \
             libboost-container-dev libssl-dev zlib1g-dev libicu-dev libbrotli-dev libzstd-dev
           clang++ --version
-      - name: Build SQLite 3.54.0 (the suite's pinned version)
+      - name: Verify and configure pinned SQLite
+        id: sqlite
         run: |
           mkdir -p "$RUNNER_TEMP/sqlite" && cd "$RUNNER_TEMP/sqlite"
           curl --fail --silent --show-error --location https://www.sqlite.org/2026/sqlite-autoconf-3540000.tar.gz -o sqlite.tar.gz
           echo "134ec0802dda5795816e25d25872d20b312cb3973438c49b30bc40b7705ea9ed  sqlite.tar.gz" | sha256sum --check
           tar -xzf sqlite.tar.gz && cd sqlite-autoconf-3540000
           ./configure --prefix=/usr/local --disable-static --disable-readline CFLAGS='-O2 -DSQLITE_DQS=3' > /dev/null
+          key=$( { sha256sum ../sqlite.tar.gz Makefile sqlite_cfg.h; dpkg-query -W; } | sha256sum | cut -d ' ' -f 1)
+          printf 'key=%s-%s\n' "$ImageVersion" "$key" >> "$GITHUB_OUTPUT"
+      - name: Cache SQLite compilation
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4
+        with:
+          path: |
+            ${{ runner.temp }}/sqlite/sqlite-autoconf-3540000/sqlite3.o
+            ${{ runner.temp }}/sqlite/sqlite-autoconf-3540000/sqlite3
+          key: sqlite-ubuntu-26.04-arm-${{ steps.sqlite.outputs.key }}-${{ hashFiles('.github/workflows/cpp-gateway-ci.yml') }}
+      - name: Build and install pinned SQLite
+        run: |
+          cd "$RUNNER_TEMP/sqlite/sqlite-autoconf-3540000"
           make -j4 > /dev/null && sudo make install > /dev/null && sudo ldconfig
       - name: Fingerprint the toolchain and vendored sources
         id: fingerprint
