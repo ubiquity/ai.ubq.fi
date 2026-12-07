@@ -7,7 +7,7 @@ Base branch `development` at `db8f091d3f2d7e3cd6b2b9c248837abb73bd5ee5`, tree `a
 - [x] Read project guidance, CI documentation and the two tracked workflow definitions. Assign workflow inventory, implementation and independent validation.
 - [x] Reconcile the public catalog and record job costs.
 - [x] Serialize overlapping package requests for the same ref and commit. Both tag and manual triggers still build and verify both archives.
-- [ ] Scope the PR and push checks.
+- [x] Scope the PR and push checks.
 - [ ] Verify workflow syntax, check names, changed-path decisions and native registration. Record commands, estimates and owner actions.
 
 ## Workflow inventory
@@ -62,3 +62,22 @@ The latest runs for the file-based historical workflows were in August or Novemb
 
 - [x] Cache the two expensive SQLite compilation outputs. Every suite runner still downloads and verifies the pinned SHA-256, configures SQLite 3.54.0, runs Make, links the shared library, installs it, and runs the driver's in-namespace version probe. Exact cache keys cover the ARM runner image/version, installed packages, source archive, Makefile, generated configuration header and CI workflow. The existing C++ compiler caches and fresh release builds remain independent.
 - Local x86_64 reproduction used two clean extractions of the verified tarball at the same build path. For each, run `./configure --prefix=/usr/local --disable-static --disable-readline CFLAGS='-O2 -DSQLITE_DQS=3'`, `make -j4` and `make install DESTDIR="$stage"`. Restore only `sqlite3.o` and `sqlite3` before the second Make. The keys matched, Make took 38.40 s cold and 0.03 s restored, and `diff -rq "$cold/usr" "$restored/usr"` found identical installed trees. Both installations returned `3.54.0|double-quoted-string` for the version and DQS probe.
+
+## When a check runs
+
+`pull_request` has no path, branch, actor or draft filter. Each PR gets the five-minute-limit `changes` job on `ubuntu-latest`, with the existing display name **Discover robustness targets**. It compares the event's base and head SHAs from their merge base, then loads the registries from the checked-out merge result used by the native jobs. The full-history checkout is confined to discovery. NUL-delimited paths preserve unusual filenames and disabling rename detection counts both sides of a move. A missing or ambiguous comparison selects full verification. A broken registry fails discovery.
+
+| PR files changed | Discover robustness targets | Release and ASan suite | Robustness campaigns | Gateway CI result |
+| --- | --- | --- | --- | --- |
+| `cpp/gateway/docs/CI.md` alone | Runs | Skipped | Skipped | Skipped on success |
+| `cpp/gateway/src/auth/passkeys.cpp` alone | Runs | All eight shards, including the memory checks | `passkeys`, `passkeys_asn1_library`, `passkeys_cbor_library` | Fails on an upstream failure or cancellation |
+| `.github/workflows/cpp-gateway-ci.yml` alone | Runs | All eight shards | All 25 | Same |
+| A seed under `cpp/gateway/fuzz/corpus/json/` alone | Runs | Skipped | `json` | Same |
+| `cpp/gateway/bench/codex_real/measure.py` alone | Runs | Release shard 1, including all three memory workloads | Skipped | Same |
+| Root `README.md` or `static/docs/llms-agents.md` alone | Runs | All eight shards | Skipped | Same |
+
+The classifier takes native and fuzz inputs from the repository. The fuzz builder and selector share the same target source list, including the link declarations resolved from test files. The selector also follows quoted includes. Shared headers, the link registry, vendor or toolchain inputs, the CI workflow, the selector and unrecognized root configuration select broad verification. A change confined to a harness or its corpus selects that campaign. Pure package inputs used only in the memory check select its existing Release shard on PRs. Shards still use the driver's full registered test inventory when native source or fixtures change. Its link lists omit runtime file reads and some tests inherit other tests' declarations, so substring filtering would give incomplete coverage.
+
+Pushes to `development`, `main` and `claude/cpp-gateway-port` compare the before and after trees. Any applicable suite runs all eight shards. Any applicable fuzz campaign runs the full registered matrix at 40 minutes per target. This retains the three branches' longer qualification runs. PRs and manual dispatches retain five-minute campaigns, and dispatch selects every shard and target. Removing `pool-merge/**` and `agent-jobs/**` push triggers leaves their PRs as the verification entry point. There are no scheduled jobs in the checkout.
+
+A new PR run cancels its predecessor. On branch pushes, cancellation groups include the ref and native shard or fuzz target. A documentation-only push therefore lets an in-flight code verification finish. Package runs use non-cancelling concurrency by ref and SHA. The Linux and macOS package jobs retain their tag and manual triggers and 60-minute limits. The suites retain their 240-minute limits, fuzz jobs their 120-minute limits, and all native jobs keep their ARM64 runners for the platform contracts. Discovery and the failure-reporting job each have a five-minute limit.

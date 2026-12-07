@@ -51,6 +51,14 @@ def extra_sources(name, target, common):
     return [source for source in listed if source.startswith("src/") and source not in skip]
 
 
+def target_sources(policy, name):
+    target = policy["targets"][name]
+    common = policy["common_sources"]
+    sources = common + extra_sources(name, target, common)
+    sources += [source for source in target.get("extra_sources", []) if source not in sources]
+    return sources + [target["harness"]]
+
+
 def compile_one(compiler, c_compiler, flags, source, objects, env):
     output = objects / (source.replace("/", "_") + ".o")
     if source.endswith(".c"):
@@ -118,9 +126,7 @@ def main():
     flags = ["-std=c++20", "-pthread", "-I" + str(SOURCE_PREFIX / "include"), "-I" + str(SOURCE_PREFIX),
              f"-fdebug-prefix-map={ROOT}=."]
     flags += ["-D" + define for define in DEFINES] + policy["compile_options"]
-    sources = policy["common_sources"] + extra_sources(args.target, target, policy["common_sources"])
-    sources += [source for source in target.get("extra_sources", []) if source not in sources]
-    sources.append(target["harness"])
+    sources = target_sources(policy, args.target)
     vendors = vendor_sources.required(vendor_sources.selected(), [*sources, target.get("included_implementation", "")])
     flags.append("--system-header-prefix=third_party/")
     if vendor_sources.simdjson_consumers(vendors):
