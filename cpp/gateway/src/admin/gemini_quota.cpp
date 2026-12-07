@@ -298,7 +298,7 @@ namespace uos::admin::gemini_quota {
   rt::Task<rt::Response> handleAdminGeminiQuota() {
     auto ready = provider::gemini::geminiSubscriptionReady();
     if (!co_await std::move(ready))
-      co_return http::openaiError(404, "Gemini subscription controls are not enabled on this gateway.", "gemini_disabled");
+      co_return http::openaiError(404, "Gemini subscription is not configured on this gateway.", "gemini_disabled");
     const double now = rt::dateNow();
     auto task = readSnapshot(rt::path::resolve(rt::process::cwd(), ".data"), now);
     const auto snapshot = co_await std::move(task);
@@ -314,7 +314,7 @@ namespace uos::admin::gemini_quota {
     if (!options.runner) {
       auto ready = provider::gemini::geminiSubscriptionReady();
       if (!co_await std::move(ready))
-        co_return http::openaiError(404, "Gemini subscription controls are not enabled on this gateway.", "gemini_disabled");
+        co_return http::openaiError(404, "Gemini subscription is not configured on this gateway.", "gemini_disabled");
     }
     options.signal = openai::downstreamSignalFor(req);
     const double now = rt::dateNow();

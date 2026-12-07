@@ -1,7 +1,7 @@
 #pragma once
 // Gemini/Antigravity subscription roster: arbitrary-N KV-backed accounts with
-// sticky serial selection, durable exhaustion/invalid evidence, one-time legacy
-// CLI token import and lineage-safe CLI token write-back.
+// sticky serial selection, durable exhaustion/invalid evidence, one-way legacy
+// CLI token adoption and gateway-owned refresh persistence.
 #include "uos/provider/selection.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/json.hpp"
@@ -41,7 +41,8 @@ namespace uos::subscription::gemini {
     std::optional<std::string> oauth_client_secret{};
     std::string email;
     std::string label;
-    std::string source = "kv";  // "kv" | "cli-shared"
+    /** "kv" is gateway-owned. "cli-shared" is a legacy pre-adoption account. */
+    std::string source = "kv";
     std::optional<std::string> token_file_path{};
   };
 
@@ -60,6 +61,10 @@ namespace uos::subscription::gemini {
     bool disabled = false;
     double updated_at_ms = 0;
     GeminiAccountEvidence evidence{};
+    /** Persisted source transition, for example "cli_shared_adopted". */
+    std::string source_transition_reason;
+    /** Runtime-only non-secret adoption failure; never serialized. */
+    std::optional<std::string> availability_reason{};
   };
 
   struct GeminiSubscriptionRoster {
@@ -104,7 +109,11 @@ namespace uos::subscription::gemini {
     bool roster_initialized = false;
   };
 
-  /** Load the durable roster, bootstrapping a valid CLI token once when the key is absent. */
+  /**
+   * Load the durable roster. A missing key can import one valid legacy CLI
+   * token for migration. A loaded "cli-shared" account is adopted to "kv" when
+   * its token file and an OAuth client are readable and valid.
+   */
   rt::Task<GeminiSubscriptionRoster> loadGeminiSubscriptionRoster(std::shared_ptr<rt::Kv> kv, GeminiSubscriptionEnvironment environment,
                                                                  double now_ms);
 
@@ -147,13 +156,12 @@ namespace uos::subscription::gemini {
 
   struct GeminiRefreshCompletion {
     bool updated = false;
-    bool cli_file_written = false;
   };
 
   /**
    * Durable completion of a refresh already won under the per-account lease.
-   * The CLI token file is rewritten only when its refresh-token lineage still
-   * matches and the new expiry is newer than the file's.
+   * The rotated access token, expiry and any rotated refresh token are written
+   * to the KV roster for every account source. No CLI file is touched.
    */
   rt::Task<GeminiRefreshCompletion> finishGeminiSubscriptionRefresh(std::shared_ptr<rt::Kv> kv, GeminiSubscriptionEnvironment environment,
                                                                     std::string_view account_hash, std::string_view expected_credential_version,

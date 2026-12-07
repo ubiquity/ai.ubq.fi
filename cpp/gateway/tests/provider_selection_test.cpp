@@ -111,6 +111,7 @@ namespace {
 #include "uos/provider/presentation.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/provider/surplus.hpp"
+#include "uos/subscription/gemini.hpp"
 #include "uos/runtime_config.hpp"
 #include "uos/rt/base64.hpp"
 #include "uos/rt/env.hpp"
@@ -398,7 +399,7 @@ ASYNC_TEST("admin provider picker reports the roster, catalog counts, and the sa
     json::object{{"id", "gemini"}, {"label", "Google Antigravity (Gemini)"},
       {"detail", "Gemini 4 Neon and Gemini 3.8 Flash with Codex tool execution through the Antigravity subscription."},
       {"model_count", 0}, {"status", "unavailable"}, {"configured", false},
-      {"setup_status", "disabled"}, {"selectable", true}, {"endpoints", json::array{}}, {"subscriptions", json::array{}}},
+      {"setup_status", "unconfigured"}, {"selectable", true}, {"endpoints", json::array{}}, {"subscriptions", json::array{}}},
     json::object{{"id", "surplus"}, {"model_count", 2}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
     json::object{{"id", "openlux"}, {"model_count", 0}, {"status", "unavailable"}, {"configured", false}, {"subscriptions", json::array{}}},
     json::object{{"id", "deepseek"}, {"model_count", 1}, {"status", "available"}, {"configured", true}, {"subscriptions", json::array{}}},
@@ -445,7 +446,7 @@ ASYNC_TEST("every selectable provider carries a complete presentation and a heal
   const auto database = std::make_shared<SelectionKv>(); Fixture fixture(database); rt::env::set("DEEPSEEK_API_KEY", "fixture-deepseek-key");
   const std::string home = rt::fs::mkdtempSync(rt::os::tmpdir() + "/gemini-picker-");
   const auto cleanup = rt::scopeExit([home] { rt::fs::rmSync(home, {.recursive = true, .force = true}); });
-  const rt::env::ScopedOverride antigravity{{"HOME", home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const rt::env::ScopedOverride antigravity{{"HOME", home}};
   const auto unavailableDependencies = fixtureDependencies();
   AWAIT(unconfiguredResponse, admin::handleAdminProviderSelectionGet(unavailableDependencies));
   AWAIT(unconfiguredBody, unconfiguredResponse.json());
@@ -454,13 +455,22 @@ ASYNC_TEST("every selectable provider carries a complete presentation and a heal
   const auto unconfigured = std::find_if(unavailableProviders.begin(), unavailableProviders.end(), antigravityRow);
   ASSERT(unconfigured != unavailableProviders.end());
   EXPECT_EQ(rt::getString(*unconfigured, "label"), "Google Antigravity (Gemini)");
-  EXPECT_EQ(rt::getString(*unconfigured, "setup_status"), "cli_unconfigured");
+  EXPECT_EQ(rt::getString(*unconfigured, "setup_status"), "unconfigured");
   EXPECT_EQ(rt::getBool(*unconfigured, "selectable"), true);
   EXPECT_EQ(rt::getNumber(*unconfigured, "model_count"), 0);
-  rt::fs::mkdirSync(home + "/.local/bin", {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(home + "/.gemini/antigravity-cli", {.recursive = true, .mode = 0700});
-  rt::fs::writeFileSync(home + "/.local/bin/agy", "fixture", {.flag = "wx", .mode = 0700});
-  rt::fs::writeFileSync(home + "/.gemini/antigravity-cli/antigravity-oauth-token", "", {.flag = "wx", .mode = 0600});
+  uos::subscription::gemini::GeminiSubscriptionInput geminiInput{
+    .account_id = "picker-gemini",
+    .access_token = "picker-access",
+    .refresh_token = "picker-refresh",
+    .expiry_ms = rt::dateNow() + 3'600'000,
+    .email = {},
+    .label = "Picker Gemini",
+    .oauth_client_id = "picker-client.apps.googleusercontent.com",
+    .oauth_client_secret = "picker-client-secret",
+  };
+  AWAIT(geminiAccount, uos::subscription::gemini::upsertGeminiSubscription(
+                         database, uos::subscription::gemini::geminiSubscriptionEnvironment(), geminiInput, rt::dateNow()));
+  ASSERT(geminiAccount.has_value());
   AWAIT(snapshot, catalog::buildModelCatalogSnapshot());
   admin::CatalogDependencies dependencies; dependencies.buildCatalog = [snapshot] { return rt::fulfilledTask(snapshot); };
   AWAIT(response, admin::handleAdminProviderSelectionGet(dependencies)); AWAIT(body, response.json());

@@ -1,5 +1,5 @@
 // Links: tests/codex_catalog_test.cpp
-// tests/helpers/codex_diff_kv.cpp src/models/metadata.cpp src/models/catalog.cpp src/utils.cpp
+// tests/helpers/codex_diff_kv.cpp src/models/metadata.cpp src/models/catalog.cpp src/utils.cpp src/subscription/gemini.cpp src/subscription/types.cpp src/subscription/lease.cpp
 // src/provider/lithos.cpp src/provider/selection.cpp src/provider/surplus.cpp src/provider/metered.cpp
 // src/input_normalization.cpp src/provider/cerebras.cpp src/models/openrouter_models.cpp src/models/codex_models_whitelist.cpp
 // src/provider/anthropic_responses.cpp src/codex/auth.cpp src/types.cpp src/config.cpp
@@ -42,6 +42,7 @@
 #include "uos/provider/metered.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/provider/surplus.hpp"
+#include "uos/subscription/gemini.hpp"
 #include "uos/rt/crypto.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/fetch.hpp"
@@ -270,11 +271,20 @@ ASYNC_TEST("codex catalog: configured Gemini Neon tiers are available to exact-v
   CatalogFixture fixture;
   const std::string home = rt::fs::mkdtempSync("/tmp/gemini-codex-catalog-");
   const auto cleanup = rt::scopeExit([home] { rt::fs::rmSync(home, {.recursive = true, .force = true}); });
-  rt::fs::mkdirSync(home + "/.local/bin", {.recursive = true, .mode = 0700});
-  rt::fs::mkdirSync(home + "/.gemini/antigravity-cli", {.recursive = true, .mode = 0700});
-  rt::fs::writeFileSync(home + "/.local/bin/agy", "fixture", {.flag = "wx", .mode = 0700});
-  rt::fs::writeFileSync(home + "/.gemini/antigravity-cli/antigravity-oauth-token", "fixture", {.flag = "wx", .mode = 0600});
-  const rt::env::ScopedOverride geminiEnvironment{{"HOME", home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  const rt::env::ScopedOverride geminiEnvironment{{"HOME", home}};
+  uos::subscription::gemini::GeminiSubscriptionInput geminiInput{
+    .account_id = "catalog-gemini",
+    .access_token = "catalog-access",
+    .refresh_token = "catalog-refresh",
+    .expiry_ms = rt::dateNow() + 3'600'000,
+    .email = {},
+    .label = "Catalog Gemini",
+    .oauth_client_id = "catalog-client.apps.googleusercontent.com",
+    .oauth_client_secret = "catalog-client-secret",
+  };
+  AWAIT(geminiAccount, uos::subscription::gemini::upsertGeminiSubscription(
+                         fixture.kv, uos::subscription::gemini::geminiSubscriptionEnvironment(), geminiInput, rt::dateNow()));
+  ASSERT(geminiAccount.has_value());
   fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY, json::object{{"model_ids",
     json::array{"gemini-4-neon"}}, {"updated_at_ms", rt::dateNow()}});
   const std::string version = "0.172.0";
