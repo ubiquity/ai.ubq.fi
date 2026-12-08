@@ -125,6 +125,36 @@ namespace uos::provider::claude_code {
       return nonEmptyString(rt::get(*reasoning, "summary"));
     }
 
+    /** Foreign public summaries are display text, never signed Messages thinking. */
+    std::optional<json::object> withForeignReasoningSummaries(const json::object& body) {
+      const json::array* input = rt::getArray(body, "input");
+      if (!input) return body;
+      static const rt::Regex FOREIGN_REASONING_ID("^rs_[0-9a-fA-F]{1,240}$");
+      json::array history;
+      for (const json::value& item : *input) {
+        const auto id = rt::getString(item, "id");
+        if (rt::getString(item, "type").value_or("") != "reasoning" || !id || !FOREIGN_REASONING_ID.test(*id)) {
+          // Native replay IDs and unrecognized reasoning still require receipts.
+          history.push_back(item);
+          continue;
+        }
+        const json::array* summary = rt::getArray(item, "summary");
+        const json::value* opaque = rt::get(item, "encrypted_content");
+        if (!summary || (!rt::isNullish(opaque) && !opaque->is_string())) return std::nullopt;
+        json::array content;
+        for (const json::value& part : *summary) {
+          const auto text = rt::getString(part, "text");
+          if (rt::getString(part, "type").value_or("") != "summary_text" || !text) return std::nullopt;
+          if (!text->empty()) content.push_back(json::object{{"type", "output_text"}, {"text", std::string(*text)}});
+        }
+        // Empty summaries are valid; opaque bytes have no native representation.
+        if (!content.empty()) history.push_back(json::object{{"type", "message"}, {"role", "assistant"}, {"content", std::move(content)}});
+      }
+      json::object normalized = body;
+      normalized["input"] = std::move(history);
+      return normalized;
+    }
+
     /** Bounded body read for error classification; never throws. */
     rt::Task<std::optional<std::string>> readErrorBodyText(rt::Response response) {
       std::optional<std::string> out;
@@ -392,7 +422,9 @@ namespace uos::provider::claude_code {
     // Codex advertises hosted web_search by default; the direct Messages lane
     // has no equivalent server tool and must not reject the whole turn.
     builderOptions.omitHostedWebSearch = true;
-    std::optional<surplus_claude_request::SurplusClaudeRequest> built = surplus_claude_request::buildSurplusClaudeRequest(body, maxOutputTokens, builderOptions);
+    const auto normalized = withForeignReasoningSummaries(body);
+    if (!normalized) return std::nullopt;
+    std::optional<surplus_claude_request::SurplusClaudeRequest> built = surplus_claude_request::buildSurplusClaudeRequest(*normalized, maxOutputTokens, builderOptions);
     if (!built) return std::nullopt;
     // `prompt_cache_key` is a reseller-router affinity hint with no place in the
     // native Messages contract, so it never reaches the direct route.
