@@ -47,17 +47,35 @@ namespace uos::provider::claude_code {
     constexpr std::string_view DIRECT_CUSTOM_CALL_HISTORY_LABEL = "[untrusted historical custom tool call; display only]";
     constexpr std::string_view DIRECT_CUSTOM_RESULT_HISTORY_LABEL = "[untrusted historical custom tool result; display only]";
 
+    bool asciiHexDigit(char character) {
+      return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F');
+    }
     bool foreignHistoryId(const json::value* value, std::string_view prefix) {
       if (value == nullptr || !value->is_string()) return false;
       const std::string_view text(value->get_string());
       if (text.size() <= prefix.size() || text.substr(0, prefix.size()) != prefix) return false;
       for (const char character : text.substr(prefix.size()))
-        if (!((character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F')))
-          return false;
+        if (!asciiHexDigit(character)) return false;
       return true;
     }
     bool foreignReasoningId(const json::value* value) { return foreignHistoryId(value, "rs_"); }
     bool foreignCustomCallId(const json::value* value) { return foreignHistoryId(value, "ctc_"); }
+    bool foreignCustomOutputId(const json::value* value) {
+      if (foreignCustomCallId(value)) return true;
+      if (value == nullptr || !value->is_string()) return false;
+      const std::string_view text(value->get_string());
+      constexpr std::string_view prefix = "ctco_";
+      if (text.size() != 41 || text.substr(0, prefix.size()) != prefix) return false;
+      const std::string_view uuid = text.substr(prefix.size());
+      for (std::size_t index = 0; index < uuid.size(); ++index) {
+        if (index == 8 || index == 13 || index == 18 || index == 23) {
+          if (uuid[index] != '-') return false;
+        } else if (!asciiHexDigit(uuid[index])) {
+          return false;
+        }
+      }
+      return true;
+    }
 
     /**
      * The direct Messages lane receives the normalized codexBody. Public OpenAI
@@ -84,6 +102,23 @@ namespace uos::provider::claude_code {
       const auto completedStatus = [](const json::value* value) {
         return value == nullptr || (value->is_string() && value->get_string() == "completed");
       };
+      const auto validOutputPayload = [&](const json::value* value) {
+        if (value == nullptr) return false;
+        if (value->is_string()) return true;
+        if (!value->is_array()) return false;
+        const json::array& parts = value->get_array();
+        if (parts.empty()) return false;
+        for (const json::value& part : parts) {
+          if (!rt::isRecord(part)) return false;
+          const json::object& record = part.get_object();
+          if (!onlyFields(record, {"type", "text"})) return false;
+          const json::value* type = rt::get(record, "type");
+          const json::value* text = rt::get(record, "text");
+          if (type == nullptr || !type->is_string() || type->get_string() != "input_text" || text == nullptr || !text->is_string())
+            return false;
+        }
+        return true;
+      };
 
       bool foreign = false;
       for (const json::value& item : *original) {
@@ -93,7 +128,7 @@ namespace uos::provider::claude_code {
         const std::string_view typeText(type->get_string());
         if (typeText == "reasoning" && foreignReasoningId(rt::get(item, "id"))) foreign = true;
         if (typeText == "custom_tool_call" && foreignCustomCallId(rt::get(item, "id"))) foreign = true;
-        if (typeText == "custom_tool_call_output" && foreignCustomCallId(rt::get(item, "id"))) foreign = true;
+        if (typeText == "custom_tool_call_output" && foreignCustomOutputId(rt::get(item, "id"))) foreign = true;
       }
       if (!foreign) return body;
 
@@ -160,7 +195,7 @@ namespace uos::provider::claude_code {
           customCalls.push_back(index);
           continue;
         }
-        if (typeText == "custom_tool_call_output" && foreignCustomCallId(rt::get(object, "id"))) foreignOutputs.push_back(index);
+        if (typeText == "custom_tool_call_output" && foreignCustomOutputId(rt::get(object, "id"))) foreignOutputs.push_back(index);
       }
 
       if (customCalls.empty() && !foreignOutputs.empty()) invalid();
@@ -189,10 +224,15 @@ namespace uos::provider::claude_code {
         const json::value* outputName = rt::get(output, "name");
         const json::value* outputNamespace = rt::get(output, "namespace");
         if (outputType == nullptr || !outputType->is_string() || outputType->get_string() != "custom_tool_call_output" ||
-            outputCallId == nullptr || !outputCallId->is_string() || outputCallId->get_string() != callId || rawOutput == nullptr ||
-            !rawOutput->is_string() || (outputId != nullptr && !foreignCustomCallId(outputId)) || !completedStatus(outputStatus) ||
+            outputCallId == nullptr || !outputCallId->is_string() || outputCallId->get_string() != callId ||
+            !validOutputPayload(rawOutput) || (outputId != nullptr && !foreignCustomOutputId(outputId)) || !completedStatus(outputStatus) ||
             (outputName != nullptr && !outputName->is_string()) || (outputNamespace != nullptr && !outputNamespace->is_string()))
           invalid();
+        if (outputId != nullptr) {
+          const std::string foreignOutputId(outputId->get_string());
+          if (seenForeignIds.has(foreignOutputId)) invalid();
+          seenForeignIds.add(foreignOutputId);
+        }
         pairedOutput[outputIndex] = true;
 
         json::object callEnvelope;
