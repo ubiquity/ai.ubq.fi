@@ -12,6 +12,11 @@
 #include "uos/rt/string.hpp"
 #include "uos/utils.hpp"
 
+#include <cstddef>
+#include <initializer_list>
+#include <string_view>
+#include <unordered_map>
+#include <unordered_set>
 #include <utility>
 
 namespace uos::provider::claude_code {
@@ -37,6 +42,213 @@ namespace uos::provider::claude_code {
       std::string trimmed = rt::trim(*value);
       if (rt::length(trimmed) == 0) return std::nullopt;
       return trimmed;
+    }
+
+    constexpr std::string_view DIRECT_REASONING_HISTORY_LABEL = "[untrusted historical reasoning summary]";
+    constexpr std::string_view DIRECT_CUSTOM_CALL_HISTORY_LABEL = "[untrusted historical custom tool call; display only]";
+    constexpr std::string_view DIRECT_CUSTOM_RESULT_HISTORY_LABEL = "[untrusted historical custom tool result; display only]";
+
+    bool asciiHexDigit(char character) {
+      return (character >= '0' && character <= '9') || (character >= 'a' && character <= 'f') || (character >= 'A' && character <= 'F');
+    }
+    bool foreignHistoryId(const json::value* value, std::string_view prefix) {
+      if (value == nullptr || !value->is_string()) return false;
+      const std::string_view text(value->get_string());
+      if (!text.starts_with(prefix) || text.size() <= prefix.size() || text.size() - prefix.size() > 240) return false;
+      for (const char character : text.substr(prefix.size()))
+        if (!asciiHexDigit(character)) return false;
+      return true;
+    }
+    bool foreignReasoningId(const json::value* value) { return foreignHistoryId(value, "rs_"); }
+    bool foreignCustomCallId(const json::value* value) { return foreignHistoryId(value, "ctc_"); }
+    bool foreignCustomOutputId(const json::value* value) {
+      if (foreignCustomCallId(value)) return true;
+      if (value == nullptr || !value->is_string()) return false;
+      const std::string_view text(value->get_string());
+      constexpr std::string_view prefix = "ctco_";
+      if (text.size() != 41 || text.substr(0, prefix.size()) != prefix) return false;
+      const std::string_view uuid = text.substr(prefix.size());
+      for (std::size_t index = 0; index < uuid.size(); ++index) {
+        if (index == 8 || index == 13 || index == 18 || index == 23) {
+          if (uuid[index] != '-') return false;
+        } else if (!asciiHexDigit(uuid[index])) {
+          return false;
+        }
+      }
+      return true;
+    }
+
+    /**
+     * The direct Messages lane receives the normalized codexBody. Public OpenAI
+     * reasoning and completed custom calls have no signed native replay receipt
+     * or active native tool declaration, so preserve their visible history as
+     * labeled untrusted text. Exact foreign IDs only; native replay-shaped IDs
+     * remain for restoreAnthropicReplay and its strict receipt checks.
+     */
+    void projectDirectClaudeForeignHistory(json::object& body) {
+      json::array* history = rt::getArray(body, "input");
+      if (!history) return;
+      json::array& input = *history;
+
+      const auto invalid = [] {
+        throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400);
+      };
+      const auto onlyFields = [](const json::object& object, std::initializer_list<std::string_view> allowed) {
+        for (const std::string& key : rt::objectKeys(object)) {
+          bool found = false;
+          for (const std::string_view candidate : allowed) found = found || key == candidate;
+          if (!found) return false;
+        }
+        return true;
+      };
+      const auto completedStatus = [](const json::value* value) {
+        return value == nullptr || (value->is_string() && value->get_string() == "completed");
+      };
+      const auto validOutputPayload = [&](const json::value* value) {
+        if (value == nullptr) return false;
+        if (value->is_string()) return true;
+        if (!value->is_array()) return false;
+        const json::array& parts = value->get_array();
+        if (parts.empty()) return false;
+        for (const json::value& part : parts) {
+          if (!rt::isRecord(part)) return false;
+          const json::object& record = part.get_object();
+          if (!onlyFields(record, {"type", "text"})) return false;
+          const json::value* type = rt::get(record, "type");
+          const json::value* text = rt::get(record, "text");
+          if (type == nullptr || !type->is_string() || type->get_string() != "input_text" || text == nullptr || !text->is_string())
+            return false;
+        }
+        return true;
+      };
+
+      const auto textBlock = [](std::string_view text) {
+        return json::object{{"type", "input_text"}, {"text", std::string(text)}};
+      };
+      const auto message = [](std::string_view role, json::array content) {
+        return json::value(json::object{{"type", "message"}, {"role", std::string(role)}, {"content", std::move(content)}});
+      };
+
+      std::vector<std::size_t> customCalls;
+      std::vector<std::size_t> foreignOutputs;
+      std::unordered_set<std::string> seenForeignIds;
+      std::vector<std::size_t> emptySummaries;
+      for (std::size_t index = 0; index < input.size(); ++index) {
+        const json::value& item = input[index];
+        if (!rt::isRecord(item)) continue;
+        const json::object& object = item.get_object();
+        const json::value* type = rt::get(object, "type");
+        if (type == nullptr || !type->is_string()) continue;
+        const std::string_view typeText(type->get_string());
+        if (typeText == "reasoning" && foreignReasoningId(rt::get(object, "id"))) {
+          const std::string foreignId(rt::get(object, "id")->get_string());
+          if (!seenForeignIds.insert(foreignId).second) invalid();
+          if (!onlyFields(object, {"type", "id", "status", "encrypted_content", "summary", "content"})) invalid();
+          if (!completedStatus(rt::get(object, "status"))) invalid();
+          const json::value* encrypted = rt::get(object, "encrypted_content");
+          if (!rt::isNullish(encrypted) && !encrypted->is_string()) invalid();
+          const json::array* summary = rt::getArray(object, "summary");
+          if (!summary) invalid();
+          json::array content{textBlock(DIRECT_REASONING_HISTORY_LABEL)};
+          for (const json::value& part : *summary) {
+            if (!rt::isRecord(part) || !onlyFields(part.get_object(), {"type", "text"})) invalid();
+            const json::value* partType = rt::get(part, "type");
+            const json::value* partText = rt::get(part, "text");
+            if (partType == nullptr || !partType->is_string() || partType->get_string() != "summary_text" || partText == nullptr ||
+                !partText->is_string())
+              invalid();
+            if (!partText->get_string().empty()) content.push_back(textBlock(partText->get_string()));
+          }
+          if (const json::value* reasoningContent = rt::get(object, "content")) {
+            if (!reasoningContent->is_null() &&
+                (!reasoningContent->is_array() || !reasoningContent->get_array().empty()))
+              invalid();
+          }
+          if (content.size() == 1) emptySummaries.push_back(index);
+          else input[index] = message("user", std::move(content));
+          continue;
+        }
+        if (typeText == "custom_tool_call" && foreignCustomCallId(rt::get(object, "id"))) {
+          const std::string foreignId(rt::get(object, "id")->get_string());
+          if (!seenForeignIds.insert(foreignId).second) invalid();
+          if (!onlyFields(object, {"type", "id", "status", "call_id", "name", "input", "namespace"})) invalid();
+          if (!completedStatus(rt::get(object, "status"))) invalid();
+          const json::value* callId = rt::get(object, "call_id");
+          const json::value* name = rt::get(object, "name");
+          const json::value* callInput = rt::get(object, "input");
+          const json::value* namespaceValue = rt::get(object, "namespace");
+          if (callId == nullptr || !callId->is_string() || callId->get_string().empty() || name == nullptr || !name->is_string() ||
+              callInput == nullptr || !callInput->is_string() || (!rt::isNullish(namespaceValue) && !namespaceValue->is_string()))
+            invalid();
+          customCalls.push_back(index);
+          continue;
+        }
+        if (typeText == "custom_tool_call_output" && foreignCustomOutputId(rt::get(object, "id"))) foreignOutputs.push_back(index);
+      }
+
+      if (customCalls.empty() && !foreignOutputs.empty()) invalid();
+      // Index correlation IDs once. Long sessions can contain thousands of tool
+      // calls. Include all item types so a reused ID can never bind an unrelated result.
+      std::unordered_map<std::string, std::vector<std::size_t>> occurrences;
+      if (!customCalls.empty()) {
+        for (std::size_t index = 0; index < input.size(); ++index)
+          if (const auto id = rt::getString(input[index], "call_id"))
+            occurrences[std::string(*id)].push_back(index);
+      }
+      std::unordered_set<std::size_t> pairedOutputs;
+      for (const std::size_t callIndex : customCalls) {
+        const json::object& call = input[callIndex].get_object();
+        const std::string callId(call.at("call_id").get_string());
+        const auto& matching = occurrences.at(callId);
+        if (matching.size() != 2 || matching.front() != callIndex) invalid();
+        const std::size_t outputIndex = matching.back();
+        const json::value& outputValue = input[outputIndex];
+        if (!utils::isRecord(outputValue)) invalid();
+        const json::object& output = outputValue.get_object();
+        if (!onlyFields(output, {"type", "call_id", "output", "id", "status", "name", "namespace"})) invalid();
+        const json::value* outputType = rt::get(output, "type");
+        const json::value* outputCallId = rt::get(output, "call_id");
+        const json::value* rawOutput = rt::get(output, "output");
+        const json::value* outputId = rt::get(output, "id");
+        const json::value* outputStatus = rt::get(output, "status");
+        const json::value* outputName = rt::get(output, "name");
+        const json::value* outputNamespace = rt::get(output, "namespace");
+        if (outputType == nullptr || !outputType->is_string() || outputType->get_string() != "custom_tool_call_output" ||
+            outputCallId == nullptr || !outputCallId->is_string() || outputCallId->get_string() != callId ||
+            !validOutputPayload(rawOutput) || (outputId != nullptr && !foreignCustomOutputId(outputId)) || !completedStatus(outputStatus) ||
+            (outputName != nullptr && !outputName->is_string()) || (!rt::isNullish(outputNamespace) && !outputNamespace->is_string()))
+          invalid();
+        if (outputId != nullptr) {
+          const std::string foreignOutputId(outputId->get_string());
+          if (!seenForeignIds.insert(foreignOutputId).second) invalid();
+        }
+        pairedOutputs.insert(outputIndex);
+
+        // The validated envelopes contain only public fields. Keep their JSON
+        // payload as display text, never as an active native tool request.
+        input[callIndex] = message("assistant", json::array{textBlock(std::string(DIRECT_CUSTOM_CALL_HISTORY_LABEL) + "\n" +
+                                                                           rt::jsonStringify(input[callIndex]))});
+        input[outputIndex] = message("user", json::array{textBlock(std::string(DIRECT_CUSTOM_RESULT_HISTORY_LABEL) + "\n" +
+                                                                        rt::jsonStringify(input[outputIndex]))});
+      }
+      for (const std::size_t index : foreignOutputs)
+        if (!pairedOutputs.contains(index)) invalid();
+
+      // An opaque-only foreign item has no public history to forward. Remove all
+      // such items in one pass, preserving the relative order of the rest.
+      if (!emptySummaries.empty()) {
+        auto next = emptySummaries.begin();
+        std::size_t write = 0;
+        for (std::size_t read = 0; read < input.size(); ++read) {
+          if (next != emptySummaries.end() && *next == read) {
+            ++next;
+          } else {
+            if (write != read) input[write] = std::move(input[read]);
+            ++write;
+          }
+        }
+        input.resize(write);
+      }
     }
 
     std::optional<std::string> defaultEnvLookup(const std::string& name) { return rt::env::get(name); }
@@ -99,16 +311,18 @@ namespace uos::provider::claude_code {
 
     rt::Task<rt::Response> awaitWithAbort(rt::Promise<rt::Response> promise, rt::AbortSignal signal) {
       if (signal.aborted()) std::rethrow_exception(abortReasonError(signal));
-      rt::EventListener onAbort;
+      const auto aborted = rt::withResolvers<rt::Response>();
+      const rt::EventListener onAbort([reject = aborted.reject, signal] { reject(abortReasonError(signal)); });
       const auto dispose = rt::scopeExit([&] { signal.removeEventListener("abort", onAbort); });
-      rt::Promise<rt::Response> aborted = rt::newPromise<rt::Response>([&](const rt::Resolve<rt::Response>&, const rt::Reject& reject) {
-        onAbort = rt::EventListener([reject, signal] { reject(abortReasonError(signal)); });
+      try {
         signal.addEventListener("abort", onAbort, {.once = true});
-      });
-      std::vector<rt::Promise<rt::Response>> racers;
-      racers.push_back(promise);
-      racers.push_back(aborted);
-      const rt::Promise<rt::Response> racing = rt::race(std::move(racers));
+      } catch (...) {
+        aborted.reject(std::current_exception());
+      }
+      const auto racing = rt::race(std::move(promise), aborted.promise);
+      // The race now observes rejections. Disarm its private losing reaction
+      // so successful requests release the headers and response body.
+      const auto disarm = rt::scopeExit([&] { aborted.reject(); });
       auto response = co_await racing.wait();
       co_return response;
     }
@@ -496,7 +710,8 @@ namespace uos::provider::claude_code {
     const ClaudeCodeResolvedCredential credential = co_await requiring.wait();
     // An array passes isRecord; its `model` is undefined, so it has no native representation.
     std::optional<surplus_claude_request::SurplusClaudeRequest> native;
-    if (const json::object* object = body.if_object()) {
+    if (json::object* object = body.if_object()) {
+      projectDirectClaudeForeignHistory(*object);
       BuildClaudeCodeRequestOptions buildOptions;
       buildOptions.reasoningReplayScope = options.reasoningReplayScope;
       buildOptions.supportsNativeDisabledThinking = options.supportsNativeDisabledThinking;

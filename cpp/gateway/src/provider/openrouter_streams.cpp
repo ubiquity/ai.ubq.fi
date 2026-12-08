@@ -2,6 +2,7 @@
 #include "uos/provider/openrouter_streams.hpp"
 #include "uos/chat/stream_translation.hpp"
 #include "uos/http.hpp"
+#include "uos/abortable_stream_read.hpp"
 #include "uos/inference_deadline.hpp"
 #include "uos/provider/health.hpp"
 #include "uos/responses_stream.hpp"
@@ -109,31 +110,6 @@ namespace uos::provider::openrouter_streams {
       rt::TextDecoder decoder;
       std::string buffered;
     };
-    rt::Task<ReadResult> raceReaderRead(Reader reader, rt::AbortSignal signal) {
-      rt::EventListener onAbort = [] {};
-      const rt::Promise<ReadResult> aborted = rt::newPromise<ReadResult>([&onAbort, &signal](const rt::Resolve<ReadResult>&, const rt::Reject& reject) {
-        const std::weak_ptr<rt::detail::AbortSignalState> weakSignal = signal.state();
-        onAbort = rt::EventListener([reject, weakSignal] {
-          if (const auto state = weakSignal.lock()) {
-            const rt::AbortSignal active(state);
-            const auto reason = active.reason();
-            reject(rt::isError(reason) ? reason : rt::makeReason(rt::DOMException("The stream was aborted.", "AbortError")));
-          }
-        });
-        signal.addEventListener("abort", onAbort, {.once = true});
-        if (signal.aborted()) onAbort();
-      });
-      std::optional<ReadResult> result;
-      rt::Reason failure;
-      try {
-        std::vector<rt::Promise<ReadResult>> racers{reader.readPromise(), aborted};
-        const auto raced = rt::race(std::move(racers));
-        result = co_await raced.wait();
-      } catch (...) { failure = std::current_exception(); }
-      signal.removeEventListener("abort", onAbort);
-      if (failure) std::rethrow_exception(failure);
-      co_return std::move(*result);
-    }
     class OpenRouterStreamSession : public std::enable_shared_from_this<OpenRouterStreamSession> {
     public:
       OpenRouterStreamSession(Reader reader_, rt::AbortController deadline_, const OpenRouterStreamOptions& options)
@@ -166,7 +142,7 @@ namespace uos::provider::openrouter_streams {
           auto frame = session->frames.shift();
           if (frame) { session->sawFrame = true; session->resetWatchdog(); co_return frame; }
           if (session->eof) co_return std::nullopt;
-          const rt::Promise<ReadResult> reading(raceReaderRead(session->reader, session->signal));
+          const rt::Promise<ReadResult> reading(readStreamWithAbort(session->reader, session->signal));
           const auto result = co_await reading.wait();
           session->eof = result.done;
           session->frames.push(result.done ? nullptr : &*result.value);

@@ -16,6 +16,7 @@
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/memory.hpp"
 #include "uos/rt/kv.hpp"
 #include "uos/rt/test.hpp"
 #include "uos/rt/test_async.hpp"
@@ -403,6 +404,24 @@ ASYNC_TEST("successful attempts carry the credential wire, workspace and normali
     options.fetcher = s.fetch.fetcher();
     RUN_FETCH(s, body(), options);
   }
+}
+
+ASYNC_TEST("completed Claude requests release private headers abort promises") {
+  const auto pending = [] {
+    return rt::memory::snapshot(false).at("caches").at("runtime_pending_promises").at("entries").as_uint64();
+  };
+  const auto before = pending();
+  for (int attempt = 0; attempt < 8; ++attempt) {
+    Scenario s("scenarios", "oauth success");
+    s.fetch.replies->push_back({.status = 200, .headers = jsonHeaders(), .body = anthropicMessage("hi there")});
+    cc::ClaudeCodeAuthenticatedFetchOptions options;
+    options.credential = OAUTH;
+    options.workspace = nullptr;
+    options.fetcher = s.fetch.fetcher();
+    RUN_FETCH(s, body(), options);
+  }
+  co_await rt::microtask();
+  EXPECT_EQ(pending(), before);
 }
 
 ASYNC_TEST("rejections are classified and transport failures become upstream_unreachable") {

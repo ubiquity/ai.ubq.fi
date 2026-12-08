@@ -10,6 +10,7 @@
 #include "uos/rt/async.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/memory.hpp"
 #include "uos/rt/stream.hpp"
 #include "uos/rt/test_async.hpp"
 #include "uos/rt/text_codec.hpp"
@@ -142,6 +143,20 @@ ASYNC_TEST("readAnthropicChatStream frames comments, chunks and [DONE] like Bun"
   co_await expectRun(trailingDone, "trailingDone");
   const rt::Response multiData = bodyResponse(std::string("data: {\"choices\":\ndata: []}\nevent: x\nid: 1\n\ndata: [DONE]\n\n"));
   co_await expectRun(multiData, "multiData");
+}
+
+ASYNC_TEST("Claude chat streams release private abort promises after each successful read") {
+  const auto pending = [] {
+    return rt::memory::snapshot(false).at("caches").at("runtime_pending_promises").at("entries").as_uint64();
+  };
+  const auto before = pending();
+  std::vector<std::string> parts(64, ": ping\n\n");
+  parts.emplace_back("data: [DONE]\n\n");
+  const auto response = chunkedResponse(encoded(std::move(parts)));
+  const auto result = co_await run(response, nullptr);
+  EXPECT_EQ(result.at("frames").as_array().size(), 65u);
+  co_await rt::microtask();
+  EXPECT_EQ(pending(), before);
 }
 
 ASYNC_TEST("readAnthropicChatStream decodes UTF-8 across reads like Bun") {
