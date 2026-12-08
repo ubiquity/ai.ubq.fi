@@ -622,20 +622,24 @@ namespace uos::codex::dispatch {
       co_return;
     }
     const rt::AbortSignal abortSignal = *signal;
+    const auto aborted = rt::withResolvers<void>();
     rt::EventListener onAbort;
     const auto cleanup = rt::scopeExit([&] { abortSignal.removeEventListener("abort", onAbort); });
-    rt::Promise<void> aborted = rt::newPromise<void>([&onAbort, abortSignal](auto, rt::Reject reject) {
-      onAbort = rt::EventListener([abortSignal, reject] { reject(auth_refresh::abortReasonAsError(retryAbortReason(&abortSignal))); });
+    try {
+      onAbort = rt::EventListener([abortSignal, reject = aborted.reject] { reject(auth_refresh::abortReasonAsError(retryAbortReason(&abortSignal))); });
       abortSignal.addEventListener("abort", onAbort, rt::AddEventListenerOptions{.once = true});
       if (abortSignal.aborted()) onAbort();
-    });
+    } catch (...) {
+      aborted.reject(std::current_exception());
+    }
     // The sleeper can finish after the abort race rejects. Call it from the owner
     // that will stay with the child even if the waiting frame is destroyed.
     auto sleeper = std::make_shared<decltype(sleep)>(std::move(sleep));
     auto sleepTask = (*sleeper)(milliseconds);
     rt::Promise<void> sleeping(rt::detail::keepAlive(std::move(sleeper), std::move(sleepTask)));
-    std::vector<rt::Promise<void>> racers{sleeping, aborted};
-    rt::Promise<void> raced = rt::race(std::move(racers));
+    // When the sleeper wins, settle the private abort promise after the
+    // race has selected the outcome to deliver.
+    const rt::Promise<void> raced = rt::race(sleeping, aborted.promise).finally_(aborted.resolve);
     co_await raced.wait();
   }
 

@@ -1,6 +1,6 @@
 #include "uos/runtime/permissions_linux.hpp"
 
-#include "uos/provider/gemini.hpp"
+#include "uos/rt/async.hpp"
 #include "uos/rt/error.hpp"
 #include "uos/rt/fs.hpp"
 #include "uos/rt/number.hpp"
@@ -444,25 +444,6 @@ namespace uos::runtime::permissions_linux {
                                          "/dev/urandom", "/dev/random", "/proc/self"}) {
       addExisting(gateway, name);
     }
-    if (provider::gemini::geminiCliConfigured()) {
-      // Direct HTTPS to the Cloud Code endpoint needs no child process. The
-      // gateway only gains read/write access to the credential it renews.
-      LinuxPermissions cli;
-      const fs::path home = *rt::env::get("HOME");
-      const auto credential = home / ".gemini/antigravity-cli/antigravity-oauth-token";
-      if (fs::exists(credential)) {
-        const std::string canonicalPath = fs::canonical(credential).string();
-        cli.read.push_back(canonicalPath);
-        cli.write.push_back(canonicalPath);
-        // Writers replace the file in place; the directory must be enumerable to read it back.
-        const std::string directory = fs::canonical(credential.parent_path()).string();
-        cli.read.push_back(directory);
-        cli.write.push_back(directory);
-      }
-      gateway.read.insert(gateway.read.end(), cli.read.begin(), cli.read.end());
-      gateway.write.insert(gateway.write.end(), cli.write.begin(), cli.write.end());
-      result.antigravity = cli;
-    }
     return result;
   }
 
@@ -488,7 +469,7 @@ namespace uos::runtime::permissions_linux {
                                                                  const ServiceManagerChecks& checks) {
     const auto refuse = [](std::string reason) { throw rt::JsError("Service-manager confinement check failed: " + reason); };
     if (!support.seccomp) refuse("seccomp thread synchronization is required");
-    if (allowChildProcess) refuse("the Antigravity child-process profile requires Landlock");
+    if (allowChildProcess) refuse("child-process grants require Landlock");
     if (!checks.nonRoot) refuse("the gateway must run as a non-root user");
     if (!checks.emptyCapabilities) refuse("the capability sets, including the bounding set, must be empty");
     if (!checks.noNewPrivileges) refuse("NoNewPrivileges is required");

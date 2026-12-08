@@ -24,6 +24,7 @@ namespace uos::provider::surplus_claude_request {
     };
     // `Readonly<{ tools: JsonRecord[]; toolNames: Map<string, ClaudeToolName> }>`
     struct ToolProjection {
+      bool directClaude = false;
       std::vector<JsonRecord> tools;
       rt::OrderedMap<std::string, ClaudeToolName> toolNames;
     };
@@ -205,12 +206,42 @@ namespace uos::provider::surplus_claude_request {
       return nullNamespace ? std::optional<std::string>(std::string(name->get_string())) : std::nullopt;
     }
 
+    // Older Claude streams could publish "" for a completed no-argument call.
+    // Recover only public history and a matching declaration that admits {}.
+    // Other JSON Schema constraints require a full validator and fail closed.
+    bool permitsLegacyEmptyArguments(const JsonRecord& item, const ToolProjection& projection, const std::string& name) {
+      if (!projection.directClaude) return false;
+      const auto* status = rt::get(item, "status");
+      if (status && !equals(status, "completed")) return false;
+      const auto* id = rt::get(item, "id");
+      static const rt::Regex FOREIGN_FUNCTION_ID("^fc_[a-fA-F0-9]{1,240}$");
+      if (!rt::isNullish(id) && (!id->is_string() || !FOREIGN_FUNCTION_ID.test(id->get_string()))) return false;
+      const auto* original = projection.toolNames.get(name);
+      if (!original || original->name != rt::getString(item, "name") || original->namespace_ != rt::getString(item, "namespace")) return false;
+      for (const auto& tool : projection.tools) {
+        if (!equals(rt::get(tool, "name"), name)) continue;
+        const auto& schema = tool.at("input_schema").as_object();
+        if (!equals(rt::get(schema, "type"), "object")) return false;
+        for (const auto& property : schema) {
+          const auto key = property.key();
+          if (key == "required") {
+            if (!property.value().is_array() || !property.value().get_array().empty()) return false;
+          } else if (key != "type" && key != "properties" && key != "additionalProperties" &&
+                     key != "title" && key != "description") return false;
+        }
+        return true;
+      }
+      return false;
+    }
+
     std::optional<JsonRecord> nativeToolUse(const JsonRecord& item, const ToolProjection& projection) {
       const json::value* callId = rt::get(item, "call_id");
       if (!callId || !callId->is_string() || callId->get_string().empty()) return std::nullopt;
       std::optional<std::string> name = projectedToolName(item, projection);
       if (!name || name->empty()) return std::nullopt;
-      std::optional<JsonRecord> args = functionArguments(rt::get(item, "arguments"));
+      const auto* arguments = rt::get(item, "arguments");
+      std::optional<JsonRecord> args = equals(arguments, "") && permitsLegacyEmptyArguments(item, projection, *name)
+                                         ? std::optional<JsonRecord>(JsonRecord{}) : functionArguments(arguments);
       if (!args) return std::nullopt;
       JsonRecord block;
       block["type"] = "tool_use";
@@ -730,6 +761,7 @@ namespace uos::provider::surplus_claude_request {
       if (!equals(rt::get(block, "type"), "text")) return std::nullopt;
     std::optional<ToolProjection> projection = nativeTools(rt::get(body, "tools"), options.omitHostedWebSearch == true);
     if (!projection) return std::nullopt;
+    projection->directClaude = options.provider == "claude_code";
     std::optional<std::vector<NativeMessage>> messages = nativeRequestMessages(body, *system, *projection, options);
     if (!messages) return std::nullopt;
     const std::optional<JsonRecord> reasoning =

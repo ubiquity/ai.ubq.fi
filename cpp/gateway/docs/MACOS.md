@@ -240,5 +240,6 @@ libregexp 0.18.0 and minimum macOS 26.0. The sandboxed version command printed
   closure, ELF native artifacts and Linux confinement. The linked gateway reached the runtime closure
   check with a private synthetic manifest and exited 1 with `runtime closure platform is unsupported`.
   Idle gateway RSS remains unmeasured.
-- Production same-binary acceptance, Mac service activation, Linux/Pi regression execution,
+- The packaged binary now has an owner-local `--mac-service <state-root> <package-root>` entrypoint for the login LaunchAgent. It runs the ordinary application and KV paths on `0.0.0.0:7999` but does not claim the sealed Linux package or Landlock/seccomp bootstrap.
+- Production same-binary acceptance, Linux/Pi regression execution,
   and other sanitizer, fuzz and performance profiles remain separate work.

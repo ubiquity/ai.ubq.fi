@@ -1,5 +1,6 @@
 #include "uos/provider/anthropic_chat_stream.hpp"
 
+#include "uos/abortable_stream_read.hpp"
 #include "uos/inference_deadline.hpp"
 #include "uos/responses_stream.hpp"
 #include "uos/rt/clock.hpp"
@@ -111,33 +112,6 @@ namespace uos::provider::anthropic_chat_stream {
       return rt::isError(signal.reason()) ? signal.reason() : rt::makeReason(rt::DOMException("Claude Chat was aborted.", "AbortError"));
     }
 
-    rt::Task<ReadResult> read(rt::ReadableStreamDefaultReader<rt::ByteChunk> reader, rt::AbortSignal signal) {
-      rt::EventListener abort = [] {};
-      const rt::Promise<ReadResult> rejected = rt::newPromise<ReadResult>([&abort, &signal](const rt::Resolve<ReadResult>&, const rt::Reject& reject) {
-        std::weak_ptr weakSignal = signal.state();
-        abort = rt::EventListener([reject, weakSignal] {
-          if (auto state = weakSignal.lock()) reject(abortedError(rt::AbortSignal(state)));
-        });
-        signal.addEventListener("abort", abort, {.once = true});
-        if (signal.aborted()) abort();
-      });
-      std::optional<ReadResult> result;
-      rt::Reason failure;
-      try {
-        const rt::Promise<ReadResult> pending = reader.readPromise();
-        std::vector<rt::Promise<ReadResult>> racers{pending, rejected};
-        const rt::Promise<ReadResult> race = rt::race(std::move(racers));
-        result = co_await race.wait();
-      } catch (...) {
-        failure = std::current_exception();
-      }
-      signal.removeEventListener("abort", abort);
-      if (failure) {
-        std::rethrow_exception(failure);
-      }
-      co_return std::move(*result);
-    }
-
     rt::Reason readFailure(const rt::Reason& error, const rt::AbortSignal& downstream, const rt::AbortSignal& deadline) {
       if (downstream.aborted()) return abortedError(downstream);
       if (deadline.aborted())
@@ -181,7 +155,7 @@ namespace uos::provider::anthropic_chat_stream {
       bool returning = false;
       try {
         for (;;) {
-          const ReadResult next = co_await read(reader, signal);
+          const ReadResult next = co_await readStreamWithAbort(reader, signal, abortedError);
           Frames::Push push{.incoming = next.done ? nullptr : &*next.value};
           bool finished = false;
           for (;;) {
