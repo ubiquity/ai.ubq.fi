@@ -769,3 +769,30 @@ ASYNC_TEST("foreign reasoning and custom tools keep SDK metadata off the native 
   expectRealPostSwitchHistory(outcome.captured.front());
   EXPECT(rt::jsonStringify(outcome.captured.front()).find("SDK metadata marker") == std::string::npos);
 }
+
+ASYNC_TEST("retired no-argument tool calls with no current tools retain the literal empty string only as text") {
+  json::object call{{"type", "function_call"}, {"namespace", "collaboration"}, {"name", "list_agents"},
+                    {"call_id", "old_list"}, {"arguments", ""}};
+  const json::object result{{"type", "function_call_output"}, {"call_id", "old_list"}, {"output", "no agents"}};
+  const json::object followup{{"role", "user"}, {"content", "Report now"}};
+  for (const auto args : {"", "invalid", "[]"}) {
+    call["arguments"] = args;
+    auto body = codexBody(json::array{call, result, followup});
+    body["tools"] = json::array{};
+    AWAIT(outcome, directCapture(std::move(body)));
+    if (*args) {
+      EXPECT_EQ(outcome.status, 400);
+      EXPECT_EQ(outcome.calls, 0u);
+      continue;
+    }
+    ASSERT_EQ(outcome.status, 200);
+    ASSERT_EQ(outcome.captured.size(), 1u);
+    const auto& native = outcome.captured.front();
+    EXPECT(!native.contains("tools"));
+    const auto& content = native.at("messages").as_array().front().as_object().at("content").as_array().front();
+    EXPECT_EQ(rt::getString(content, "type").value(), "text");
+    const auto callText = std::string(rt::getString(content, "text").value());
+    const auto envelope = envelopeAfter(callText, "[historical unavailable tool call; display only]");
+    EXPECT_EQ(rt::getString(envelope, "arguments").value(), "");
+  }
+}

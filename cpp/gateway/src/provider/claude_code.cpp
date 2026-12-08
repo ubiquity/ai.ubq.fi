@@ -222,8 +222,17 @@ namespace uos::provider::claude_code {
           if (!ns || !name || (!rt::isNullish(id) && !foreignHistoryId(id, "fc_"))) continue;
           const auto namespaceIt = declared.find(std::string(*ns));
           if (namespaceIt != declared.end() && namespaceIt->second.contains(std::string(*name))) continue;
-          if (!completedStatus(rt::get(object, "status")) || !rt::getString(object, "arguments") ||
+          static const rt::Regex VALID_TOOL_NAME("^[A-Za-z0-9_-]{1,64}$");
+          const auto args = rt::getString(object, "arguments");
+          if (!completedStatus(rt::get(object, "status")) || !args || !VALID_TOOL_NAME.test(*ns) || !VALID_TOOL_NAME.test(*name) ||
               rt::getString(object, "call_id").value_or("").empty() || !rt::isNullish(rt::get(object, "encrypted_function_args"))) invalid();
+          // Older no-argument calls sometimes contain an empty string. This
+          // display-only envelope preserves it literally, without inferring {}.
+          if (!args->empty()) {
+            bool validArguments = false;
+            try { validArguments = rt::jsonParse(*args).is_object(); } catch (const rt::JsError&) {}
+            if (!validArguments) invalid();
+          }
           historicalCalls.push_back(index);
         }
         if (typeText == "custom_tool_call_output" && foreignCustomOutputId(rt::get(object, "id"))) foreignOutputs.push_back(index);
