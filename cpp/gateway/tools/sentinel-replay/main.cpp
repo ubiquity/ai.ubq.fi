@@ -21,6 +21,7 @@
 #include "uos/sentinel/upstream_capture.hpp"
 #include "uos/utils.hpp"
 
+#include <algorithm>
 #include <cstdio>
 #include <fstream>
 #include <iterator>
@@ -125,6 +126,30 @@ namespace {
     return expected.terminalType && (*expected.terminalType == "eof" || *expected.terminalType == "response.failed");
   }
 
+  bool transportFailureExpected(const ExpectedObservation& expected) {
+    const auto isTransportKind = [](const std::optional<std::string>& kind) {
+      if (!kind) return false;
+      return *kind == "fetch_error" || *kind == "network_error" || *kind == "transport_error" ||
+             *kind == "upstream_unreachable" || *kind == "codex_upstream_unreachable" ||
+             *kind == "openrouter_upstream_unreachable";
+    };
+    if (isTransportKind(expected.failureKind) || isTransportKind(expected.clientFailureKind)) return true;
+    return expected.status >= 500;
+  }
+
+  bool terminalFailureExpected(const ExpectedObservation& expected, const std::string& terminalType) {
+    if (terminalType == "response.completed" || terminalType == "[DONE]") return false;
+    if (expected.terminalType && *expected.terminalType == terminalType) return true;
+    if (terminalType == "error" && expected.terminalType && *expected.terminalType == "http.error") return true;
+    if (terminalType == "response.failed" && expected.terminalType && *expected.terminalType == "error") return true;
+    return false;
+  }
+
+  bool upstreamHttpErrorExpected(const ExpectedObservation& expected, int upstreamStatus) {
+    if (expected.status == static_cast<double>(upstreamStatus)) return true;
+    return upstreamStatus >= 500 && expected.status >= 500;
+  }
+
   json::object routes() {
     return json::object{{"chatgpt_codex", std::string(CODEX_ROUTE)}, {"claude_code", std::string(CLAUDE_ROUTE)},
       {"surplus", std::string(SURPLUS_ROUTE)}, {"metered", std::string(METERED_ROUTE)}, {"cerebras", std::string(CEREBRAS_ROUTE)},
@@ -210,6 +235,9 @@ namespace {
         if (terminalType == "response.completed") {
           observation.verdict = "not_reproduced";
           observation.classification = "completed";
+        } else if (terminalFailureExpected(expected, terminalType)) {
+          observation.verdict = "reproduced";
+          observation.classification = "replayed_terminal_failure";
         } else {
           observation.verdict = "not_reproduced";
           observation.classification = "upstream_terminal";
@@ -239,16 +267,20 @@ namespace {
       co_return observation;
     }
     const std::string provider = trace.attempts.front().provider;
-    if (provider != "chatgpt_codex") {
-      // The fixed consumer replays the Codex Responses wire only. Other
-      // provider projections are not recreated here.
+    const bool codexOnly = std::all_of(trace.attempts.begin(), trace.attempts.end(),
+      [](const SentinelUpstreamAttempt& attempt) { return attempt.provider == "chatgpt_codex"; });
+    if (!codexOnly) {
+      // The fixed consumer replays the Codex Responses wire only. Mixed
+      // provider chains need the gateway's fallback decision, not just an
+      // upstream transport, so report them explicitly rather than pretending
+      // the trace is unavailable.
       observation.verdict = "unsupported";
-      observation.classification = "provider_projection_unsupported";
+      observation.classification = provider == "chatgpt_codex" ? "multi_provider_projection_unsupported" : "provider_projection_unsupported";
       observation.provider = provider;
       co_return observation;
     }
     for (const SentinelUpstreamAttempt& attempt : trace.attempts) {
-      if (attempt.provider != provider || !safeTerminal(attempt)) {
+      if (!safeTerminal(attempt)) {
         fail(observation, "upstream_attempt_unsupported");
         co_return observation;
       }
@@ -298,7 +330,7 @@ namespace {
           co_return observation;
         }
         observation.classification = "transport_error";
-        observation.verdict = "unavailable";
+        observation.verdict = transportFailureExpected(expected) ? "reproduced" : "not_reproduced";
         observation.transportFailed = true;
         break;
       }
@@ -310,8 +342,9 @@ namespace {
       const std::optional<std::string> contentType = response.headers().get("content-type");
       if (attempt.status >= 400) {
         co_await drain(response);
-        observation.classification = "replayed_http_error";
-        observation.verdict = "not_reproduced";
+        const bool replayed = upstreamHttpErrorExpected(expected, static_cast<int>(*attempt.status));
+        observation.classification = replayed ? "replayed_expected_http_error" : "replayed_http_error";
+        observation.verdict = replayed ? "reproduced" : "not_reproduced";
         break;
       }
       if (bodylessStatus(response.status())) {
@@ -346,9 +379,10 @@ namespace {
     co_return observation;
   }
 
-  void emit(const Observation& observation) {
+  void emit(const Observation& observation, std::string_view testCase = {}) {
     json::object out;
     out["version"] = 1;
+    if (!testCase.empty()) out["case"] = std::string(testCase);
     out["verdict"] = observation.verdict;
     out["class"] = observation.classification;
     out["provider"] = observation.provider;
@@ -379,19 +413,132 @@ namespace {
     return trace;
   }
 
+  SentinelUpstreamAttempt sseAttempt(const std::string& terminal, std::initializer_list<std::string> events) {
+    SentinelUpstreamAttempt attempt;
+    attempt.provider = "chatgpt_codex";
+    attempt.status = 200;
+    attempt.content_type = "text/event-stream";
+    attempt.terminal = terminal;
+    for (const std::string& event : events) attempt.chunks_base64.push_back(uos::rt::btoa(event));
+    return attempt;
+  }
+
+  std::optional<SentinelUpstreamTrace> syntheticMultiAttemptReadError() {
+    const std::string created = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n";
+    const std::string completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n";
+    SentinelUpstreamTrace trace;
+    trace.version = 1;
+    trace.attempts.push_back(sseAttempt("eof", {created, completed}));
+    trace.attempts.push_back(sseAttempt("read_error", {created}));
+    return trace;
+  }
+
+  std::optional<SentinelUpstreamTrace> syntheticTerminalFailure() {
+    const std::string created = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n";
+    const std::string failed = "event: response.failed\ndata: {\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"server_error\"}}}\n\n";
+    SentinelUpstreamTrace trace;
+    trace.version = 1;
+    trace.attempts.push_back(sseAttempt("eof", {created, failed}));
+    return trace;
+  }
+
+  std::optional<SentinelUpstreamTrace> syntheticFetchError() {
+    SentinelUpstreamAttempt attempt;
+    attempt.provider = "chatgpt_codex";
+    attempt.terminal = "fetch_error";
+    SentinelUpstreamTrace trace;
+    trace.version = 1;
+    trace.attempts.push_back(std::move(attempt));
+    return trace;
+  }
+
+  std::optional<SentinelUpstreamTrace> syntheticMixedProvider() {
+    const std::string completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n";
+    SentinelUpstreamTrace trace;
+    trace.version = 1;
+    trace.attempts.push_back(sseAttempt("eof", {completed}));
+    SentinelUpstreamAttempt fallback;
+    fallback.provider = "surplus";
+    fallback.terminal = "fetch_error";
+    trace.attempts.push_back(std::move(fallback));
+    return trace;
+  }
+
+  std::optional<SentinelUpstreamTrace> syntheticHttpError() {
+    SentinelUpstreamAttempt attempt;
+    attempt.provider = "chatgpt_codex";
+    attempt.status = 500;
+    attempt.content_type = "application/json";
+    attempt.terminal = "eof";
+    attempt.chunks_base64.push_back(uos::rt::btoa(std::string("{\"error\":{\"message\":\"upstream\",\"type\":\"server_error\"}}")));
+    SentinelUpstreamTrace trace;
+    trace.version = 1;
+    trace.attempts.push_back(std::move(attempt));
+    return trace;
+  }
+
+  std::optional<SentinelUpstreamTrace> syntheticClientHttpError() {
+    SentinelUpstreamAttempt attempt;
+    attempt.provider = "chatgpt_codex";
+    attempt.status = 400;
+    attempt.content_type = "application/json";
+    attempt.terminal = "eof";
+    attempt.chunks_base64.push_back(uos::rt::btoa(std::string("{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}")));
+    SentinelUpstreamTrace trace;
+    trace.version = 1;
+    trace.attempts.push_back(std::move(attempt));
+    return trace;
+  }
+
+  std::optional<SentinelUpstreamTrace> syntheticTruncated() {
+    std::optional<SentinelUpstreamTrace> trace = syntheticTrace(true);
+    if (trace) trace->bytes_truncated = true;
+    return trace;
+  }
+
   int selftest() {
-    RequestEnvelope request{.endpoint = "/v1/responses", .contentType = "application/json", .body = "{}"};
-    ExpectedObservation expected;
-    expected.failureKind = "read_error";
-    expected.status = 502;
-    auto truncated = syntheticTrace(false);
-    auto complete = syntheticTrace(true);
-    if (!truncated || !complete) return 2;
-    const auto first = rt::blockOn(replay(request, *truncated, expected));
-    const auto second = rt::blockOn(replay(request, *complete, expected));
-    emit(first);
-    emit(second);
-    return first.verdict == "reproduced" && second.verdict == "not_reproduced" ? 0 : 1;
+    const RequestEnvelope request{.endpoint = "/v1/responses", .contentType = "application/json", .body = "{}"};
+    int failures = 0;
+    const auto expect = [&](std::string_view name, const std::optional<SentinelUpstreamTrace>& trace,
+                            ExpectedObservation expected, std::string_view verdict, std::string_view classification) {
+      if (!trace) {
+        std::fprintf(stderr, "selftest case %.*s has no trace\n", static_cast<int>(name.size()), name.data());
+        failures += 1;
+        return;
+      }
+      const Observation observed = rt::blockOn(replay(request, *trace, expected));
+      emit(observed, name);
+      if (std::string_view(observed.verdict) != verdict || std::string_view(observed.classification) != classification) failures += 1;
+    };
+
+    ExpectedObservation readError;
+    readError.failureKind = "read_error";
+    readError.status = 502;
+    readError.stream = true;
+    ExpectedObservation complete;
+    complete.status = 200;
+    complete.stream = true;
+    ExpectedObservation transport;
+    transport.failureKind = "codex_upstream_unreachable";
+    transport.status = 502;
+    ExpectedObservation terminalFailure;
+    terminalFailure.terminalType = "response.failed";
+    terminalFailure.status = 200;
+    terminalFailure.stream = true;
+    ExpectedObservation clientHttpError;
+    clientHttpError.terminalType = "http.error";
+    clientHttpError.status = 404;
+
+    expect("premature_eof_reproduced", syntheticTrace(false), readError, "reproduced", "premature_eof");
+    expect("complete_not_reproduced", syntheticTrace(true), complete, "not_reproduced", "completed");
+    expect("multi_attempt_read_error_reproduced", syntheticMultiAttemptReadError(), readError, "reproduced", "read_error");
+    expect("terminal_failure_reproduced", syntheticTerminalFailure(), terminalFailure, "reproduced", "replayed_terminal_failure");
+    expect("fetch_error_reproduced", syntheticFetchError(), transport, "reproduced", "transport_error");
+    expect("mixed_provider_unsupported", syntheticMixedProvider(), transport, "unsupported", "multi_provider_projection_unsupported");
+    expect("http_error_reproduced", syntheticHttpError(), transport, "reproduced", "replayed_expected_http_error");
+    expect("client_http_error_not_reproduced", syntheticClientHttpError(), clientHttpError, "not_reproduced", "replayed_http_error");
+    expect("truncated_unavailable", syntheticTruncated(), readError, "unavailable", "upstream_trace_truncated");
+    return failures == 0 ? 0 : 1;
   }
 }
 
