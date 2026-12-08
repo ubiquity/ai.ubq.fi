@@ -116,7 +116,11 @@ namespace {
     const auto* streamError = rs::responsesStreamErrorOf(error);
     if (streamError && streamError->kind == "premature_eof") return 502;
     if (streamError && streamError->kind == "inactivity_timeout") return 504;
-    try { std::rethrow_exception(error); }
+    // readResponsesStream preserves transport failures in causeValue. Inspect
+    // that typed cause rather than losing ECONNRESET behind the read wrapper.
+    const auto transportError = streamError && streamError->kind == "read_error" ? streamError->causeValue : error;
+    if (!transportError) return std::nullopt;
+    try { std::rethrow_exception(transportError); }
     catch (const rt::FetchError& fetchError) {
       if (fetchError.code == "ECONNRESET") return 502;
     }
