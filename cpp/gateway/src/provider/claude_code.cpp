@@ -12,6 +12,7 @@
 #include "uos/rt/string.hpp"
 #include "uos/utils.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <initializer_list>
 #include <string_view>
@@ -105,9 +106,9 @@ namespace uos::provider::claude_code {
      * labeled untrusted text. Exact foreign IDs only; native replay-shaped IDs
      * remain for restoreAnthropicReplay and its strict receipt checks.
      */
-    void projectDirectClaudeForeignHistory(json::object& body) {
+    std::size_t projectDirectClaudeForeignHistory(json::object& body) {
       json::array* history = rt::getArray(body, "input");
-      if (!history) return;
+      if (!history) return 0;
       json::array& input = *history;
 
       const auto invalid = [] {
@@ -326,6 +327,102 @@ namespace uos::provider::claude_code {
           }
         }
         input.resize(write);
+      }
+      return lastUserTurn - static_cast<std::size_t>(std::lower_bound(emptySummaries.begin(), emptySummaries.end(), lastUserTurn) - emptySummaries.begin());
+    }
+
+    // Anthropic requires the results of a tool-use group at the start of its
+    // immediately following user message. A display-only sibling or interleaved
+    // agent text can break that prefix even for a tool still in today's catalog.
+    void preserveHistoricalToolOrder(const json::object& request, std::size_t boundary, json::object& native) {
+      if (!boundary) return;
+      auto& messages = native.at("messages").as_array();
+      struct Pair {
+        std::size_t useMessage = 0;
+        json::object* use = nullptr;
+        json::object* result = nullptr;
+        bool repeated = false;
+        bool adjacent = false;
+        const json::object* publicCall = nullptr;
+        bool publicResult = false;
+        std::size_t occurrences = 0;
+      };
+      std::unordered_map<std::string, Pair> pairs;
+      for (std::size_t i = 0; i < messages.size(); ++i) {
+        bool resultPrefix = true;
+        for (auto& block : messages[i].as_object().at("content").as_array()) {
+          auto& content = block.as_object();
+          const auto type = rt::getString(content, "type");
+          if (type == "tool_result") {
+            auto& pair = pairs[std::string(content.at("tool_use_id").as_string())];
+            if (pair.result) pair.repeated = true;
+            pair.result = &content;
+            pair.adjacent = resultPrefix && pair.use && pair.useMessage + 1 == i;
+            resultPrefix = pair.adjacent && !pair.repeated;
+          } else {
+            resultPrefix = false;
+            if (type == "tool_use") {
+              auto& pair = pairs[std::string(content.at("id").as_string())];
+              if (pair.use) pair.repeated = true;
+              pair.use = &content;
+              pair.useMessage = i;
+            }
+          }
+        }
+      }
+      const auto needsDisplay = [](const Pair& pair) { return pair.use && pair.result && !pair.repeated && !pair.adjacent; };
+      if (std::none_of(pairs.begin(), pairs.end(), [&](const auto& e) { return needsDisplay(e.second); })) return;
+
+      // Only ordinary public input before the newest user prompt can be
+      // downgraded. A private signed replay group has no eligible public call.
+      const auto& input = request.at("input").as_array();
+      for (std::size_t i = 0; i < input.size(); ++i) {
+        const auto& item = input[i];
+        const auto callId = rt::getString(item, "call_id");
+        if (!callId) continue;
+        const auto found = pairs.find(std::string(*callId));
+        if (found == pairs.end() || !needsDisplay(found->second)) continue;
+        auto& pair = found->second;
+        ++pair.occurrences;
+        if (i >= boundary) continue;
+        const auto status = rt::getString(item, "status");
+        if (status && status != "completed") continue;
+        const auto* id = rt::get(item, "id");
+        const auto type = rt::getString(item, "type");
+        if (type == "function_call" && (rt::isNullish(id) || foreignHistoryId(id, "fc_")) &&
+            rt::isNullish(rt::get(item, "encrypted_function_args"))) pair.publicCall = item.if_object();
+        if (type == "function_call_output" && pair.publicCall) pair.publicResult = true;
+      }
+      const auto display = [](json::object& block, std::string_view label, const json::object& visible) {
+        json::object next{{"type", "text"}, {"text", "[historical " + std::string(label) + "; display only]\n" + rt::jsonStringify(visible)}};
+        if (const auto* control = rt::get(block, "cache_control")) next["cache_control"] = *control;
+        block = std::move(next);
+      };
+      std::unordered_map<const json::object*, json::array> nestedOutputs;
+      for (auto& [id, pair] : pairs) {
+        if (!needsDisplay(pair) || pair.occurrences != 2 || !pair.publicCall || !pair.publicResult) continue;
+        const auto& call = *pair.publicCall;
+        json::object visible{{"call_id", id}, {"name", call.at("name")}, {"arguments", call.at("arguments")}};
+        if (const auto* ns = rt::get(call, "namespace")) visible["namespace"] = *ns;
+        display(*pair.use, "tool call", visible);
+        json::object result{{"call_id", id}};
+        auto& output = pair.result->at("content");
+        if (output.is_array()) nestedOutputs.emplace(pair.result, std::move(output.as_array()));
+        else result["output"] = std::move(output);
+        display(*pair.result, "tool result", result);
+      }
+      // A tool result may contain actual images. Preserve their native content
+      // blocks, in place after the public label, instead of serializing pixels.
+      if (!nestedOutputs.empty()) for (auto& message : messages) {
+        auto& blocks = message.as_object().at("content").as_array();
+        if (std::none_of(blocks.begin(), blocks.end(), [&](const auto& block) { return nestedOutputs.contains(block.if_object()); })) continue;
+        json::array expanded;
+        for (auto& block : blocks) {
+          const auto nested = nestedOutputs.find(block.if_object());
+          expanded.push_back(std::move(block));
+          if (nested != nestedOutputs.end()) for (auto& part : nested->second) expanded.push_back(std::move(part));
+        }
+        blocks = std::move(expanded);
       }
     }
 
@@ -789,7 +886,7 @@ namespace uos::provider::claude_code {
     // An array passes isRecord; its `model` is undefined, so it has no native representation.
     std::optional<surplus_claude_request::SurplusClaudeRequest> native;
     if (json::object* object = body.if_object()) {
-      projectDirectClaudeForeignHistory(*object);
+      const auto historyBoundary = projectDirectClaudeForeignHistory(*object);
       BuildClaudeCodeRequestOptions buildOptions;
       buildOptions.reasoningReplayScope = options.reasoningReplayScope;
       buildOptions.supportsNativeDisabledThinking = options.supportsNativeDisabledThinking;
@@ -799,6 +896,7 @@ namespace uos::provider::claude_code {
       // key request must stay a plain API request.
       buildOptions.systemAttribution = credential.kind == "oauth";
       native = buildClaudeCodeRequest(*object, buildOptions);
+      if (native) preserveHistoricalToolOrder(*object, historyBoundary, native->body);
     }
     if (!native) {
       throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400);

@@ -13,6 +13,7 @@
 #include "uos/rt/json.hpp"
 #include "uos/rt/test_async.hpp"
 
+#include <algorithm>
 #include <memory>
 #include <optional>
 #include <string>
@@ -794,5 +795,64 @@ ASYNC_TEST("retired no-argument tool calls with no current tools retain the lite
     const auto callText = std::string(rt::getString(content, "text").value());
     const auto envelope = envelopeAfter(callText, "[historical unavailable tool call; display only]");
     EXPECT_EQ(rt::getString(envelope, "arguments").value(), "");
+  }
+}
+
+ASYNC_TEST("parallel historical results remain ordered and all native tool calls have immediate leading results") {
+  const json::object retired{{"type", "function_call"}, {"namespace", "mcp__codex_tui"}, {"name", "read_thread"}, {"call_id", "old"}, {"arguments", "{}"}};
+  const json::object active{{"type", "function_call"}, {"namespace", "clock"}, {"name", "curr_time"}, {"call_id", "clock"}, {"arguments", "{}"}};
+  const json::object oldResult{{"type", "function_call_output"}, {"call_id", "old"}, {"output", "earlier retired output"}};
+  const json::object activeResult{{"type", "function_call_output"}, {"call_id", "clock"}, {"output", json::array{
+    json::object{{"type", "input_text"}, {"text", "earlier clock output"}},
+    json::object{{"type", "input_image"}, {"image_url", "https://example.test/output.png"}}
+  }}};
+  const json::object followup{{"role", "user"}, {"content", "follow-up prompt"}};
+  auto current = active;
+  current["call_id"] = "after";
+  const json::object currentResult{{"type", "function_call_output"}, {"call_id", "after"}, {"output", "current result"}};
+  for (bool retiredFirst : {false, true}) {
+    for (bool retiredResultFirst : {false, true}) {
+      json::array history{retiredFirst ? retired : active, retiredFirst ? active : retired,
+                          retiredResultFirst ? oldResult : activeResult, retiredResultFirst ? activeResult : oldResult,
+                          followup, current, currentResult};
+      AWAIT(outcome, directCapture(codexBody(std::move(history))));
+      ASSERT_EQ(outcome.status, 200);
+      const auto& messages = outcome.captured.at(0).at("messages").as_array();
+      std::vector<std::string> pending;
+      std::vector<std::string> nativeCalls;
+      for (const auto& msg : messages) {
+        const auto& content = msg.as_object().at("content").as_array();
+        const auto role = rt::getString(msg, "role");
+        bool prefix = true;
+        for (const auto& part : content) {
+          const auto type = rt::getString(part, "type");
+          if (type == "tool_result") {
+            EXPECT(role == "user");
+            EXPECT(prefix);
+            const std::string id(rt::getString(part, "tool_use_id").value());
+            const auto found = std::find(pending.begin(), pending.end(), id);
+            ASSERT(found != pending.end());
+            pending.erase(found);
+          } else {
+            prefix = false;
+            if (role == "user") EXPECT(pending.empty());
+            if (type == "tool_use") {
+              EXPECT(role == "assistant");
+              const std::string id(rt::getString(part, "id").value());
+              pending.push_back(id);
+              nativeCalls.push_back(id);
+            }
+          }
+        }
+        if (role == "user") EXPECT(pending.empty());
+      }
+      EXPECT(pending.empty());
+      EXPECT(std::find(nativeCalls.begin(), nativeCalls.end(), "after") != nativeCalls.end());
+      EXPECT_EQ(std::find(nativeCalls.begin(), nativeCalls.end(), "clock") != nativeCalls.end(), !retiredResultFirst);
+      const auto wire = rt::jsonStringify(messages);
+      EXPECT_EQ(wire.find("earlier retired output") < wire.find("earlier clock output"), retiredResultFirst);
+      EXPECT(wire.find("earlier clock output") < wire.find("follow-up prompt"));
+      EXPECT(wire.find("https://example.test/output.png") != std::string::npos);
+    }
   }
 }
