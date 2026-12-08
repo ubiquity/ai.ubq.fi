@@ -78,6 +78,26 @@ namespace uos::provider::claude_code {
       return true;
     }
 
+    using NamespacedFunctions = std::unordered_map<std::string, std::unordered_set<std::string>>;
+    NamespacedFunctions declaredNamespacedFunctions(const json::object& body) {
+      NamespacedFunctions names;
+      const auto* tools = rt::getArray(body, "tools");
+      if (!tools) return names;
+      for (const auto& tool : *tools) {
+        const auto name = rt::getString(tool, "name");
+        const auto type = rt::getString(tool, "type");
+        if (!name) continue;
+        if (type == "function") {
+          if (const auto ns = rt::getString(tool, "namespace")) names[std::string(*ns)].emplace(*name);
+        } else if (type == "namespace") {
+          if (const auto* nested = rt::getArray(tool, "tools"))
+            for (const auto& function : *nested)
+              if (const auto nestedName = rt::getString(function, "name")) names[std::string(*name)].emplace(*nestedName);
+        }
+      }
+      return names;
+    }
+
     /**
      * The direct Messages lane receives the normalized codexBody. Public OpenAI
      * reasoning and completed custom calls have no signed native replay receipt
@@ -95,6 +115,8 @@ namespace uos::provider::claude_code {
       };
       const auto onlyFields = [](const json::object& object, std::initializer_list<std::string_view> allowed) {
         for (const std::string& key : rt::objectKeys(object)) {
+          if (key == "internal_chat_message_metadata_passthrough" &&
+              (rt::isNullish(rt::get(object, key)) || rt::isRecord(rt::get(object, key)))) continue;
           bool found = false;
           for (const std::string_view candidate : allowed) found = found || key == candidate;
           if (!found) return false;
@@ -129,7 +151,17 @@ namespace uos::provider::claude_code {
         return json::value(json::object{{"type", "message"}, {"role", std::string(role)}, {"content", std::move(content)}});
       };
 
-      std::vector<std::size_t> customCalls;
+      std::size_t lastUserTurn = 0;
+      for (std::size_t i = 0; i < input.size(); ++i) {
+        const auto type = rt::getString(input[i], "type");
+        if ((type && type != "message") || rt::getString(input[i], "role") != "user") continue;
+        if (const auto text = rt::getString(input[i], "content"); text && !text->empty()) lastUserTurn = i;
+        if (const auto* parts = rt::getArray(input[i], "content"))
+          for (const auto& part : *parts)
+            if (rt::getString(part, "type") == "input_text" && !rt::getString(part, "text").value_or("").empty()) lastUserTurn = i;
+      }
+      const auto declared = declaredNamespacedFunctions(body);
+      std::vector<std::size_t> historicalCalls;
       std::vector<std::size_t> foreignOutputs;
       std::unordered_set<std::string> seenForeignIds;
       std::vector<std::size_t> emptySummaries;
@@ -180,23 +212,34 @@ namespace uos::provider::claude_code {
           if (callId == nullptr || !callId->is_string() || callId->get_string().empty() || name == nullptr || !name->is_string() ||
               callInput == nullptr || !callInput->is_string() || (!rt::isNullish(namespaceValue) && !namespaceValue->is_string()))
             invalid();
-          customCalls.push_back(index);
+          historicalCalls.push_back(index);
           continue;
+        }
+        if (typeText == "function_call" && index < lastUserTurn) {
+          const auto ns = rt::getString(object, "namespace");
+          const auto name = rt::getString(object, "name");
+          const auto* id = rt::get(object, "id");
+          if (!ns || !name || (!rt::isNullish(id) && !foreignHistoryId(id, "fc_"))) continue;
+          const auto namespaceIt = declared.find(std::string(*ns));
+          if (namespaceIt != declared.end() && namespaceIt->second.contains(std::string(*name))) continue;
+          if (!completedStatus(rt::get(object, "status")) || !rt::getString(object, "arguments") ||
+              rt::getString(object, "call_id").value_or("").empty() || !rt::isNullish(rt::get(object, "encrypted_function_args"))) invalid();
+          historicalCalls.push_back(index);
         }
         if (typeText == "custom_tool_call_output" && foreignCustomOutputId(rt::get(object, "id"))) foreignOutputs.push_back(index);
       }
 
-      if (customCalls.empty() && !foreignOutputs.empty()) invalid();
+      if (historicalCalls.empty() && !foreignOutputs.empty()) invalid();
       // Index correlation IDs once. Long sessions can contain thousands of tool
       // calls. Include all item types so a reused ID can never bind an unrelated result.
       std::unordered_map<std::string, std::vector<std::size_t>> occurrences;
-      if (!customCalls.empty()) {
+      if (!historicalCalls.empty()) {
         for (std::size_t index = 0; index < input.size(); ++index)
           if (const auto id = rt::getString(input[index], "call_id"))
             occurrences[std::string(*id)].push_back(index);
       }
       std::unordered_set<std::size_t> pairedOutputs;
-      for (const std::size_t callIndex : customCalls) {
+      for (const std::size_t callIndex : historicalCalls) {
         const json::object& call = input[callIndex].get_object();
         const std::string callId(call.at("call_id").get_string());
         const auto& matching = occurrences.at(callId);
@@ -205,6 +248,28 @@ namespace uos::provider::claude_code {
         const json::value& outputValue = input[outputIndex];
         if (!utils::isRecord(outputValue)) invalid();
         const json::object& output = outputValue.get_object();
+        if (rt::getString(call, "type") == "function_call") {
+          // A prior turn can contain tools that the client has since withdrawn.
+          // Keep the matched call and result in order as text. Building fresh
+          // envelopes prevents SDK metadata from becoming model-visible.
+          if (outputIndex >= lastUserTurn || rt::getString(output, "type") != "function_call_output" ||
+              !completedStatus(rt::get(output, "status"))) invalid();
+          const auto* raw = rt::get(output, "output");
+          if (!validOutputPayload(raw)) invalid();
+          json::object visibleCall{{"name", call.at("name")}, {"namespace", call.at("namespace")},
+                                   {"call_id", callId}, {"arguments", call.at("arguments")}};
+          json::object visibleResult{{"call_id", callId}};
+          if (raw->is_string()) visibleResult["output"] = *raw;
+          else {
+            json::array parts;
+            for (const auto& part : raw->as_array())
+              parts.emplace_back(json::object{{"type", "input_text"}, {"text", part.as_object().at("text")}});
+            visibleResult["output"] = std::move(parts);
+          }
+          input[callIndex] = message("assistant", json::array{textBlock("[historical unavailable tool call; display only]\n" + rt::jsonStringify(visibleCall))});
+          input[outputIndex] = message("user", json::array{textBlock("[historical unavailable tool result; display only]\n" + rt::jsonStringify(visibleResult))});
+          continue;
+        }
         if (!onlyFields(output, {"type", "call_id", "output", "id", "status", "name", "namespace"})) invalid();
         const json::value* outputType = rt::get(output, "type");
         const json::value* outputCallId = rt::get(output, "call_id");
@@ -226,6 +291,10 @@ namespace uos::provider::claude_code {
 
         // The validated envelopes contain only public fields. Keep their JSON
         // payload as display text, never as an active native tool request.
+        rt::objectDelete(input[callIndex].as_object(), "internal_chat_message_metadata_passthrough");
+        rt::objectDelete(input[outputIndex].as_object(), "internal_chat_message_metadata_passthrough");
+        if (auto* parts = rt::getArray(input[outputIndex].as_object(), "output"))
+          for (auto& part : *parts) rt::objectDelete(part.as_object(), "internal_chat_message_metadata_passthrough");
         input[callIndex] = message("assistant", json::array{textBlock(std::string(DIRECT_CUSTOM_CALL_HISTORY_LABEL) + "\n" +
                                                                            rt::jsonStringify(input[callIndex]))});
         input[outputIndex] = message("user", json::array{textBlock(std::string(DIRECT_CUSTOM_RESULT_HISTORY_LABEL) + "\n" +

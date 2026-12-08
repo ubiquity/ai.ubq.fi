@@ -725,3 +725,47 @@ ASYNC_TEST("direct Claude recovers legacy empty arguments only for eligible publ
     EXPECT_EQ(outcome.calls, 0u);
   }
 }
+
+ASYNC_TEST("completed historical namespaced functions survive withdrawal without registering a tool") {
+  const json::object metadata{{"private_client_field", "private SDK marker"}};
+  const json::object oldCall{{"type", "function_call"}, {"namespace", "mcp__codex_tui"}, {"name", "read_thread"},
+    {"call_id", "old_call"}, {"arguments", "{}"}, {"internal_chat_message_metadata_passthrough", metadata}};
+  const json::object oldResult{{"type", "function_call_output"}, {"call_id", "old_call"},
+    {"internal_chat_message_metadata_passthrough", metadata}, {"output", json::array{json::object{{"type", "input_text"}, {"text", "prior result"}}}}};
+  const json::object activeCall{{"type", "function_call"}, {"namespace", "clock"}, {"name", "curr_time"},
+    {"call_id", "current_call"}, {"arguments", "{}"}};
+  const json::object activeResult{{"type", "function_call_output"}, {"call_id", "current_call"}, {"output", "12:00"}};
+  const json::object followup{{"role", "user"}, {"content", "Give me a report now"}};
+  auto body = codexBody(json::array{oldCall, oldResult, activeCall, activeResult, followup});
+  AWAIT(outcome, directCapture(std::move(body)));
+  ASSERT_EQ(outcome.calls, 1u);
+  ASSERT_EQ(outcome.captured.size(), 1u);
+  const auto& native = outcome.captured.front();
+  const auto& messages = native.at("messages").as_array();
+  ASSERT_EQ(messages.size(), 4u);
+  const auto encoded = rt::jsonStringify(messages);
+  EXPECT(encoded.find("read_thread") < encoded.find("prior result"));
+  EXPECT(encoded.find("prior result") < encoded.find("curr_time"));
+  EXPECT(encoded.find("curr_time") < encoded.find("Give me a report now"));
+  EXPECT(encoded.find("private SDK marker") == std::string::npos);
+  EXPECT(rt::jsonStringify(native.at("tools")).find("read_thread") == std::string::npos);
+  EXPECT_EQ(rt::getString(messages[0].as_object().at("content").as_array()[0], "type").value(), "text");
+  EXPECT_EQ(rt::getString(messages[2].as_object().at("content").as_array()[0], "type").value(), "tool_use");
+  for (auto history : std::vector<json::array>{{oldCall, followup}, {oldCall, followup, oldResult}, {oldCall, oldResult}}) {
+    auto invalidBody = codexBody(std::move(history));
+    AWAIT(rejected, directCapture(std::move(invalidBody)));
+    EXPECT_EQ(rejected.status, 400);
+    EXPECT_EQ(rejected.calls, 0u);
+  }
+}
+
+ASYNC_TEST("foreign reasoning and custom tools keep SDK metadata off the native wire") {
+  auto history = realForeignHistory();
+  for (auto& item : history) item.as_object()["internal_chat_message_metadata_passthrough"] = json::object{{"private", "SDK metadata marker"}};
+  auto body = codexBody(std::move(history));
+  AWAIT(outcome, directCapture(std::move(body)));
+  ASSERT_EQ(outcome.calls, 1u);
+  ASSERT_EQ(outcome.captured.size(), 1u);
+  expectRealPostSwitchHistory(outcome.captured.front());
+  EXPECT(rt::jsonStringify(outcome.captured.front()).find("SDK metadata marker") == std::string::npos);
+}
