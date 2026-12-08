@@ -35,6 +35,8 @@
 // src/sentinel/replay_retention_schema.cpp src/sentinel/replay_store.cpp src/sentinel/upstream_capture.cpp src/static.cpp src/storage/key_compatibility.cpp src/storage/kv.cpp src/storage/native_kv.cpp
 // src/storage/sqlite_readonly.cpp src/storage/value_compatibility.cpp src/systemone/handlers.cpp src/types.cpp src/upstream_wire.cpp src/utils.cpp
 #include "uos/admin/gemini_quota.hpp"
+#include "uos/catalog/models.hpp"
+#include "uos/kv.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
 #include "uos/api_key_policy.hpp"
 #include "uos/provider/gemini.hpp"
@@ -43,8 +45,10 @@
 #include "uos/rt/fs.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/kv.hpp"
 #include "uos/rt/process.hpp"
 #include "uos/rt/test_async.hpp"
+#include "uos/subscription/gemini.hpp"
 
 #include <algorithm>
 #include <optional>
@@ -56,6 +60,7 @@ namespace rt = uos::rt;
 namespace json = uos::json;
 namespace gemini = uos::provider::gemini;
 namespace quota = uos::admin::gemini_quota;
+namespace subgem = uos::subscription::gemini;
 #define AWAIT(name, expression) auto name##Task = (expression); auto name = co_await std::move(name##Task)
 
 namespace {
@@ -96,7 +101,85 @@ namespace {
       json::object document{{"token", std::move(token)}, {"auth_method", "consumer"}, {"id_token_email", "owner@example.com"}};
       rt::fs::writeFileSync(path, rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
     }
+    void writeOAuthClient(std::string id = "client.apps.googleusercontent.com", std::string secret = "client-secret") {
+      json::object document{{"client_id", std::move(id)}, {"client_secret", std::move(secret)}};
+      rt::fs::writeFileSync(state + "/oauth-client.json", rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
+    }
+    void removeState() { rt::fs::rmSync(state, {.recursive = true, .force = true}); }
     ~CredentialFixture() { rt::fs::rmSync(root, {.recursive = true, .force = true}); }
+  };
+
+  struct KvFixture {
+    std::shared_ptr<rt::MemoryKv> kv = std::make_shared<rt::MemoryKv>([] { return rt::dateNow(); });
+
+    KvFixture() {
+      gemini::setGeminiSubscriptionAvailabilityForTest(false);
+      uos::kv::setKvForTest(kv);
+    }
+    ~KvFixture() {
+      uos::kv::setKvForTest(nullptr);
+      gemini::setGeminiSubscriptionAvailabilityForTest(false);
+    }
+
+    rt::Task<bool> configure(std::string id, std::string access, std::string refresh, double expiry,
+                             std::string clientId = {}, std::string clientSecret = {}, std::string label = {}) {
+      subgem::GeminiSubscriptionInput input{
+        .account_id = std::move(id),
+        .access_token = std::move(access),
+        .refresh_token = std::move(refresh),
+        .expiry_ms = expiry,
+        .email = {},
+        .label = std::move(label),
+      };
+      if (!clientId.empty()) {
+        input.oauth_client_id = std::move(clientId);
+        input.oauth_client_secret = std::move(clientSecret);
+      }
+      auto upserting = subgem::upsertGeminiSubscription(
+        kv, subgem::geminiSubscriptionEnvironment(), std::move(input), rt::dateNow());
+      const auto account = co_await std::move(upserting);
+      if (!account) co_return false;
+      co_return co_await gemini::geminiSubscriptionReady();
+    }
+
+    rt::Task<void> seedLegacyRoster(const CredentialFixture& fixture) {
+      AWAIT(hash, subgem::geminiSubscriptionAccountHash("cli-shared"));
+      json::object credential{
+        {"access_token", "roster-access"},
+        {"refresh_token", "roster-refresh"},
+        {"expiry_ms", rt::makeNumber(1000.0)},
+        {"oauth_client_id", nullptr},
+        {"oauth_client_secret", nullptr},
+        {"email", "owner@example.com"},
+        {"label", "Legacy Gemini"},
+        {"source", "cli-shared"},
+        {"token_file_path", fixture.path},
+      };
+      json::object account{
+        {"account_id", "cli-shared"},
+        {"account_hash", hash},
+        {"label", "Legacy Gemini"},
+        {"credential_version", "legacy-v1"},
+        {"credential", std::move(credential)},
+        {"revision", rt::makeNumber(1.0)},
+        {"disabled", false},
+        {"updated_at_ms", rt::makeNumber(rt::dateNow())},
+        {"source_transition_reason", "cli_shared_imported"},
+        {"evidence", json::object{{"exhausted_until_ms", nullptr}, {"invalid_for_credential_version", nullptr}}},
+      };
+      json::object roster{
+        {"v", rt::makeNumber(1.0)},
+        {"generation", rt::makeNumber(1.0)},
+        {"accounts", json::array{std::move(account)}},
+        {"active_account_hash", hash},
+        {"active_generation", rt::makeNumber(1.0)},
+        {"active_transition_reason", "initial_activation"},
+        {"updated_at_ms", rt::makeNumber(rt::dateNow())},
+      };
+      auto storing = kv->set(subgem::geminiSubscriptionRosterKey(), rt::KvValue(json::value(std::move(roster))));
+      co_await std::move(storing);
+      co_return;
+    }
   };
 }
 
@@ -124,29 +207,41 @@ TEST("Gemini exposes one model per family with selectable reasoning levels") {
   EXPECT(!gemini::isGeminiModel("gemini-2.5-pro"));
 }
 
-TEST("Gemini requires the exact operator opt-in and an owner-private credential") {
-  const CredentialFixture fixture;
-  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
-  EXPECT(!gemini::geminiCliConfigured());
-  for (const auto* value : {"0", "true", "01", "1 "}) {
-    rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", value}};
-    EXPECT(!gemini::geminiCliConfigured());
-  }
+ASYNC_TEST("Gemini availability and models come from the KV pool, not the retired opt-in") {
+  const std::string home = rt::fs::mkdtempSync("/tmp/gemini-kv-home-");
+  const auto cleanup = rt::scopeExit([home] { rt::fs::rmSync(home, {.recursive = true, .force = true}); });
+  rt::env::ScopedEnvironment environment{{"HOME", home}};
+  KvFixture kv;
   {
-    rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-    EXPECT(gemini::geminiCliConfigured());
-    const rt::env::ScopedOverride follower{{"UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER", "1"}};
-    EXPECT(!gemini::geminiCliConfigured());
+    auto ready = gemini::geminiSubscriptionReady();
+    EXPECT(!co_await std::move(ready));
+    EXPECT(!gemini::geminiSubscriptionConfigured());
+    EXPECT(uos::catalog::models::geminiCodexModels().empty());
   }
-  {
-    rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-    rt::fs::chmodSync(fixture.path, 0666);
-    EXPECT(!gemini::geminiCliConfigured());
+  for (const auto* value : {"0", "true", "1 "}) {
+    const rt::env::ScopedOverride retired{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", value}};
+    auto ready = gemini::geminiSubscriptionReady();
+    EXPECT(!co_await std::move(ready));
+    EXPECT(!gemini::geminiSubscriptionConfigured());
+    EXPECT(uos::catalog::models::geminiCodexModels().empty());
   }
+  AWAIT(added, kv.configure("kv-main", "kv-access", "kv-refresh", rt::dateNow() + 3'600'000, "client.apps.googleusercontent.com",
+                            "client-secret"));
+  ASSERT(added);
+  EXPECT(gemini::geminiSubscriptionConfigured());
+  EXPECT_EQ(uos::catalog::models::geminiCodexModels().size(), std::size_t(2));
+  for (const auto* value : {"0", "1", "true"}) {
+    const rt::env::ScopedOverride retired{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", value}};
+    EXPECT(gemini::geminiSubscriptionConfigured());
+    EXPECT_EQ(uos::catalog::models::geminiCodexModels().size(), std::size_t(2));
+  }
+  const rt::env::ScopedOverride follower{{"UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER", "1"}};
+  auto followerReady = gemini::geminiSubscriptionReady();
+  EXPECT(!co_await std::move(followerReady));
+  EXPECT(!gemini::geminiSubscriptionConfigured());
 }
 
 TEST("Gemini strips JSON Schema keywords the endpoint rejects and keeps declared tools") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   std::optional<gemini::GeminiTurnOptions> captured;
   gemini::GeminiRunner runner = [&captured](const gemini::GeminiTurnOptions& options) {
     captured = options;
@@ -195,16 +290,6 @@ TEST("Gemini documents the native endpoint and reads the refresh client from ope
   EXPECT_EQ(client->id, "client.apps.googleusercontent.com");
 }
 
-TEST("Gemini reads the shared credential without exposing it") {
-  const CredentialFixture fixture;
-  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
-  const auto credentials = gemini::geminiReadCredentials();
-  ASSERT(credentials.has_value());
-  EXPECT_EQ(credentials->access_token, "access-token");
-  EXPECT_EQ(credentials->refresh_token, "refresh-token");
-  EXPECT(credentials->expires_at_ms > 0);
-}
-
 TEST("Gemini quota projection reads the shared quota-summary shape") {
   const double observed = 1796040000000;
   const auto summary = rt::jsonParse(R"({"groups":[{"displayName":"Gemini Models","buckets":[
@@ -222,7 +307,6 @@ TEST("Gemini quota projection reads the shared quota-summary shape") {
 }
 
 ASYNC_TEST("Gemini Responses returns the upstream text and reported usage") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   uos::openai_telemetry::UsageContext context;
   context.responseTelemetry = uos::openai_telemetry::createResponseTelemetryState();
   std::optional<uos::openai_telemetry::UsageTokens> terminal;
@@ -249,7 +333,6 @@ ASYNC_TEST("Gemini Responses returns the upstream text and reported usage") {
 }
 
 ASYNC_TEST("Gemini Responses streams typed Responses events") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   const gemini::GeminiHandlerOptions options{.runner = [](const gemini::GeminiTurnOptions&) {
       gemini::GeminiTurn turn;
       turn.text = "STREAM_DIRECT_OK";
@@ -267,7 +350,6 @@ ASYNC_TEST("Gemini Responses streams typed Responses events") {
 }
 
 ASYNC_TEST("Gemini returns a native tool call and replays it with the recorded signature") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   std::vector<gemini::GeminiTurnOptions> calls;
   gemini::GeminiRunner runner = [&calls](const gemini::GeminiTurnOptions& options) {
     calls.push_back(options);
@@ -324,7 +406,6 @@ ASYNC_TEST("Gemini returns a native tool call and replays it with the recorded s
 }
 
 ASYNC_TEST("Gemini replays a signature-less client call with the documented placeholder") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   std::optional<gemini::GeminiTurnOptions> captured;
   gemini::GeminiHandlerOptions options{.runner = [&captured](const gemini::GeminiTurnOptions& value) {
       captured = value;
@@ -349,7 +430,6 @@ ASYNC_TEST("Gemini replays a signature-less client call with the documented plac
 }
 
 ASYNC_TEST("Gemini Chat Completions streams the provider answer and usage") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   const gemini::GeminiHandlerOptions options{.runner = [](const gemini::GeminiTurnOptions&) {
       gemini::GeminiTurn turn;
       turn.text = "CHAT_DIRECT_OK";
@@ -368,8 +448,9 @@ ASYNC_TEST("Gemini Chat Completions streams the provider answer and usage") {
 }
 
 ASYNC_TEST("Gemini maps prohibited and rate-limited upstream failures") {
-  const CredentialFixture fixture;
-  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
+  KvFixture kv;
+  AWAIT(configured, kv.configure("rate-limited", "access-token", "refresh-token", rt::dateNow() + 3'600'000));
+  ASSERT(configured);
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
   const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
   const rt::GlobalFetchOverride limited(rt::Fetch([](rt::RequestInfo, rt::RequestInit) -> rt::Task<rt::Response> {
@@ -382,11 +463,11 @@ ASYNC_TEST("Gemini maps prohibited and rate-limited upstream failures") {
   EXPECT_EQ(rt::getString(*rt::get(limitedBody, "error"), "message"), "Resource exhausted");
 }
 
-ASYNC_TEST("Gemini refreshes an expired credential and writes the token back") {
-  const CredentialFixture fixture(1000.0);
-  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  rt::env::ScopedOverride clientId{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID", "client.apps.googleusercontent.com"}};
-  rt::env::ScopedOverride clientSecret{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_SECRET", "client-secret"}};
+ASYNC_TEST("Gemini refreshes an expired KV credential and persists the rotated token") {
+  KvFixture kv;
+  AWAIT(configured, kv.configure("expired", "expired-token", "refresh-token", 1000.0,
+                                 "client.apps.googleusercontent.com", "client-secret"));
+  ASSERT(configured);
   std::vector<std::string> urls;
   const rt::GlobalFetchOverride fetch(rt::Fetch([&urls](rt::RequestInfo input, rt::RequestInit init) -> rt::Task<rt::Response> {
     const std::string url = urlOf(input);
@@ -408,17 +489,18 @@ ASYNC_TEST("Gemini refreshes an expired credential and writes the token back") {
   EXPECT_EQ(urls.size(), std::size_t(2));
   EXPECT_EQ(urls[0], "https://oauth2.googleapis.com/token");
   EXPECT(urls[1].rfind("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", 0) == 0);
-  const auto credentials = gemini::geminiReadCredentials();
-  ASSERT(credentials.has_value());
-  EXPECT_EQ(credentials->access_token, "refreshed-token");
-  EXPECT(credentials->expires_at_ms > rt::dateNow());
+  AWAIT(roster, subgem::loadGeminiSubscriptionRoster(kv.kv, subgem::geminiSubscriptionEnvironment(), rt::dateNow()));
+  ASSERT_EQ(roster.accounts.size(), std::size_t(1));
+  EXPECT_EQ(roster.accounts[0].credential.source, "kv");
+  EXPECT_EQ(roster.accounts[0].credential.access_token, "refreshed-token");
+  EXPECT(roster.accounts[0].credential.expiry_ms > rt::dateNow());
 }
 
 ASYNC_TEST("Gemini retries once with a renewed credential after an upstream 401") {
-  const CredentialFixture fixture;
-  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}, {"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
-  rt::env::ScopedOverride clientId{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID", "client.apps.googleusercontent.com"}};
-  rt::env::ScopedOverride clientSecret{{"UOS_GATEWAY_GEMINI_OAUTH_CLIENT_SECRET", "client-secret"}};
+  KvFixture kv;
+  AWAIT(configured, kv.configure("retry", "initial-token", "refresh-token", rt::dateNow() + 3'600'000,
+                                 "client.apps.googleusercontent.com", "client-secret"));
+  ASSERT(configured);
   int upstreamCalls = 0;
   const rt::GlobalFetchOverride fetch(rt::Fetch([&upstreamCalls](rt::RequestInfo input, rt::RequestInit) -> rt::Task<rt::Response> {
     const std::string url = urlOf(input);
@@ -435,10 +517,61 @@ ASYNC_TEST("Gemini retries once with a renewed credential after an upstream 401"
   AWAIT(body, response.json());
   EXPECT(rt::jsonStringify(body).find("RETRIED_OK") != std::string::npos);
   EXPECT_EQ(upstreamCalls, 2);
+  AWAIT(roster, subgem::loadGeminiSubscriptionRoster(kv.kv, subgem::geminiSubscriptionEnvironment(), rt::dateNow()));
+  ASSERT_EQ(roster.accounts.size(), std::size_t(1));
+  EXPECT_EQ(roster.accounts[0].credential.access_token, "renewed-token");
+}
+
+ASYNC_TEST("Gemini adopts a cli-shared account and refreshes after the legacy files are removed") {
+  CredentialFixture fixture(1000.0, "file-refresh");
+  fixture.writeOAuthClient();
+  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
+  KvFixture kv;
+  auto seeding = kv.seedLegacyRoster(fixture);
+  co_await std::move(seeding);
+  auto ready = gemini::geminiSubscriptionReady();
+  ASSERT(co_await std::move(ready));
+  AWAIT(adopted, subgem::loadGeminiSubscriptionRoster(kv.kv, subgem::geminiSubscriptionEnvironment(), rt::dateNow()));
+  ASSERT_EQ(adopted.accounts.size(), std::size_t(1));
+  EXPECT_EQ(adopted.accounts[0].credential.source, "kv");
+  EXPECT_EQ(adopted.accounts[0].credential.refresh_token, "file-refresh");
+  EXPECT_EQ(adopted.accounts[0].credential.oauth_client_id, std::optional<std::string>("client.apps.googleusercontent.com"));
+  EXPECT_EQ(adopted.accounts[0].credential.oauth_client_secret, std::optional<std::string>("client-secret"));
+  EXPECT(!adopted.accounts[0].credential.token_file_path.has_value());
+  EXPECT_EQ(adopted.accounts[0].source_transition_reason, "cli_shared_adopted");
+
+  fixture.removeState();
+  EXPECT(!rt::fs::existsSync(fixture.state));
+  std::vector<std::string> urls;
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&urls](rt::RequestInfo input, rt::RequestInit init) -> rt::Task<rt::Response> {
+    const std::string url = urlOf(input);
+    urls.push_back(url);
+    if (url == "https://oauth2.googleapis.com/token") {
+      const rt::Response reader(init.body.value_or(rt::BodyInit(nullptr)));
+      const std::string form = co_await reader.text();
+      EXPECT(form.find("client_id=client.apps.googleusercontent.com") != std::string::npos);
+      EXPECT(form.find("client_secret=client-secret") != std::string::npos);
+      co_return rt::Response::json(json::object{{"access_token", "adopted-refreshed-token"}, {"expires_in", 3599}});
+    }
+    co_return sse(textStream("ADOPTED_OK", "adopted-response"));
+  }));
+  const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
+  const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
+  AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, {.refreshQuota = false}));
+  EXPECT_EQ(response.status(), 200);
+  AWAIT(body, response.json());
+  EXPECT(rt::jsonStringify(body).find("ADOPTED_OK") != std::string::npos);
+  ASSERT_EQ(urls.size(), std::size_t(2));
+  EXPECT_EQ(urls[0], "https://oauth2.googleapis.com/token");
+  EXPECT(urls[1].rfind("https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent", 0) == 0);
+  AWAIT(refreshed, subgem::loadGeminiSubscriptionRoster(kv.kv, subgem::geminiSubscriptionEnvironment(), rt::dateNow()));
+  ASSERT_EQ(refreshed.accounts.size(), std::size_t(1));
+  EXPECT_EQ(refreshed.accounts[0].credential.access_token, "adopted-refreshed-token");
+  EXPECT_EQ(refreshed.accounts[0].credential.source, "kv");
+  EXPECT(!rt::fs::existsSync(fixture.path));
 }
 
 ASYNC_TEST("Gemini maps an already-cancelled request to 499") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   const rt::AbortController controller;
   controller.abort();
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST", .signal = controller.signal()});
@@ -447,19 +580,17 @@ ASYNC_TEST("Gemini maps an already-cancelled request to 499") {
   EXPECT_EQ(response.status(), 499);
 }
 
-ASYNC_TEST("Gemini fails closed without the operator opt-in") {
-  const CredentialFixture fixture;
-  rt::env::ScopedEnvironment environment{{"HOME", fixture.home}};
+ASYNC_TEST("Gemini fails closed without any configured account") {
+  KvFixture kv;
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
   const json::object raw{{"model", "gemini-4-neon"}, {"input", "hi"}};
   AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-4-neon", nullptr, {.refreshQuota = false}));
   EXPECT_EQ(response.status(), 503);
   AWAIT(body, response.json());
-  EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "gemini_disabled");
+  EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), "gemini_account_unavailable");
 }
 
 ASYNC_TEST("Gemini rejects an unknown model before dispatching") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{.method = "POST"});
   const json::object raw{{"input", "hi"}};
   AWAIT(response, gemini::handleGeminiResponses(request, raw, "gemini-2.5-pro", nullptr, {.refreshQuota = false}));
@@ -469,7 +600,6 @@ ASYNC_TEST("Gemini rejects an unknown model before dispatching") {
 }
 
 ASYNC_TEST("Gemini selects the upstream tier from the requested reasoning effort") {
-  rt::env::ScopedOverride flag{{"UOS_GATEWAY_ENABLE_ANTIGRAVITY", "1"}};
   std::vector<gemini::GeminiTurnOptions> calls;
   gemini::GeminiRunner runner = [&calls](const gemini::GeminiTurnOptions& options) {
     calls.push_back(options);

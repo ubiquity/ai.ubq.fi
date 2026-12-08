@@ -32,6 +32,7 @@
 #include "uos/rt/json.hpp"
 #include "uos/rt/limits.hpp"
 #include "uos/rt/number.hpp"
+#include "uos/rt/process.hpp"
 #include "uos/rt/regex.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/text_codec.hpp"
@@ -390,76 +391,22 @@ namespace uos::provider::gemini {
 
   }  // namespace
 
-  // ---- Credentials ---------------------------------------------------------
-
-  namespace {
-    std::optional<std::string> credentialPath() {
-      const auto directory = geminiStateDirectory();
-      if (!directory) return std::nullopt;
-      return rt::path::join(*directory, "antigravity-oauth-token");
-    }
-
-    double parseExpiry(const json::object& token) {
-      const auto raw = rt::getString(token, "expiry");
-      if (!raw) return 0;
-      const double parsed = rt::Date::parse(*raw);
-      return rt::Number::isFinite(parsed) ? parsed : 0;
-    }
-  }  // namespace
-
   std::optional<GeminiOAuthClient> geminiOAuthClient() {
     GeminiOAuthClient client;
     if (const auto id = rt::env::get("UOS_GATEWAY_GEMINI_OAUTH_CLIENT_ID")) client.id = *id;
     if (const auto secret = rt::env::get("UOS_GATEWAY_GEMINI_OAUTH_CLIENT_SECRET")) client.secret = *secret;
     if (!client.id.empty() && !client.secret.empty()) return client;
-    const auto directory = geminiStateDirectory();
-    if (!directory) return std::nullopt;
-    try {
-      const auto info = rt::fs::lstatSync(rt::path::join(*directory, "oauth-client.json"));
-      if (!info.isFile() || info.isSymbolicLink() || info.uid != rt::process::getuid() || (info.mode & 077) != 0) return std::nullopt;
-      const auto parsed = rt::jsonParse(rt::fs::readFileSync(rt::path::join(*directory, "oauth-client.json"), "utf8"));
-      const auto id = rt::getString(parsed, "client_id");
-      const auto secret = rt::getString(parsed, "client_secret");
-      if (!id || !secret || id->empty() || secret->empty()) return std::nullopt;
-      return GeminiOAuthClient{std::string(*id), std::string(*secret)};
-    } catch (...) {
-      return std::nullopt;
-    }
-  }
-
-  std::optional<GeminiCredentials> geminiReadCredentials() {
-    const auto path = credentialPath();
-    if (!path) return std::nullopt;
-    json::value parsed;
-    try {
-      std::string text = rt::fs::readFileSync(*path, "utf8");
-      if (text.empty()) return std::nullopt;
-      parsed = rt::jsonParse(text);
-    } catch (...) {
-      return std::nullopt;
-    }
-    if (!parsed.is_object()) return std::nullopt;
-    const auto* token = rt::getObject(parsed, "token");
-    if (!token) return std::nullopt;
-    GeminiCredentials credentials;
-    credentials.path = *path;
-    credentials.document = parsed.as_object();
-    if (const auto access = rt::getString(*token, "access_token")) credentials.access_token = *access;
-    if (const auto refresh = rt::getString(*token, "refresh_token")) credentials.refresh_token = *refresh;
-    credentials.expires_at_ms = parseExpiry(*token);
-    if (credentials.access_token.empty()) return std::nullopt;
-    return credentials;
+    return std::nullopt;
   }
 
   void setGeminiSubscriptionAvailabilityForTest(bool configured) { geminiSubscriptionAvailabilityHint().store(configured); }
 
   rt::Task<bool> geminiSubscriptionReady() {
-    if (!geminiOperatorOptIn()) {
+    if (upstream_auth::followerMode()) {
       geminiSubscriptionAvailabilityHint().store(false);
       co_return false;
     }
     bool configured = false;
-    bool roster_initialized = false;
     try {
       auto opening = kv::getKv();
       auto database = co_await opening.wait();
@@ -467,13 +414,11 @@ namespace uos::provider::gemini {
         auto loading = subscription::gemini::loadGeminiSubscriptionRoster(
           database, subscription::gemini::geminiSubscriptionEnvironment(), rt::dateNow());
         const auto roster = co_await std::move(loading);
-        roster_initialized = roster.initialized;
         configured = std::any_of(roster.accounts.begin(), roster.accounts.end(), [](const auto& account) { return !account.disabled; });
       }
     } catch (...) {
       configured = false;
     }
-    if (!roster_initialized) configured = geminiLegacyCliConfigured();
     geminiSubscriptionAvailabilityHint().store(configured);
     co_return configured;
   }
@@ -495,7 +440,9 @@ namespace uos::provider::gemini {
                                                 const std::optional<subscription::gemini::GeminiSelectedAccount>& account,
                                                 const rt::AbortSignal& signal) {
       const auto client = oauthClientFor(account);
-      if (!client) throw GeminiError(401, "gemini_auth_rejected", "The Antigravity refresh client is not configured; sign in with the CLI again.");
+      if (!client)
+        throw GeminiError(401, "gemini_auth_rejected",
+                          "The Antigravity OAuth client is missing; add or replace the account with its client id and secret.");
       const rt::AbortSignal deadline = rt::AbortSignal::timeout(GEMINI_TOKEN_REFRESH_TIMEOUT_MS);
       const rt::AbortSignal combined = rt::AbortSignal::any({signal, deadline});
       rt::RequestInit init;
@@ -517,7 +464,7 @@ namespace uos::provider::gemini {
       if (!response.ok()) {
         const bool invalid = response.status() == 400 || response.status() == 401;
         throw GeminiError(invalid ? 401 : 503, invalid ? "gemini_auth_rejected" : "gemini_auth_unreachable",
-          invalid ? "The Antigravity session can no longer be refreshed; sign in with the CLI again." : "The Google token endpoint failed.");
+          invalid ? "The Antigravity session can no longer be refreshed; add or replace the account." : "The Google token endpoint failed.");
       }
       json::value parsed;
       try {
@@ -538,41 +485,6 @@ namespace uos::provider::gemini {
       co_return refreshed;
     }
 
-    /** Atomically updates the owner-private CLI file only for the observed refresh lineage. */
-    bool writeCredentials(const std::string& path, std::string_view expectedRefreshToken, std::string_view accessToken,
-                          std::string_view refreshToken, double expiresAtMs) {
-      if (!geminiLegacyCliConfigured()) return false;
-      try {
-        json::value parsed = rt::jsonParse(rt::fs::readFileSync(path, "utf8"));
-        if (!parsed.is_object()) return false;
-        json::object document = parsed.as_object();
-        auto* token = rt::getObject(document, "token");
-        if (!token) return false;
-        const auto currentRefresh = rt::getString(*token, "refresh_token");
-        if (!currentRefresh || *currentRefresh != expectedRefreshToken) return false;
-        const double currentExpiry = parseExpiry(*token);
-        if (!(expiresAtMs > currentExpiry)) return false;
-        (*token)["access_token"] = std::string(accessToken);
-        if (!refreshToken.empty()) (*token)["refresh_token"] = std::string(refreshToken);
-        (*token)["expiry"] = rt::Date(expiresAtMs).toISOString();
-        const double lifetime = rt::Math::max(0.0, expiresAtMs - rt::dateNow());
-        (*token)["expires_in"] = rt::makeNumber(lifetime / 1000);
-        const std::string temporary = path + ".tmp-" + rt::crypto::randomUUID();
-        rt::fs::writeFileSync(temporary, rt::jsonStringify(json::value(document)), {.flag = "wx", .mode = 0600});
-        auto cleanup = rt::scopeExit([temporary] {
-          try {
-            if (rt::fs::existsSync(temporary)) rt::fs::rmSync(temporary, {.force = true});
-          } catch (...) {
-          }
-        });
-        rt::fs::renameSync(temporary, path);
-        cleanup.release();
-        return true;
-      } catch (...) {
-        return false;
-      }
-    }
-
     struct Access {
       std::string token;
       bool refreshed = false;
@@ -587,21 +499,6 @@ namespace uos::provider::gemini {
       } catch (...) {
         co_return nullptr;
       }
-    }
-
-    rt::Task<Access> legacyAccess(const rt::AbortSignal& signal, bool force) {
-      if (!geminiLegacyCliConfigured())
-        throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI credential is unavailable.");
-      const auto credentials = geminiReadCredentials();
-      if (!credentials) throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity CLI credential is unavailable.");
-      const bool expired = credentials->expires_at_ms > 0 && credentials->expires_at_ms <= rt::dateNow() + GEMINI_REFRESH_MARGIN_MS;
-      if (!force && !expired) co_return Access{.token = credentials->access_token, .refreshed = false};
-      if (credentials->refresh_token.empty())
-        throw GeminiError(401, "gemini_auth_rejected", "The Antigravity session expired; sign in with the CLI again.");
-      const auto token = co_await refreshAccessToken(credentials->refresh_token, std::nullopt, signal);
-      writeCredentials(credentials->path, credentials->refresh_token, token.access_token,
-                       token.refresh_token.value_or(credentials->refresh_token), token.expires_at_ms);
-      co_return Access{.token = token.access_token, .refreshed = true};
     }
 
     rt::Task<void> markInvalidIfPooled(std::shared_ptr<rt::Kv> store,
@@ -703,8 +600,6 @@ namespace uos::provider::gemini {
     }
 
     rt::Task<Access> resolvedAccess(const rt::AbortSignal& signal) {
-      if (!geminiOperatorOptIn())
-        throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");
       auto store = co_await currentKv();
       const auto providerSelection = co_await selection::loadProviderSelectionCached();
       subscription::gemini::GeminiSubscriptionSelection selected;
@@ -717,15 +612,11 @@ namespace uos::provider::gemini {
         selection_failure = std::current_exception();
       }
       if (selection_failure) {
-        if (geminiLegacyCliConfigured()) co_return co_await legacyAccess(signal, false);
         rt::rethrow(selection_failure);
       }
       if (const auto* account = std::get_if<subscription::gemini::GeminiSelectedAccount>(&selected.outcome))
         co_return co_await selectedAccess(*account, signal, false);
       if (std::holds_alternative<subscription::NoAccounts>(selected.outcome)) {
-        if (!selected.roster_initialized && geminiLegacyCliConfigured()) co_return co_await legacyAccess(signal, false);
-        if (!selected.roster_initialized)
-          throw GeminiError(503, "gemini_cli_unavailable", "The Antigravity credential is unavailable.");
         throw GeminiError(503, "gemini_account_unavailable", "No Antigravity subscription accounts are configured.");
       }
       if (std::holds_alternative<subscription::AllExhausted>(selected.outcome))
@@ -843,8 +734,6 @@ namespace uos::provider::gemini {
   }
 
   rt::Task<rt::Response> geminiCall(std::string_view method, json::object body, const rt::AbortSignal& signal) {
-    if (!geminiOperatorOptIn())
-      throw GeminiError(503, "gemini_disabled", "Gemini subscription inference is not enabled on this gateway.");
     std::string url = std::string(GEMINI_UPSTREAM_ORIGIN) + "/v1internal:" + std::string(method);
     if (method == "streamGenerateContent") url += "?alt=sse";
     std::optional<rt::Response> lastResponse;
@@ -855,7 +744,7 @@ namespace uos::provider::gemini {
         access = co_await resolvedAccess(signal);
       } catch (const GeminiError& error) {
         if (lastResponse && (error.code == "gemini_rate_limited" || error.code == "gemini_auth_rejected" ||
-                             error.code == "gemini_account_unavailable" || error.code == "gemini_cli_unavailable"))
+                             error.code == "gemini_account_unavailable"))
           co_return *lastResponse;
         throw;
       }
@@ -878,9 +767,6 @@ namespace uos::provider::gemini {
             co_await markInvalidIfPooled(store, access.account);
             lastResponse = response;
           }
-        } else {
-          access = co_await legacyAccess(signal, true);
-          retried = true;
         }
         if (retried) response = co_await sendRequest(url, body, access.token, signal);
       }
@@ -1222,8 +1108,7 @@ namespace uos::provider::gemini {
     }
 
     rt::Response unavailableResponse() {
-      if (geminiOperatorOptIn()) return http::openaiError(503, "The Antigravity credential is unavailable.", "gemini_cli_unavailable");
-      return http::openaiError(503, "Gemini subscription inference is not enabled on this gateway.", "gemini_disabled");
+      return http::openaiError(503, "No Antigravity subscription account is available.", "gemini_account_unavailable");
     }
 
     struct Prepared {

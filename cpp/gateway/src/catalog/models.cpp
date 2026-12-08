@@ -281,7 +281,7 @@ json::array cerebrasCodexModels() {
 json::array withCerebrasModels(json::array models) { return appendConfigured(std::move(models), cerebrasCodexModels()); }
 json::array geminiCodexModels() {
   json::array result;
-  if (!provider::gemini::geminiCliConfigured()) return result;
+  if (!provider::gemini::geminiSubscriptionConfigured()) return result;
   for (const auto& definition : provider::gemini::GEMINI_MODELS) {
     json::array levels;
     for (const auto& level : definition.levels)

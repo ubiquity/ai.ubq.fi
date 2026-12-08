@@ -121,7 +121,7 @@ TEST("service-manager mode identifies each failed confinement check") {
   EXPECT_THROWS_MESSAGE(detail::applyServiceManagerPermissions(noSeccomp, false, confined), rt::JsError,
                         "Service-manager confinement check failed: seccomp thread synchronization is required");
   EXPECT_THROWS_MESSAGE(detail::applyServiceManagerPermissions(absent, true, confined), rt::JsError,
-                        "Service-manager confinement check failed: the Antigravity child-process profile requires Landlock");
+                        "Service-manager confinement check failed: child-process grants require Landlock");
 }
 
 TEST("verified service-manager mode installs the default seccomp filter on every thread") {

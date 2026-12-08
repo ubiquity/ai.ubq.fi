@@ -27,6 +27,8 @@ namespace uos::subscription::gemini {
   namespace {
     constexpr double GEMINI_REFRESH_MARGIN_MS = 120'000;
     constexpr std::size_t MAX_TEXT_BYTES = 256;
+    constexpr std::size_t MAX_CLIENT_ID_BYTES = 4 * 1024;
+    constexpr std::size_t MAX_SECRET_BYTES = 16 * 1024;
     constexpr rt::KvGetOptions STRONG_READ{.consistency = rt::KvConsistencyLevel::strong};
 
     struct LoadedRoster {
@@ -36,14 +38,20 @@ namespace uos::subscription::gemini {
 
     bool finiteNonnegative(double value) { return std::isfinite(value) && value >= 0; }
 
+    bool validText(std::string_view value, std::size_t maxBytes) {
+      if (value.empty() || value.size() > maxBytes) return false;
+      for (const char raw : value) {
+        const auto byte = static_cast<unsigned char>(raw);
+        if (byte < 0x20 || byte == 0x7f) return false;
+      }
+      return true;
+    }
+
     std::optional<std::string> textValue(const json::value* value, std::size_t maxBytes = MAX_TEXT_BYTES) {
       if (!value || !value->is_string()) return std::nullopt;
       const std::string text = rt::trim(value->get_string());
       if (text.empty() || text.size() > maxBytes) return std::nullopt;
-      for (const char raw : text) {
-        const auto byte = static_cast<unsigned char>(raw);
-        if (byte < 0x20 || byte == 0x7f) return std::nullopt;
-      }
+      if (!validText(text, maxBytes)) return std::nullopt;
       return text;
     }
 
@@ -92,14 +100,19 @@ namespace uos::subscription::gemini {
       credential.access_token = *access;
       if (refresh) credential.refresh_token = *refresh;
       credential.expiry_ms = expiry.value_or(0);
-      if (const auto id = textValue(rt::get(*object, "oauth_client_id"))) credential.oauth_client_id = *id;
-      if (const auto secret = textValue(rt::get(*object, "oauth_client_secret"), 16 * 1024)) credential.oauth_client_secret = *secret;
+      const auto clientId = textValue(rt::get(*object, "oauth_client_id"), MAX_CLIENT_ID_BYTES);
+      const auto clientSecret = textValue(rt::get(*object, "oauth_client_secret"), MAX_SECRET_BYTES);
+      if (clientId && clientSecret) {
+        credential.oauth_client_id = *clientId;
+        credential.oauth_client_secret = *clientSecret;
+      }
       if (const auto email = textValue(rt::get(*object, "email"))) credential.email = *email;
       if (const auto label = textValue(rt::get(*object, "label"))) credential.label = *label;
       if (const auto source = textValue(rt::get(*object, "source"), 32)) credential.source = *source;
       if (const auto path = textValue(rt::get(*object, "token_file_path"), 4096)) credential.token_file_path = *path;
       if (credential.source != "kv" && credential.source != "cli-shared") return std::nullopt;
       if (credential.source == "cli-shared" && !credential.token_file_path) return std::nullopt;
+      if (credential.source == "kv") credential.token_file_path.reset();
       return credential;
     }
 
@@ -167,6 +180,8 @@ namespace uos::subscription::gemini {
       account.revision = revision ? static_cast<std::uint64_t>(*revision) : 0;
       account.disabled = rt::getBool(object, "disabled").value_or(false);
       account.updated_at_ms = updated.value_or(0);
+      if (const auto* reason = rt::get(object, "source_transition_reason"))
+        if (const auto text = textValue(reason, 64)) account.source_transition_reason = *text;
       if (const auto* raw = rt::get(object, "evidence")) {
         const auto evidence = evidenceFromJson(raw);
         if (!evidence) return std::nullopt;
@@ -185,6 +200,7 @@ namespace uos::subscription::gemini {
         {"revision", rt::makeNumber(static_cast<double>(account.revision))},
         {"disabled", account.disabled},
         {"updated_at_ms", rt::makeNumber(account.updated_at_ms)},
+        {"source_transition_reason", account.source_transition_reason},
         {"evidence", evidenceToJson(account.evidence)},
       };
       return json::value(std::move(out));
@@ -279,32 +295,82 @@ namespace uos::subscription::gemini {
       }
     }
 
-    std::optional<GeminiSubscriptionCredential> readLegacyCliCredential(const GeminiSubscriptionEnvironment& environment) {
-      const auto path = cliTokenPath(environment);
-      if (!path) return std::nullopt;
-      const std::string directory = rt::path::dirname(*path);
+    struct OAuthClient {
+      std::string id;
+      std::string secret;
+    };
+
+    std::optional<OAuthClient> oauthClientFromEnvironment(const GeminiSubscriptionEnvironment& environment) {
+      if (!environment.oauth_client_id || !environment.oauth_client_secret) return std::nullopt;
+      if (!validText(*environment.oauth_client_id, MAX_CLIENT_ID_BYTES) || !validText(*environment.oauth_client_secret, MAX_SECRET_BYTES))
+        return std::nullopt;
+      return OAuthClient{*environment.oauth_client_id, *environment.oauth_client_secret};
+    }
+
+    std::optional<OAuthClient> readOAuthClientFile(const GeminiSubscriptionEnvironment& environment) {
+      if (!environment.home || environment.home->empty()) return std::nullopt;
+      const std::string directory = rt::path::join(*environment.home, ".gemini/antigravity-cli");
       if (!ownerPrivateDirectory(directory)) return std::nullopt;
-      const auto document = readCliDocument(*path);
+      const std::string path = rt::path::join(directory, "oauth-client.json");
+      if (!ownerPrivateFile(path)) return std::nullopt;
+      try {
+        const json::value parsed = rt::jsonParse(rt::fs::readFileSync(path, "utf8"));
+        if (!parsed.is_object()) return std::nullopt;
+        const auto id = textValue(rt::get(parsed, "client_id"), MAX_CLIENT_ID_BYTES);
+        const auto secret = textValue(rt::get(parsed, "client_secret"), MAX_SECRET_BYTES);
+        if (!id || !secret) return std::nullopt;
+        return OAuthClient{*id, *secret};
+      } catch (...) {
+        return std::nullopt;
+      }
+    }
+
+    std::optional<OAuthClient> readOAuthClient(const GeminiSubscriptionEnvironment& environment) {
+      if (const auto stored = oauthClientFromEnvironment(environment)) return stored;
+      return readOAuthClientFile(environment);
+    }
+
+    std::optional<GeminiSubscriptionCredential> readCliTokenDocument(const std::string& path) {
+      if (!ownerPrivateDirectory(rt::path::dirname(path)) || !ownerPrivateFile(path)) return std::nullopt;
+      const auto document = readCliDocument(path);
       if (!document) return std::nullopt;
       const auto* token = rt::getObject(*document, "token");
       if (!token) return std::nullopt;
-      const auto access = textValue(rt::get(*token, "access_token"), 16 * 1024);
+      const auto access = textValue(rt::get(*token, "access_token"), MAX_SECRET_BYTES);
       if (!access) return std::nullopt;
       GeminiSubscriptionCredential credential;
       credential.access_token = *access;
-      if (const auto refresh = textValue(rt::get(*token, "refresh_token"), 16 * 1024)) credential.refresh_token = *refresh;
+      if (const auto refresh = textValue(rt::get(*token, "refresh_token"), MAX_SECRET_BYTES)) credential.refresh_token = *refresh;
       credential.expiry_ms = expiryFromJson(rt::get(*token, "expiry")).value_or(0);
       credential.source = "cli-shared";
-      credential.token_file_path = *path;
-      if (const auto* documentObject = rt::get(*document, "id_token_email")) credential.email = textValue(documentObject).value_or("");
+      credential.token_file_path = path;
+      if (const auto* email = rt::get(*document, "id_token_email")) credential.email = textValue(email).value_or("");
       if (credential.email.empty())
         if (const auto* email = rt::get(*document, "email")) credential.email = textValue(email).value_or("");
       if (credential.email.empty())
         if (const auto* email = rt::get(*token, "email")) credential.email = textValue(email).value_or("");
       credential.label = credential.email.empty() ? "Antigravity CLI" : credential.email;
-      credential.oauth_client_id = environment.oauth_client_id;
-      credential.oauth_client_secret = environment.oauth_client_secret;
       return credential;
+    }
+
+    struct LegacyCliCredential {
+      GeminiSubscriptionCredential credential;
+      std::optional<std::string> availability_reason{};
+    };
+
+    std::optional<LegacyCliCredential> readLegacyCliCredential(const GeminiSubscriptionEnvironment& environment) {
+      const auto path = cliTokenPath(environment);
+      if (!path) return std::nullopt;
+      auto credential = readCliTokenDocument(*path);
+      if (!credential) return std::nullopt;
+      if (const auto client = readOAuthClient(environment)) {
+        credential->oauth_client_id = client->id;
+        credential->oauth_client_secret = client->secret;
+      } else {
+        return LegacyCliCredential{.credential = std::move(*credential),
+                                   .availability_reason = std::optional<std::string>("gemini_oauth_client_missing")};
+      }
+      return LegacyCliCredential{.credential = std::move(*credential)};
     }
 
     rt::Task<std::string> credentialVersion(std::string_view accountId, const GeminiSubscriptionCredential& credential) {
@@ -319,6 +385,62 @@ namespace uos::subscription::gemini {
       };
       rt::Promise<std::string> hashing(utils::sha256Hex(rt::jsonStringify(json::value(identity))));
       co_return co_await hashing.wait();
+    }
+
+    struct CliAdoption {
+      bool adopted = false;
+      std::optional<std::string> reason{};
+    };
+
+    /**
+     * Convert one loaded "cli-shared" account to gateway-owned "kv" state when
+     * the legacy token file and an OAuth client are readable and valid. The
+     * caller persists the mutated account and the function never writes files.
+     */
+    rt::Task<CliAdoption> adoptCliSharedAccount(GeminiSubscriptionAccount& account,
+                                                const GeminiSubscriptionEnvironment& environment, double nowMs) {
+      if (account.credential.source != "cli-shared") {
+        account.availability_reason.reset();
+        co_return CliAdoption{};
+      }
+      const auto path = account.credential.token_file_path ? account.credential.token_file_path : cliTokenPath(environment);
+      if (!path) {
+        account.availability_reason = "gemini_credential_file_missing";
+        co_return CliAdoption{.reason = account.availability_reason};
+      }
+      auto file = readCliTokenDocument(*path);
+      if (!file) {
+        account.availability_reason = "gemini_credential_file_missing";
+        co_return CliAdoption{.reason = account.availability_reason};
+      }
+      std::optional<OAuthClient> client;
+      if (account.credential.oauth_client_id && account.credential.oauth_client_secret &&
+          validText(*account.credential.oauth_client_id, MAX_CLIENT_ID_BYTES) &&
+          validText(*account.credential.oauth_client_secret, MAX_SECRET_BYTES))
+        client = OAuthClient{*account.credential.oauth_client_id, *account.credential.oauth_client_secret};
+      if (!client) client = readOAuthClient(environment);
+      if (!client) {
+        account.availability_reason = "gemini_oauth_client_missing";
+        co_return CliAdoption{.reason = account.availability_reason};
+      }
+      account.credential.access_token = file->access_token;
+      if (!file->refresh_token.empty()) account.credential.refresh_token = file->refresh_token;
+      account.credential.expiry_ms = file->expiry_ms;
+      account.credential.oauth_client_id = client->id;
+      account.credential.oauth_client_secret = client->secret;
+      account.credential.source = "kv";
+      account.credential.token_file_path.reset();
+      if (!file->email.empty()) {
+        account.credential.email = file->email;
+        if (account.label.empty() || account.label == "Antigravity CLI") account.label = file->email;
+      }
+      account.source_transition_reason = "cli_shared_adopted";
+      account.availability_reason.reset();
+      ++account.revision;
+      account.updated_at_ms = nowMs;
+      rt::Promise<std::string> versioning(credentialVersion(account.account_id, account.credential));
+      account.credential_version = co_await versioning.wait();
+      co_return CliAdoption{.adopted = true};
     }
 
     std::string fallbackLabel(const GeminiSubscriptionInput& input, const std::string& accountId) {
@@ -448,7 +570,11 @@ namespace uos::subscription::gemini {
       SubscriptionPool<GeminiAdapter> pool(SubscriptionProvider::gemini, std::move(adapter));
       pool.replaceRoster(genericRoster(roster), nowMs);
       for (const auto& candidate : pool.roster().accounts)
-        if (candidate.account_hash == account.account_hash) return pool.view(candidate, nowMs);
+        if (candidate.account_hash == account.account_hash) {
+          auto view = pool.view(candidate, nowMs);
+          if (account.availability_reason) view.reason = account.availability_reason;
+          return view;
+        }
       return std::nullopt;
     }
 
@@ -470,13 +596,21 @@ namespace uos::subscription::gemini {
       co_return result.ok;
     }
 
-    rt::Task<GeminiSubscriptionAccount> bootstrapAccount(const GeminiSubscriptionCredential& credential, double nowMs) {
+    rt::Task<GeminiSubscriptionAccount> bootstrapAccount(const LegacyCliCredential& legacy, double nowMs) {
       GeminiSubscriptionAccount account;
       account.account_id = std::string(GEMINI_SUBSCRIPTION_ACCOUNT_ID);
       rt::Promise<std::string> hashing(geminiSubscriptionAccountHash(account.account_id));
       account.account_hash = co_await hashing.wait();
-      account.label = credential.label.empty() ? "Antigravity CLI" : credential.label;
-      account.credential = credential;
+      account.label = legacy.credential.label.empty() ? "Antigravity CLI" : legacy.credential.label;
+      account.credential = legacy.credential;
+      if (account.credential.oauth_client_id && account.credential.oauth_client_secret) {
+        account.credential.source = "kv";
+        account.credential.token_file_path.reset();
+        account.source_transition_reason = "cli_shared_adopted";
+      } else {
+        account.source_transition_reason = "cli_shared_imported";
+        account.availability_reason = legacy.availability_reason;
+      }
       rt::Promise<std::string> versioning(credentialVersion(account.account_id, account.credential));
       account.credential_version = co_await versioning.wait();
       account.revision = 1;
@@ -489,7 +623,24 @@ namespace uos::subscription::gemini {
       for (int attempt = 0; attempt < 4; ++attempt) {
         auto loading = readRoster(kv);
         LoadedRoster loaded = co_await std::move(loading);
-        if (loaded.roster.initialized) co_return loaded;
+        if (loaded.roster.initialized) {
+          bool adopted = false;
+          for (auto& account : loaded.roster.accounts) {
+            if (account.credential.source != "cli-shared") {
+              account.availability_reason.reset();
+              continue;
+            }
+            auto adopting = adoptCliSharedAccount(account, environment, nowMs);
+            const CliAdoption result = co_await std::move(adopting);
+            if (result.adopted) adopted = true;
+            else account.availability_reason = result.reason;
+          }
+          if (!adopted) co_return loaded;
+          loaded.roster.updated_at_ms = nowMs;
+          ++loaded.roster.generation;
+          (void)co_await writeRoster(kv, loaded.roster, loaded.entry);
+          continue;
+        }
         const auto credential = readLegacyCliCredential(environment);
         if (!credential) co_return loaded;
         auto accountTask = bootstrapAccount(*credential, nowMs);
@@ -503,9 +654,9 @@ namespace uos::subscription::gemini {
         roster.updated_at_ms = nowMs;
         roster.initialized = true;
         auto writing = writeRoster(kv, roster, loaded.entry);
-        if (co_await std::move(writing)) co_return LoadedRoster{.roster = std::move(roster), .entry = std::move(loaded.entry)};
+        if (co_await std::move(writing)) continue;
       }
-      throw rt::JsError("Gemini subscription roster bootstrap conflicted.");
+      throw rt::JsError("Gemini subscription roster update conflicted.");
     }
 
     using Mutation = std::function<void(GeminiSubscriptionRoster&)>;
@@ -594,39 +745,6 @@ namespace uos::subscription::gemini {
       co_return GeminiSubscriptionSelection{.outcome = RoutingUnavailable{.reason = "roster_conflict"}, .roster_initialized = true};
     }
 
-    bool writeCliTokenIfCurrent(const std::string& path, std::string_view expectedRefreshToken, std::string_view accessToken,
-                                std::string_view refreshToken, double newExpiryMs) {
-      if (!ownerPrivateDirectory(rt::path::dirname(path)) || !ownerPrivateFile(path)) return false;
-      const auto document = readCliDocument(path);
-      if (!document) return false;
-      json::object updated = document->as_object();
-      auto* token = rt::getObject(updated, "token");
-      if (!token) return false;
-      const auto currentRefresh = textValue(rt::get(*token, "refresh_token"), 16 * 1024);
-      if (!currentRefresh || *currentRefresh != expectedRefreshToken) return false;
-      const double currentExpiry = expiryFromJson(rt::get(*token, "expiry")).value_or(0);
-      if (!(newExpiryMs > currentExpiry)) return false;
-      (*token)["access_token"] = std::string(accessToken);
-      if (!refreshToken.empty()) (*token)["refresh_token"] = std::string(refreshToken);
-      (*token)["expiry"] = rt::Date(newExpiryMs).toISOString();
-      const double lifetime = rt::Math::max(0.0, newExpiryMs - rt::dateNow());
-      (*token)["expires_in"] = rt::makeNumber(lifetime / 1000);
-      try {
-        const std::string temporary = path + ".tmp-" + rt::crypto::randomUUID();
-        rt::fs::writeFileSync(temporary, rt::jsonStringify(json::value(updated)), {.flag = "wx", .mode = 0600});
-        auto cleanup = rt::scopeExit([temporary] {
-          try {
-            if (rt::fs::existsSync(temporary)) rt::fs::rmSync(temporary, {.force = true});
-          } catch (...) {
-          }
-        });
-        rt::fs::renameSync(temporary, path);
-        cleanup.release();
-        return true;
-      } catch (...) {
-        return false;
-      }
-    }
   }
 
   rt::KvKey geminiSubscriptionRosterKey() {
@@ -644,21 +762,50 @@ namespace uos::subscription::gemini {
   std::optional<GeminiSubscriptionInput> parseGeminiSubscriptionInput(const json::value& value) {
     if (!value.is_object()) return std::nullopt;
     const auto& object = value.as_object();
+    struct TextField {
+      bool valid = true;
+      std::optional<std::string> value{};
+    };
+    const auto readText = [&object](const char* key, std::size_t maxBytes, bool required) -> TextField {
+      const auto* raw = rt::get(object, key);
+      if (!raw || raw->is_null()) return TextField{.valid = !required};
+      if (!raw->is_string()) return TextField{.valid = false};
+      const std::string text = rt::trim(raw->get_string());
+      if (text.empty()) return TextField{.valid = !required};
+      if (!validText(text, maxBytes)) return TextField{.valid = false};
+      return TextField{.value = text};
+    };
     GeminiSubscriptionInput input;
-    input.account_id = textValue(rt::get(object, "account_id")).value_or("");
-    input.access_token = textValue(rt::get(object, "access_token"), 16 * 1024).value_or("");
-    input.refresh_token = textValue(rt::get(object, "refresh_token"), 16 * 1024).value_or("");
-    if (const auto expiry = rt::getNumber(object, "expiry_ms")) {
-      if (!finiteNonnegative(*expiry)) return std::nullopt;
-      input.expiry_ms = *expiry;
-    } else if (const auto isoExpiry = expiryFromJson(rt::get(object, "expiry"))) {
+    const auto accountId = readText("account_id", MAX_TEXT_BYTES, false);
+    const auto access = readText("access_token", MAX_SECRET_BYTES, true);
+    const auto refresh = readText("refresh_token", MAX_SECRET_BYTES, false);
+    const auto email = readText("email", MAX_TEXT_BYTES, false);
+    const auto label = readText("label", MAX_TEXT_BYTES, false);
+    const auto clientId = readText("oauth_client_id", MAX_CLIENT_ID_BYTES, false);
+    const auto clientSecret = readText("oauth_client_secret", MAX_SECRET_BYTES, false);
+    if (!accountId.valid || !access.valid || !refresh.valid || !email.valid || !label.valid || !clientId.valid ||
+        !clientSecret.valid || !access.value)
+      return std::nullopt;
+    input.account_id = accountId.value.value_or("");
+    input.access_token = *access.value;
+    input.refresh_token = refresh.value.value_or("");
+    input.email = email.value.value_or("");
+    input.label = label.value.value_or("");
+    if (clientId.value.has_value() != clientSecret.value.has_value()) return std::nullopt;
+    if (clientId.value) {
+      input.oauth_client_id = *clientId.value;
+      input.oauth_client_secret = *clientSecret.value;
+    }
+    if (const auto* millisecondExpiry = rt::get(object, "expiry_ms"); millisecondExpiry && !millisecondExpiry->is_null()) {
+      if (!rt::isNumber(*millisecondExpiry)) return std::nullopt;
+      const double expiry = rt::toNumber(*millisecondExpiry);
+      if (!finiteNonnegative(expiry)) return std::nullopt;
+      input.expiry_ms = expiry;
+    } else if (const auto* isoValue = rt::get(object, "expiry"); isoValue && !isoValue->is_null()) {
+      const auto isoExpiry = expiryFromJson(isoValue);
+      if (!isoExpiry) return std::nullopt;
       input.expiry_ms = *isoExpiry;
     }
-    input.email = textValue(rt::get(object, "email")).value_or("");
-    input.label = textValue(rt::get(object, "label")).value_or("");
-    if (const auto id = textValue(rt::get(object, "oauth_client_id"))) input.oauth_client_id = *id;
-    if (const auto secret = textValue(rt::get(object, "oauth_client_secret"), 16 * 1024)) input.oauth_client_secret = *secret;
-    if (input.access_token.empty()) return std::nullopt;
     if (input.account_id.empty()) input.account_id = !input.email.empty() ? input.email : input.label;
     if (input.account_id.empty() || !validIdentifier(input.account_id)) return std::nullopt;
     if (input.label.empty()) input.label = input.email;
@@ -685,16 +832,26 @@ namespace uos::subscription::gemini {
     for (const auto& account : loaded.roster.accounts) adapter.evidence.emplace(account.account_hash, account.evidence);
     SubscriptionPool<GeminiAdapter> pool(SubscriptionProvider::gemini, std::move(adapter));
     pool.replaceRoster(genericRoster(loaded.roster), now_ms);
-    co_return pool.views(now_ms);
+    auto views = pool.views(now_ms);
+    for (std::size_t index = 0; index < views.size() && index < loaded.roster.accounts.size(); ++index)
+      if (loaded.roster.accounts[index].availability_reason) views[index].reason = loaded.roster.accounts[index].availability_reason;
+    co_return views;
   }
 
   rt::Task<std::optional<AccountView>> upsertGeminiSubscription(std::shared_ptr<rt::Kv> kv,
                                                                GeminiSubscriptionEnvironment environment,
                                                                GeminiSubscriptionInput input, double now_ms) {
-    if (input.access_token.empty() || !validIdentifier(input.account_id)) co_return std::nullopt;
     input.account_id = rt::trim(input.account_id);
     if (!input.label.empty()) input.label = rt::trim(input.label);
     if (!input.email.empty()) input.email = rt::trim(input.email);
+    if (!validText(input.access_token, MAX_SECRET_BYTES) || !validIdentifier(input.account_id)) co_return std::nullopt;
+    if (!input.refresh_token.empty() && !validText(input.refresh_token, MAX_SECRET_BYTES)) co_return std::nullopt;
+    if (!input.email.empty() && !validText(input.email, MAX_TEXT_BYTES)) co_return std::nullopt;
+    if (!input.label.empty() && !validText(input.label, MAX_TEXT_BYTES)) co_return std::nullopt;
+    if (input.oauth_client_id.has_value() != input.oauth_client_secret.has_value()) co_return std::nullopt;
+    if (input.oauth_client_id && (!validText(*input.oauth_client_id, MAX_CLIENT_ID_BYTES) ||
+                                  !validText(*input.oauth_client_secret, MAX_SECRET_BYTES)))
+      co_return std::nullopt;
     rt::Promise<std::string> hashing(geminiSubscriptionAccountHash(input.account_id));
     const std::string hash = co_await hashing.wait();
     GeminiSubscriptionCredential credential{
@@ -719,6 +876,8 @@ namespace uos::subscription::gemini {
         existing->label = credential.label;
         existing->credential = credential;
         existing->credential_version = version;
+        existing->source_transition_reason.clear();
+        existing->availability_reason.reset();
         ++existing->revision;
         existing->updated_at_ms = now_ms;
       } else {
@@ -729,6 +888,7 @@ namespace uos::subscription::gemini {
         account.label = credential.label;
         account.credential = credential;
         account.credential_version = version;
+        account.source_transition_reason = "admin_upsert";
         account.revision = 1;
         account.updated_at_ms = now_ms;
         roster.accounts.push_back(std::move(account));
@@ -907,9 +1067,6 @@ namespace uos::subscription::gemini {
       LoadedRoster loaded = co_await std::move(loading);
       GeminiSubscriptionAccount* account = findAccount(loaded.roster, account_hash);
       if (!account || account->credential_version != expected_credential_version) co_return GeminiRefreshCompletion{};
-      const std::string oldRefreshToken = account->credential.refresh_token;
-      const std::string oldSource = account->credential.source;
-      const std::optional<std::string> oldPath = account->credential.token_file_path;
       account->credential.access_token = std::move(access_token);
       if (refresh_token && !refresh_token->empty()) account->credential.refresh_token = std::move(*refresh_token);
       account->credential.expiry_ms = expiry_ms;
@@ -921,11 +1078,7 @@ namespace uos::subscription::gemini {
       loaded.roster.updated_at_ms = now_ms;
       auto writing = writeRoster(kv, loaded.roster, loaded.entry);
       if (!co_await std::move(writing)) continue;
-      GeminiRefreshCompletion completion{.updated = true, .cli_file_written = false};
-      if (oldSource == "cli-shared" && oldPath && !oldRefreshToken.empty())
-        completion.cli_file_written = writeCliTokenIfCurrent(*oldPath, oldRefreshToken, account->credential.access_token,
-                                                             account->credential.refresh_token, expiry_ms);
-      co_return completion;
+      co_return GeminiRefreshCompletion{.updated = true};
     }
     co_return GeminiRefreshCompletion{};
   }
