@@ -421,6 +421,40 @@ ASYNC_TEST("Responses proxy keeps first-event delivery, byte framing, and termin
   EXPECT_EQ(source.locked(), false);
 }
 
+ASYNC_TEST("Responses proxy completes EOF terminal framing and preserves complete frames across chunk splits") {
+  const std::string frame = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}";
+  const std::vector<std::pair<std::string, std::string>> endings{
+      {"", "\n\n"}, {"\n", "\n\n"}, {"\r", "\r\n\n"}, {"\r\n", "\r\n\n"}, {"\n\n", "\n\n"}, {"\r\r", "\r\r"}, {"\r\n\r\n", "\r\n\r\n"},
+  };
+  for (const auto& [upstreamEnding, downstreamEnding] : endings) {
+    const std::string input = frame + upstreamEnding;
+    for (std::size_t boundary = 1; boundary < input.size(); ++boundary) {
+      const rt::ByteStream source = chunked(input, {static_cast<double>(boundary)});
+      const rt::Response response(rt::BodyInit{proxyResponsesStream(source)});
+      const std::string output = co_await response.text();
+      EXPECT_EQ(output, frame + downstreamEnding);
+      const std::vector<ResponsesStreamEvent> events = co_await drain(chunked(output));
+      EXPECT_EQ(typesOf(events), (std::vector<std::string>{"response.completed"}));
+    }
+  }
+}
+
+ASYNC_TEST("Responses proxy separates an EOF delta from the synthetic error terminal") {
+  const std::string frame = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}";
+  for (const std::string ending : {"", "\n", "\r", "\r\n"}) {
+    const rt::ByteStream source = chunked(frame + ending, {static_cast<double>(frame.size())});
+    const rt::Response response(rt::BodyInit{proxyResponsesStream(source)});
+    const std::string output = co_await response.text();
+    const std::vector<ResponsesStreamEvent> events = co_await drain(chunked(output));
+    EXPECT_EQ(typesOf(events), (std::vector<std::string>{"response.output_text.delta", "error"}));
+    ASSERT_EQ(events.size(), std::size_t{2});
+    EXPECT_EQ(rt::getString(events.front().value, "delta"), std::optional<std::string_view>("x"));
+    const json::object* error = uos::responses_stream::responsesFailurePayload(events.back());
+    ASSERT(error != nullptr);
+    EXPECT_EQ(rt::getString(*error, "code"), std::optional<std::string_view>("upstream_stream_error"));
+  }
+}
+
 ASYNC_TEST("Responses proxy emits an official error event after premature EOF") {
   const rt::ByteStream source = chunked("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n");
   const rt::ByteStream proxied = proxyResponsesStream(source);
