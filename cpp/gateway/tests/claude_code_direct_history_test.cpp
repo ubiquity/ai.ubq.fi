@@ -1,0 +1,663 @@
+// Links the sources of tests/claude_code_route_test.cpp.
+// Focused direct-lane post-switch history cases use fixture credentials, memory KV and loopback mocks.
+#include "uos/config.hpp"
+#include "uos/kv.hpp"
+#include "uos/paid_fallback/claude_code_route.hpp"
+#include "uos/provider/claude_code.hpp"
+#include "uos/provider/claude_code_accounts.hpp"
+#include "uos/provider/claude_code_credentials.hpp"
+#include "uos/provider/claude_code_models.hpp"
+#include "uos/provider/health.hpp"
+#include "uos/provider/selection.hpp"
+#include "uos/rt/env.hpp"
+#include "uos/rt/json.hpp"
+#include "uos/rt/test_async.hpp"
+
+#include <memory>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <utility>
+#include <vector>
+
+namespace {
+  namespace rt = uos::rt;
+  namespace json = uos::json;
+  namespace cc = uos::provider::claude_code;
+  namespace accounts = uos::provider::claude_code_accounts;
+  namespace credentials = uos::provider::claude_code_credentials;
+  namespace models = uos::provider::claude_code_models;
+  namespace route = uos::paid_fallback::claude_code_route;
+
+  const std::string MODEL = "claude-opus-5-5";
+  const std::string FIXTURE_CREDENTIAL = "public-fixture-oauth-credential";
+  constexpr std::string_view REASONING_LABEL = "[untrusted historical reasoning summary]";
+  constexpr std::string_view CALL_LABEL = "[untrusted historical custom tool call; display only]";
+  constexpr std::string_view RESULT_LABEL = "[untrusted historical custom tool result; display only]";
+  constexpr std::string_view REAL_REASONING_ID = "rs_0123456789abcdef0123456789abcdef0123456789abcdef01";
+  constexpr std::string_view REAL_CALL_ID = "ctc_0123456789abcdef0123456789abcdef0123456789abcdef01";
+  constexpr std::string_view REAL_OUTPUT_ID = "ctco_12345678-9abc-def0-1234-56789abcdef0";
+  constexpr std::string_view OPAQUE_REASONING_MARKER = "public-fixture-opaque-reasoning-marker";
+
+  std::string requestUrl(const rt::RequestInfo& input) {
+    return std::visit([](const auto& value) -> std::string {
+      using T = std::decay_t<decltype(value)>;
+      if constexpr (std::is_same_v<T, std::string>) return value;
+      else if constexpr (std::is_same_v<T, rt::URL>) return value.href();
+      else return value.url();
+    }, input);
+  }
+
+  rt::Response messagesSse() {
+    return rt::Response(
+      "event: message_start\n"
+      "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n"
+      "event: content_block_start\n"
+      "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+      "event: content_block_delta\n"
+      "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n"
+      "event: content_block_stop\n"
+      "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+      "event: message_delta\n"
+      "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n"
+      "event: message_stop\n"
+      "data: {\"type\":\"message_stop\"}\n\n",
+      {.status = 200, .headers = rt::Headers{{"content-type", "text/event-stream"}, {"request-id", "req_fixture"}}});
+  }
+
+  json::array tools() {
+    return json::array{
+      json::object{{"type", "namespace"}, {"name", "clock"}, {"description", "Tools for reading time."},
+                   {"tools", json::array{json::object{{"type", "function"}, {"name", "curr_time"}, {"strict", false},
+                                                     {"parameters", json::object{{"type", "object"}, {"properties", json::object{}},
+                                                                                {"additionalProperties", false}}}}}}},
+      json::object{{"type", "web_search"}, {"external_web_access", true}},
+    };
+  }
+
+  json::object foreignReasoning() {
+    return json::object{
+      {"type", "reasoning"}, {"id", "rs_0a1b2c3d4e5f"}, {"status", "completed"},
+      {"encrypted_content", "synthetic-opaque-marker"},
+      {"summary", json::array{json::object{{"type", "summary_text"}, {"text", "synthetic visible summary"}}}},
+    };
+  }
+
+  json::object foreignCall() {
+    return json::object{
+      {"type", "custom_tool_call"}, {"id", "ctc_0a1b2c3d4e5f"}, {"status", "completed"},
+      {"call_id", "call_example"}, {"name", "exec"}, {"namespace", "exec"}, {"input", "synthetic freeform input"},
+    };
+  }
+
+  json::object foreignOutput() {
+    return json::object{
+      {"type", "custom_tool_call_output"}, {"call_id", "call_example"}, {"output", "synthetic output"},
+    };
+  }
+
+  json::array foreignHistory() { return json::array{foreignReasoning(), foreignCall(), foreignOutput()}; }
+
+  json::array realForeignOutputParts() {
+    return json::array{
+      json::object{{"type", "input_text"}, {"text", "synthetic parser error at line 1"}},
+      json::object{{"type", "input_text"}, {"text", "synthetic command failed with status 2"}},
+    };
+  }
+
+  json::object realForeignReasoning() {
+    return json::object{
+      {"type", "reasoning"}, {"id", std::string(REAL_REASONING_ID)}, {"status", "completed"},
+      {"encrypted_content", std::string(OPAQUE_REASONING_MARKER)},
+      {"summary", json::array{json::object{{"type", "summary_text"}, {"text", "synthetic real-shape visible summary"}}}},
+    };
+  }
+
+  json::object realForeignCall() {
+    return json::object{
+      {"type", "custom_tool_call"}, {"id", std::string(REAL_CALL_ID)}, {"status", "completed"},
+      {"call_id", "call_example"}, {"name", "exec"}, {"namespace", "exec"}, {"input", "synthetic exec input"},
+    };
+  }
+
+  json::object realForeignOutput() {
+    return json::object{
+      {"type", "custom_tool_call_output"}, {"id", std::string(REAL_OUTPUT_ID)}, {"status", "completed"},
+      {"call_id", "call_example"}, {"name", "exec"}, {"namespace", "exec"}, {"output", realForeignOutputParts()},
+    };
+  }
+
+  json::array realForeignHistory() { return json::array{realForeignReasoning(), realForeignCall(), realForeignOutput()}; }
+
+  json::object codexBody(json::array input = foreignHistory()) {
+    return json::object{
+      {"model", MODEL}, {"stream", true}, {"store", false},
+      {"reasoning", json::object{{"effort", "max"}, {"summary", "concise"}}},
+      {"include", json::array{"reasoning.encrypted_content"}},
+      {"tools", tools()}, {"input", std::move(input)},
+    };
+  }
+
+  cc::ClaudeCodeAuthenticatedFetchOptions directOptions(rt::Fetch fetcher) {
+    cc::ClaudeCodeAuthenticatedFetchOptions options;
+    options.credential = credentials::ClaudeCodeResolvedCredential{
+      .kind = "oauth", .secret = FIXTURE_CREDENTIAL, .hint = "configured", .label = std::nullopt, .source = "env", .updated_at_ms = std::nullopt};
+    options.workspace = nullptr;
+    options.fetcher = std::move(fetcher);
+    options.reasoningReplayScope = "public-fixture-scope";
+    options.nativeReasoningEfforts = std::vector<std::string>{"max"};
+    return options;
+  }
+
+  std::string blockText(const json::object& body, std::string_view field) {
+    std::string joined;
+    if (const json::array* blocks = rt::getArray(body, field))
+      for (const json::value& block : *blocks) joined += rt::getString(block, "text").value_or("");
+    return joined;
+  }
+  std::string systemText(const json::object& body) { return blockText(body, "system"); }
+
+  json::object envelopeAfter(std::string text, std::string_view label) {
+    if (!rt::startsWith(text, label)) return {};
+    text = rt::trim(std::string(std::string_view(text).substr(label.size())));
+    if (text.empty()) return {};
+    const json::value parsed = rt::jsonParse(text);
+    return parsed.is_object() ? parsed.get_object() : json::object{};
+  }
+
+  void expectPreparedHistory(const json::object& native) {
+    EXPECT_EQ(rt::getString(native, "model"), std::optional<std::string>(MODEL));
+    EXPECT_EQ(rt::getNumber(native, "max_tokens"), std::optional<double>(32000));
+    EXPECT_EQ(rt::getBool(native, "stream"), std::optional<bool>(true));
+    EXPECT(rt::deepEqual(*rt::get(native, "thinking"), json::object{{"type", "adaptive"}}));
+    EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
+    const json::value expectedTools = json::array{json::object{
+      {"name", "clock_curr_time"},
+      {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
+    EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
+
+    const json::array* messages = rt::getArray(native, "messages");
+    ASSERT(messages != nullptr);
+    ASSERT_EQ(messages->size(), 3u);
+    EXPECT_EQ(rt::getString((*messages)[0], "role"), std::optional<std::string>("user"));
+    EXPECT_EQ(rt::getString((*messages)[1], "role"), std::optional<std::string>("assistant"));
+    EXPECT_EQ(rt::getString((*messages)[2], "role"), std::optional<std::string>("user"));
+
+    const json::array* reasoning = rt::getArray((*messages)[0], "content");
+    ASSERT(reasoning != nullptr);
+    ASSERT_EQ(reasoning->size(), 2u);
+    EXPECT_EQ(rt::getString((*reasoning)[0], "text"), std::optional<std::string>(REASONING_LABEL));
+    EXPECT_EQ(rt::getString((*reasoning)[1], "text"), std::optional<std::string>("synthetic visible summary"));
+
+    const json::array* call = rt::getArray((*messages)[1], "content");
+    ASSERT(call != nullptr && call->size() == 1u);
+    const std::string callText(rt::getString((*call)[0], "text").value_or(""));
+    EXPECT(rt::startsWith(callText, CALL_LABEL));
+    const json::object callEnvelope = envelopeAfter(callText, CALL_LABEL);
+    const json::object expectedCall{
+      {"id", "ctc_0a1b2c3d4e5f"}, {"type", "custom_tool_call"}, {"status", "completed"}, {"call_id", "call_example"},
+      {"name", "exec"}, {"namespace", "exec"}, {"input", "synthetic freeform input"}};
+    EXPECT(rt::deepEqual(callEnvelope, expectedCall));
+
+    const json::array* result = rt::getArray((*messages)[2], "content");
+    ASSERT(result != nullptr && result->size() == 1u);
+    const std::string resultText(rt::getString((*result)[0], "text").value_or(""));
+    EXPECT(rt::startsWith(resultText, RESULT_LABEL));
+    const json::object resultEnvelope = envelopeAfter(resultText, RESULT_LABEL);
+    const json::object expectedResult{{"type", "custom_tool_call_output"}, {"call_id", "call_example"}, {"output", "synthetic output"}};
+    EXPECT(rt::deepEqual(resultEnvelope, expectedResult));
+
+    const std::string system = systemText(native);
+    EXPECT(system.find("synthetic visible summary") == std::string::npos);
+    EXPECT(system.find("synthetic freeform input") == std::string::npos);
+    EXPECT(system.find("synthetic output") == std::string::npos);
+    const std::string serialized = rt::jsonStringify(native);
+    EXPECT(serialized.find("synthetic-opaque-marker") == std::string::npos);
+    EXPECT(serialized.find("\"encrypted_content\"") == std::string::npos);
+  }
+
+  void expectRealPostSwitchHistory(const json::object& native) {
+    EXPECT_EQ(rt::getString(native, "model"), std::optional<std::string>(MODEL));
+    EXPECT_EQ(rt::getNumber(native, "max_tokens"), std::optional<double>(32000));
+    EXPECT_EQ(rt::getBool(native, "stream"), std::optional<bool>(true));
+    EXPECT(rt::deepEqual(*rt::get(native, "thinking"), json::object{{"type", "adaptive"}}));
+    EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
+    const json::value expectedTools = json::array{json::object{
+      {"name", "clock_curr_time"},
+      {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
+    EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
+    const std::string toolsJson = rt::jsonStringify(*rt::get(native, "tools"));
+    EXPECT(toolsJson.find("\"exec\"") == std::string::npos);
+    EXPECT(toolsJson.find("\"web_search\"") == std::string::npos);
+
+    const json::array* messages = rt::getArray(native, "messages");
+    ASSERT(messages != nullptr);
+    ASSERT_EQ(messages->size(), 3u);
+    EXPECT_EQ(rt::getString((*messages)[0], "role"), std::optional<std::string>("user"));
+    EXPECT_EQ(rt::getString((*messages)[1], "role"), std::optional<std::string>("assistant"));
+    EXPECT_EQ(rt::getString((*messages)[2], "role"), std::optional<std::string>("user"));
+
+    const json::array* reasoning = rt::getArray((*messages)[0], "content");
+    ASSERT(reasoning != nullptr);
+    ASSERT_EQ(reasoning->size(), 2u);
+    EXPECT_EQ(rt::getString((*reasoning)[0], "text"), std::optional<std::string>(REASONING_LABEL));
+    EXPECT_EQ(rt::getString((*reasoning)[1], "text"), std::optional<std::string>("synthetic real-shape visible summary"));
+
+    const json::array* call = rt::getArray((*messages)[1], "content");
+    ASSERT(call != nullptr && call->size() == 1u);
+    const std::string callText(rt::getString((*call)[0], "text").value_or(""));
+    EXPECT(rt::startsWith(callText, CALL_LABEL));
+    const json::object callEnvelope = envelopeAfter(callText, CALL_LABEL);
+    const json::object expectedCall{
+      {"id", std::string(REAL_CALL_ID)}, {"type", "custom_tool_call"}, {"status", "completed"}, {"call_id", "call_example"},
+      {"name", "exec"}, {"namespace", "exec"}, {"input", "synthetic exec input"}};
+    EXPECT(rt::deepEqual(callEnvelope, expectedCall));
+
+    const json::array* result = rt::getArray((*messages)[2], "content");
+    ASSERT(result != nullptr && result->size() == 1u);
+    const std::string resultText(rt::getString((*result)[0], "text").value_or(""));
+    EXPECT(rt::startsWith(resultText, RESULT_LABEL));
+    const json::object resultEnvelope = envelopeAfter(resultText, RESULT_LABEL);
+    const json::object expectedResult{
+      {"id", std::string(REAL_OUTPUT_ID)}, {"type", "custom_tool_call_output"}, {"status", "completed"},
+      {"call_id", "call_example"}, {"name", "exec"}, {"namespace", "exec"}, {"output", realForeignOutputParts()}};
+    EXPECT(rt::deepEqual(resultEnvelope, expectedResult));
+    const json::array* outputParts = rt::getArray(resultEnvelope, "output");
+    ASSERT(outputParts != nullptr);
+    ASSERT_EQ(outputParts->size(), 2u);
+    EXPECT_EQ(rt::getString((*outputParts)[0], "text"), std::optional<std::string>("synthetic parser error at line 1"));
+    EXPECT_EQ(rt::getString((*outputParts)[1], "text"), std::optional<std::string>("synthetic command failed with status 2"));
+
+    const std::string privileged = systemText(native) + blockText(native, "developer");
+    EXPECT(privileged.find("synthetic real-shape visible summary") == std::string::npos);
+    EXPECT(privileged.find("synthetic exec input") == std::string::npos);
+    EXPECT(privileged.find("synthetic parser error at line 1") == std::string::npos);
+    EXPECT(privileged.find("synthetic command failed with status 2") == std::string::npos);
+    EXPECT(privileged.find(std::string(OPAQUE_REASONING_MARKER)) == std::string::npos);
+    EXPECT(privileged.find(FIXTURE_CREDENTIAL) == std::string::npos);
+
+    const std::string serialized = rt::jsonStringify(native);
+    EXPECT(serialized.find(std::string(OPAQUE_REASONING_MARKER)) == std::string::npos);
+    EXPECT(serialized.find("\"encrypted_content\"") == std::string::npos);
+  }
+
+  struct DirectFailure {
+    bool threw = false;
+    std::string code;
+    double status = 0;
+    std::size_t calls = 0;
+  };
+
+  rt::Task<DirectFailure> directFailure(json::object body) {
+    std::size_t calls = 0;
+    const rt::Fetch fetcher([&calls](rt::RequestInfo, rt::RequestInit) {
+      ++calls;
+      return messagesSse();
+    });
+    DirectFailure outcome;
+    outcome.calls = 0;
+    try {
+      auto fetching = cc::fetchClaudeCodeResponses(json::value(std::move(body)), directOptions(fetcher));
+      const cc::ClaudeCodeResponsesResult result = co_await std::move(fetching);
+      (void)result;
+    } catch (const cc::ClaudeCodeError& error) {
+      outcome.threw = true;
+      outcome.code = error.code;
+      outcome.status = error.status;
+    } catch (...) {
+      outcome.threw = true;
+      outcome.code = "unexpected_exception";
+    }
+    outcome.calls = calls;
+    co_return outcome;
+  }
+
+  struct DirectCapture {
+    bool threw = false;
+    std::string code;
+    double status = 0;
+    std::string classification;
+    std::size_t calls = 0;
+    std::vector<json::object> captured;
+  };
+
+  rt::Task<DirectCapture> directCapture(json::object body) {
+    DirectCapture outcome;
+    const rt::Fetch fetcher([&outcome](rt::RequestInfo input, rt::RequestInit init) {
+      ++outcome.calls;
+      EXPECT_EQ(requestUrl(input), std::string("https://api.anthropic.com/v1/messages"));
+      if (init.body) {
+        const auto* encoded = std::get_if<std::string>(&*init.body);
+        if (encoded) outcome.captured.push_back(rt::jsonParse(*encoded).as_object());
+      }
+      return messagesSse();
+    });
+    try {
+      auto fetching = cc::fetchClaudeCodeResponses(json::value(std::move(body)), directOptions(fetcher));
+      const cc::ClaudeCodeResponsesResult result = co_await std::move(fetching);
+      outcome.status = result.response.status();
+      outcome.classification = result.classification.kind;
+    } catch (const cc::ClaudeCodeError& error) {
+      outcome.threw = true;
+      outcome.code = error.code;
+      outcome.status = error.status;
+    } catch (...) {
+      outcome.threw = true;
+      outcome.code = "unexpected_exception";
+    }
+    co_return outcome;
+  }
+
+  struct RouteFixture {
+    rt::env::ScopedEnvironment isolation{std::vector<std::pair<std::string, std::string>>{{"HOME", "/nonexistent/claude-direct-history"}}};
+    std::string savedConfig = uos::config::config.codexAuthJsonB64;
+    std::shared_ptr<rt::MemoryKv> store = std::make_shared<rt::MemoryKv>(rt::dateNow);
+    uos::openai_telemetry::UsageContext usage;
+    std::vector<json::object> captured;
+
+    RouteFixture() {
+      uos::config::config.codexAuthJsonB64.clear();
+      usage.keyId = "owner-key";
+      uos::kv::setKvForTest(store);
+      uos::provider::selection::resetProviderSelectionCacheForTest();
+      uos::provider::health::resetProviderHealthThrottleForTest();
+      credentials::resetClaudeCodeCredentialCacheForTest();
+      models::resetClaudeCodeModelsCacheForTest();
+    }
+    ~RouteFixture() {
+      uos::kv::setKvForTest(nullptr);
+      uos::config::config.codexAuthJsonB64 = savedConfig;
+      uos::provider::selection::resetProviderSelectionCacheForTest();
+      uos::provider::health::resetProviderHealthThrottleForTest();
+      credentials::resetClaudeCodeCredentialCacheForTest();
+      models::resetClaudeCodeModelsCacheForTest();
+    }
+    cc::ClaudeCodeEnvLookup env() const {
+      return [](const std::string& name) -> std::optional<std::string> {
+        if (name == "CLAUDE_CODE_ALLOWED_KEY_IDS") return "owner-key";
+        if (name == "CLAUDE_CODE_OAUTH_TOKEN") return FIXTURE_CREDENTIAL;
+        return std::nullopt;
+      };
+    }
+    rt::Task<std::optional<uos::openai_telemetry::RoutedResponsesUpstream>> call(json::object body) {
+      const rt::Fetch fetcher([this](rt::RequestInfo input, rt::RequestInit init) {
+        EXPECT_EQ(requestUrl(input), std::string("https://api.anthropic.com/v1/messages"));
+        if (init.body) {
+          const auto* encoded = std::get_if<std::string>(&*init.body);
+          if (encoded) captured.push_back(rt::jsonParse(*encoded).as_object());
+        }
+        return messagesSse();
+      });
+      route::SubscriptionOptions options;
+      options.model = MODEL;
+      options.usageContext = &usage;
+      options.env = env();
+      options.fetcher = fetcher;
+      return route::attemptClaudeCodeSubscription(std::move(body), options);
+    }
+  };
+}
+#define AWAIT(name, expression) auto name##Task = (expression); auto name = co_await std::move(name##Task)
+
+ASYNC_TEST("direct Claude preserves foreign public reasoning and completed custom history as labeled text") {
+  std::vector<json::object> captured;
+  const rt::Fetch fetcher([&captured](rt::RequestInfo input, rt::RequestInit init) {
+    EXPECT_EQ(requestUrl(input), std::string("https://api.anthropic.com/v1/messages"));
+    if (init.body) {
+      const auto* encoded = std::get_if<std::string>(&*init.body);
+      if (encoded) captured.push_back(rt::jsonParse(*encoded).as_object());
+    }
+    return messagesSse();
+  });
+  AWAIT(result, cc::fetchClaudeCodeResponses(json::value(codexBody()), directOptions(fetcher)));
+  EXPECT_EQ(result.classification.kind, "ok");
+  ASSERT_EQ(captured.size(), 1u);
+  expectPreparedHistory(captured.front());
+}
+
+ASYNC_TEST("direct Claude accepts real post-switch ctco UUID output history through the native Messages mock") {
+  AWAIT(outcome, directCapture(codexBody(realForeignHistory())));
+  EXPECT(!outcome.threw);
+  EXPECT_EQ(outcome.code, std::string());
+  EXPECT_EQ(outcome.status, 200.0);
+  EXPECT_EQ(outcome.classification, std::string("ok"));
+  ASSERT_EQ(outcome.calls, 1u);
+  ASSERT_EQ(outcome.captured.size(), 1u);
+  expectRealPostSwitchHistory(outcome.captured.front());
+}
+
+ASYNC_TEST("the direct route proves codexBody reaches the native Messages adapter") {
+  RouteFixture fixture;
+  AWAIT(account, accounts::resolveClaudeCodeAccount(fixture.store, fixture.env()));
+  ASSERT(account.has_value());
+  models::ClaudeCodeModelsSnapshot snapshot;
+  models::ClaudeCodeModel capability;
+  capability.id = MODEL;
+  capability.created = 1;
+  capability.supports_adaptive_thinking = true;
+  capability.supported_reasoning_levels = std::vector<std::string>{"max"};
+  snapshot.models.push_back(std::move(capability));
+  snapshot.updated_at_ms = rt::dateNow();
+  auto cachingTask = models::cacheValidatedClaudeCodeModels(fixture.store, FIXTURE_CREDENTIAL, std::nullopt, snapshot, fixture.env(), *account);
+  co_await std::move(cachingTask);
+
+  AWAIT(routed, fixture.call(codexBody()));
+  ASSERT(routed.has_value());
+  EXPECT_EQ(routed->provider, "claude_code");
+  EXPECT_EQ(routed->response.status(), 200);
+  ASSERT_EQ(fixture.captured.size(), 1u);
+  expectPreparedHistory(fixture.captured.front());
+}
+
+ASYNC_TEST("native signed replay and malformed foreign history still fail closed before transport") {
+  auto nativeReasoning = foreignReasoning();
+  nativeReasoning["id"] = "rs_resp_fixture_1";
+  auto nativeOutcome = co_await directFailure(codexBody(json::array{nativeReasoning}));
+  EXPECT(nativeOutcome.threw);
+  EXPECT_EQ(nativeOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(nativeOutcome.status, 400);
+  EXPECT_EQ(nativeOutcome.calls, 0u);
+
+  auto nativeCall = foreignCall();
+  nativeCall["id"] = "ctc_resp_fixture_1";
+  auto nativeCallOutcome = co_await directFailure(codexBody(json::array{nativeCall, foreignOutput()}));
+  EXPECT(nativeCallOutcome.threw);
+  EXPECT_EQ(nativeCallOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(nativeCallOutcome.status, 400);
+  EXPECT_EQ(nativeCallOutcome.calls, 0u);
+
+  auto badReasoning = foreignReasoning();
+  badReasoning["summary"] = json::array{json::object{{"type", "output_text"}, {"text", "not a summary part"}}};
+  auto badReasoningOutcome = co_await directFailure(codexBody(json::array{badReasoning}));
+  EXPECT(badReasoningOutcome.threw);
+  EXPECT_EQ(badReasoningOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(badReasoningOutcome.status, 400);
+  EXPECT_EQ(badReasoningOutcome.calls, 0u);
+
+  auto arrayReasoning = foreignReasoning();
+  arrayReasoning["summary"] = json::array{json::array{"not a summary record"}};
+  auto arrayReasoningOutcome = co_await directFailure(codexBody(json::array{arrayReasoning}));
+  EXPECT(arrayReasoningOutcome.threw);
+  EXPECT_EQ(arrayReasoningOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(arrayReasoningOutcome.status, 400);
+  EXPECT_EQ(arrayReasoningOutcome.calls, 0u);
+
+  auto duplicateReasoningOutcome = co_await directFailure(codexBody(json::array{foreignReasoning(), foreignReasoning()}));
+  EXPECT(duplicateReasoningOutcome.threw);
+  EXPECT_EQ(duplicateReasoningOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(duplicateReasoningOutcome.status, 400);
+  EXPECT_EQ(duplicateReasoningOutcome.calls, 0u);
+
+  auto orphanCallOutcome = co_await directFailure(codexBody(json::array{foreignCall()}));
+  EXPECT(orphanCallOutcome.threw);
+  EXPECT_EQ(orphanCallOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(orphanCallOutcome.status, 400);
+  EXPECT_EQ(orphanCallOutcome.calls, 0u);
+
+  auto reusedCall = json::object{{"type", "function_call"}, {"call_id", "call_example"}, {"name", "clock_curr_time"}, {"arguments", "{}"}};
+  auto conflictingOutcome = co_await directFailure(codexBody(json::array{foreignCall(), foreignOutput(), reusedCall}));
+  EXPECT(conflictingOutcome.threw);
+  EXPECT_EQ(conflictingOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(conflictingOutcome.status, 400);
+  EXPECT_EQ(conflictingOutcome.calls, 0u);
+
+  auto nativeOutput = foreignOutput();
+  nativeOutput["id"] = "ctc_resp_fixture_2";
+  auto nativeOutputOutcome = co_await directFailure(codexBody(json::array{foreignCall(), nativeOutput}));
+  EXPECT(nativeOutputOutcome.threw);
+  EXPECT_EQ(nativeOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(nativeOutputOutcome.status, 400);
+  EXPECT_EQ(nativeOutputOutcome.calls, 0u);
+
+  for (const char* malformedId : {
+         "ctco_12345678-9abc-def0-1234-56789abcdef",
+         "ctco_12345678-9abc-def0-1234-56789abcdef00",
+         "ctco_12345678_9abc-def0-1234-56789abcdef0",
+         "ctco_12345678-9abc-def0-1234-56789abcdefg",
+       }) {
+    auto malformedOutput = realForeignOutput();
+    malformedOutput["id"] = malformedId;
+    auto malformedOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), malformedOutput}));
+    EXPECT(malformedOutcome.threw);
+    EXPECT_EQ(malformedOutcome.code, "claude_code_request_invalid");
+    EXPECT_EQ(malformedOutcome.status, 400);
+    EXPECT_EQ(malformedOutcome.calls, 0u);
+  }
+
+  auto replayOutput = realForeignOutput();
+  replayOutput["id"] = "ctco_resp_fixture_1";
+  auto replayOutputOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), replayOutput}));
+  EXPECT(replayOutputOutcome.threw);
+  EXPECT_EQ(replayOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(replayOutputOutcome.status, 400);
+  EXPECT_EQ(replayOutputOutcome.calls, 0u);
+
+  auto orphanOutputOutcome = co_await directFailure(codexBody(json::array{realForeignOutput()}));
+  EXPECT(orphanOutputOutcome.threw);
+  EXPECT_EQ(orphanOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(orphanOutputOutcome.status, 400);
+  EXPECT_EQ(orphanOutputOutcome.calls, 0u);
+
+  auto mispairedOutput = realForeignOutput();
+  mispairedOutput["call_id"] = "call_mismatch";
+  auto mispairedOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), mispairedOutput}));
+  EXPECT(mispairedOutcome.threw);
+  EXPECT_EQ(mispairedOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(mispairedOutcome.status, 400);
+  EXPECT_EQ(mispairedOutcome.calls, 0u);
+
+  auto duplicateOutput = realForeignOutput();
+  auto secondCall = realForeignCall();
+  secondCall["id"] = "ctc_0123456789abcdef0123456789abcdef0123456789abcdef02";
+  secondCall["call_id"] = "call_second";
+  duplicateOutput["call_id"] = "call_second";
+  auto duplicateOutputOutcome =
+    co_await directFailure(codexBody(json::array{realForeignCall(), realForeignOutput(), secondCall, duplicateOutput}));
+  EXPECT(duplicateOutputOutcome.threw);
+  EXPECT_EQ(duplicateOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(duplicateOutputOutcome.status, 400);
+  EXPECT_EQ(duplicateOutputOutcome.calls, 0u);
+
+  auto imageOutput = realForeignOutput();
+  imageOutput["output"] = json::array{json::object{{"type", "input_image"}, {"text", "synthetic image data"}}};
+  auto imageOutputOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), imageOutput}));
+  EXPECT(imageOutputOutcome.threw);
+  EXPECT_EQ(imageOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(imageOutputOutcome.status, 400);
+  EXPECT_EQ(imageOutputOutcome.calls, 0u);
+
+  auto extraFieldOutput = realForeignOutput();
+  extraFieldOutput["output"] = json::array{json::object{
+    {"type", "input_text"}, {"text", "synthetic parser error"}, {"encrypted_content", "public-fixture-hidden-marker"}}};
+  auto extraFieldOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), extraFieldOutput}));
+  EXPECT(extraFieldOutcome.threw);
+  EXPECT_EQ(extraFieldOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(extraFieldOutcome.status, 400);
+  EXPECT_EQ(extraFieldOutcome.calls, 0u);
+}
+
+ASYNC_TEST("direct Claude preparation preserves absent and null custom history namespaces") {
+  const std::vector<std::optional<json::value>> namespaces{std::nullopt, json::value(nullptr), json::value("exec")};
+  for (const auto& callNamespace : namespaces) {
+    for (const auto& outputNamespace : namespaces) {
+      auto call = realForeignCall();
+      auto output = realForeignOutput();
+      if (callNamespace) call["namespace"] = *callNamespace;
+      else rt::objectDelete(call, "namespace");
+      if (outputNamespace) output["namespace"] = *outputNamespace;
+      else rt::objectDelete(output, "namespace");
+      const json::object body = codexBody(json::array{call, output});
+      const std::string publicHistory = rt::jsonStringify(body);
+      const auto outcome = co_await directCapture(body);
+      EXPECT(!outcome.threw);
+      EXPECT_EQ(outcome.status, 200);
+      EXPECT_EQ(outcome.calls, 1u);
+      ASSERT_EQ(outcome.captured.size(), 1u);
+      EXPECT_EQ(rt::jsonStringify(body), publicHistory);
+
+      const json::array* messages = rt::getArray(outcome.captured[0], "messages");
+      ASSERT(messages != nullptr);
+      ASSERT_EQ(messages->size(), 2u);
+      EXPECT_EQ(rt::getString((*messages)[0], "role"), std::optional<std::string>("assistant"));
+      EXPECT_EQ(rt::getString((*messages)[1], "role"), std::optional<std::string>("user"));
+      const json::array* callContent = rt::getArray((*messages)[0], "content");
+      const json::array* outputContent = rt::getArray((*messages)[1], "content");
+      ASSERT(callContent != nullptr && callContent->size() == 1u);
+      ASSERT(outputContent != nullptr && outputContent->size() == 1u);
+      EXPECT_EQ(rt::getString((*callContent)[0], "type"), std::optional<std::string>("text"));
+      EXPECT_EQ(rt::getString((*outputContent)[0], "type"), std::optional<std::string>("text"));
+      const json::object preparedCall =
+        envelopeAfter(std::string(rt::getString((*callContent)[0], "text").value_or("")), CALL_LABEL);
+      const json::object preparedOutput =
+        envelopeAfter(std::string(rt::getString((*outputContent)[0], "text").value_or("")), RESULT_LABEL);
+      EXPECT(rt::deepEqual(preparedCall, call));
+      EXPECT(rt::deepEqual(preparedOutput, output));
+      EXPECT_EQ(rt::getString(preparedCall, "call_id"), rt::getString(preparedOutput, "call_id"));
+    }
+  }
+}
+
+ASYNC_TEST("direct Claude preparation rejects invalid custom history namespace types at either placement") {
+  const json::array invalidNamespaces{
+    false, true, 0, 1.5, json::array{}, json::array{"exec"}, json::object{}, json::object{{"name", "exec"}},
+  };
+  for (std::size_t placement = 0; placement < 2; ++placement) {
+    for (const json::value& invalidNamespace : invalidNamespaces) {
+      auto call = realForeignCall();
+      auto output = realForeignOutput();
+      call["namespace"] = nullptr;
+      output["namespace"] = nullptr;
+      json::array history{call, output};
+      history[placement].as_object()["namespace"] = invalidNamespace;
+      const auto outcome = co_await directFailure(codexBody(std::move(history)));
+      EXPECT(outcome.threw);
+      EXPECT_EQ(outcome.code, "claude_code_request_invalid");
+      EXPECT_EQ(outcome.status, 400);
+      EXPECT_EQ(outcome.calls, 0u);
+    }
+  }
+}
+
+ASYNC_TEST("null custom history namespaces retain pairing and native replay validation") {
+  auto call = realForeignCall();
+  auto output = realForeignOutput();
+  call["namespace"] = nullptr;
+  output["namespace"] = nullptr;
+  auto mismatchedOutput = output;
+  mismatchedOutput["call_id"] = "call_other";
+  auto nativeCall = call;
+  nativeCall["id"] = "ctc_resp_fixture_1";
+  auto nativeOutput = output;
+  nativeOutput["id"] = "ctco_resp_fixture_1";
+  const std::vector<json::array> invalidHistories{
+    {call}, {output}, {output, call}, {call, output, output}, {call, mismatchedOutput},
+    {foreignReasoning(), nativeCall, output}, {call, nativeOutput},
+  };
+  for (const json::array& history : invalidHistories) {
+    const auto outcome = co_await directFailure(codexBody(history));
+    EXPECT(outcome.threw);
+    EXPECT_EQ(outcome.code, "claude_code_request_invalid");
+    EXPECT_EQ(outcome.status, 400);
+    EXPECT_EQ(outcome.calls, 0u);
+  }
+}
