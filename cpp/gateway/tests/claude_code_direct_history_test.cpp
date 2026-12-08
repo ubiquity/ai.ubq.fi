@@ -692,3 +692,36 @@ ASYNC_TEST("post-switch Claude follow-ups preserve public history with optional 
     }
   }
 }
+
+ASYNC_TEST("direct Claude recovers legacy empty arguments only for eligible public calls") {
+  json::object call{{"type", "function_call"}, {"call_id", "call_clock"}, {"name", "curr_time"},
+                    {"namespace", "clock"}, {"arguments", ""}, {"status", "completed"}};
+  const auto result = json::object{{"type", "function_call_output"}, {"call_id", "call_clock"}, {"output", "12:00"}};
+  for (const auto id : {"", "fc_fa1234"}) {
+    if (*id) call["id"] = id;
+    auto body = codexBody(json::array{call, result});
+    AWAIT(outcome, directCapture(std::move(body)));
+    ASSERT_EQ(outcome.status, 200);
+    ASSERT_EQ(outcome.captured.size(), 1u);
+    const auto& messages = outcome.captured.front().at("messages").as_array();
+    const auto& use = messages.at(0).as_object().at("content").as_array().at(0).as_object();
+    EXPECT_EQ(rt::getString(use, "name").value(), "clock_curr_time");
+    EXPECT(rt::deepEqual(use.at("input"), json::object{}));
+  }
+  for (const auto& constraint : json::array{json::object{{"required", json::array{"zone"}}},
+                                            json::object{{"minProperties", 1}}, json::object{{"oneOf", json::array{}}}}) {
+    auto body = codexBody(json::array{call, result});
+    auto& schema = body.at("tools").as_array()[0].as_object().at("tools").as_array()[0].as_object().at("parameters").as_object();
+    for (const auto& entry : constraint.as_object()) schema[entry.key()] = entry.value();
+    AWAIT(outcome, directCapture(std::move(body)));
+    EXPECT_EQ(outcome.status, 400);
+    EXPECT_EQ(outcome.calls, 0u);
+  }
+  for (const auto id : {"fc_resp_native_1", "unrecognized"}) {
+    call["id"] = id;
+    auto body = codexBody(json::array{call, result});
+    AWAIT(outcome, directCapture(std::move(body)));
+    EXPECT_EQ(outcome.status, 400);
+    EXPECT_EQ(outcome.calls, 0u);
+  }
+}

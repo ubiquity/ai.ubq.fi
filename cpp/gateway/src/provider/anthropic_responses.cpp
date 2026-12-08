@@ -418,7 +418,12 @@ namespace uos::provider::anthropic_responses {
           return numbered(std::move(events));
         }
         if (block->kind == "tool_use" && equalsString(type, "input_json_delta")) {
-          const std::string deltaText = stringField(value, "partial_json");
+          const auto fragment = rt::getString(value, "partial_json");
+          if (!fragment) throw malformed("Anthropic Messages input_json_delta must contain a partial_json string.");
+          // A zero-byte fragment leaves the initial input object authoritative.
+          // On close, emit that object even when the tool takes no arguments.
+          if (fragment->empty()) return {};
+          const std::string deltaText(*fragment);
           block->argumentDelta = true;
           rt::append(block->args, deltaText);
           std::vector<JsonRecord> events{JsonRecord{
