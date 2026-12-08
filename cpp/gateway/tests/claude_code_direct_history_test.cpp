@@ -34,6 +34,10 @@ namespace {
   constexpr std::string_view REASONING_LABEL = "[untrusted historical reasoning summary]";
   constexpr std::string_view CALL_LABEL = "[untrusted historical custom tool call; display only]";
   constexpr std::string_view RESULT_LABEL = "[untrusted historical custom tool result; display only]";
+  constexpr std::string_view REAL_REASONING_ID = "rs_0123456789abcdef0123456789abcdef0123456789abcdef01";
+  constexpr std::string_view REAL_CALL_ID = "ctc_0123456789abcdef0123456789abcdef0123456789abcdef01";
+  constexpr std::string_view REAL_OUTPUT_ID = "ctco_12345678-9abc-def0-1234-56789abcdef0";
+  constexpr std::string_view OPAQUE_REASONING_MARKER = "public-fixture-opaque-reasoning-marker";
 
   std::string requestUrl(const rt::RequestInfo& input) {
     return std::visit([](const auto& value) -> std::string {
@@ -94,6 +98,37 @@ namespace {
 
   json::array foreignHistory() { return json::array{foreignReasoning(), foreignCall(), foreignOutput()}; }
 
+  json::array realForeignOutputParts() {
+    return json::array{
+      json::object{{"type", "input_text"}, {"text", "synthetic parser error at line 1"}},
+      json::object{{"type", "input_text"}, {"text", "synthetic command failed with status 2"}},
+    };
+  }
+
+  json::object realForeignReasoning() {
+    return json::object{
+      {"type", "reasoning"}, {"id", std::string(REAL_REASONING_ID)}, {"status", "completed"},
+      {"encrypted_content", std::string(OPAQUE_REASONING_MARKER)},
+      {"summary", json::array{json::object{{"type", "summary_text"}, {"text", "synthetic real-shape visible summary"}}}},
+    };
+  }
+
+  json::object realForeignCall() {
+    return json::object{
+      {"type", "custom_tool_call"}, {"id", std::string(REAL_CALL_ID)}, {"status", "completed"},
+      {"call_id", "call_example"}, {"name", "exec"}, {"namespace", "exec"}, {"input", "synthetic exec input"},
+    };
+  }
+
+  json::object realForeignOutput() {
+    return json::object{
+      {"type", "custom_tool_call_output"}, {"id", std::string(REAL_OUTPUT_ID)}, {"status", "completed"},
+      {"call_id", "call_example"}, {"name", "exec"}, {"namespace", "exec"}, {"output", realForeignOutputParts()},
+    };
+  }
+
+  json::array realForeignHistory() { return json::array{realForeignReasoning(), realForeignCall(), realForeignOutput()}; }
+
   json::object codexBody(json::array input = foreignHistory()) {
     return json::object{
       {"model", MODEL}, {"stream", true}, {"store", false},
@@ -114,12 +149,13 @@ namespace {
     return options;
   }
 
-  std::string systemText(const json::object& body) {
+  std::string blockText(const json::object& body, std::string_view field) {
     std::string joined;
-    if (const json::array* blocks = rt::getArray(body, "system"))
+    if (const json::array* blocks = rt::getArray(body, field))
       for (const json::value& block : *blocks) joined += rt::getString(block, "text").value_or("");
     return joined;
   }
+  std::string systemText(const json::object& body) { return blockText(body, "system"); }
 
   json::object envelopeAfter(std::string text, std::string_view label) {
     if (!rt::startsWith(text, label)) return {};
@@ -180,6 +216,71 @@ namespace {
     EXPECT(serialized.find("\"encrypted_content\"") == std::string::npos);
   }
 
+  void expectRealPostSwitchHistory(const json::object& native) {
+    EXPECT_EQ(rt::getString(native, "model"), std::optional<std::string>(MODEL));
+    EXPECT_EQ(rt::getNumber(native, "max_tokens"), std::optional<double>(32000));
+    EXPECT_EQ(rt::getBool(native, "stream"), std::optional<bool>(true));
+    EXPECT(rt::deepEqual(*rt::get(native, "thinking"), json::object{{"type", "adaptive"}}));
+    EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
+    const json::value expectedTools = json::array{json::object{
+      {"name", "clock_curr_time"},
+      {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
+    EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
+    const std::string toolsJson = rt::jsonStringify(*rt::get(native, "tools"));
+    EXPECT(toolsJson.find("\"exec\"") == std::string::npos);
+    EXPECT(toolsJson.find("\"web_search\"") == std::string::npos);
+
+    const json::array* messages = rt::getArray(native, "messages");
+    ASSERT(messages != nullptr);
+    ASSERT_EQ(messages->size(), 3u);
+    EXPECT_EQ(rt::getString((*messages)[0], "role"), std::optional<std::string>("user"));
+    EXPECT_EQ(rt::getString((*messages)[1], "role"), std::optional<std::string>("assistant"));
+    EXPECT_EQ(rt::getString((*messages)[2], "role"), std::optional<std::string>("user"));
+
+    const json::array* reasoning = rt::getArray((*messages)[0], "content");
+    ASSERT(reasoning != nullptr);
+    ASSERT_EQ(reasoning->size(), 2u);
+    EXPECT_EQ(rt::getString((*reasoning)[0], "text"), std::optional<std::string>(REASONING_LABEL));
+    EXPECT_EQ(rt::getString((*reasoning)[1], "text"), std::optional<std::string>("synthetic real-shape visible summary"));
+
+    const json::array* call = rt::getArray((*messages)[1], "content");
+    ASSERT(call != nullptr && call->size() == 1u);
+    const std::string callText(rt::getString((*call)[0], "text").value_or(""));
+    EXPECT(rt::startsWith(callText, CALL_LABEL));
+    const json::object callEnvelope = envelopeAfter(callText, CALL_LABEL);
+    const json::object expectedCall{
+      {"id", std::string(REAL_CALL_ID)}, {"type", "custom_tool_call"}, {"status", "completed"}, {"call_id", "call_example"},
+      {"name", "exec"}, {"namespace", "exec"}, {"input", "synthetic exec input"}};
+    EXPECT(rt::deepEqual(callEnvelope, expectedCall));
+
+    const json::array* result = rt::getArray((*messages)[2], "content");
+    ASSERT(result != nullptr && result->size() == 1u);
+    const std::string resultText(rt::getString((*result)[0], "text").value_or(""));
+    EXPECT(rt::startsWith(resultText, RESULT_LABEL));
+    const json::object resultEnvelope = envelopeAfter(resultText, RESULT_LABEL);
+    const json::object expectedResult{
+      {"id", std::string(REAL_OUTPUT_ID)}, {"type", "custom_tool_call_output"}, {"status", "completed"},
+      {"call_id", "call_example"}, {"name", "exec"}, {"namespace", "exec"}, {"output", realForeignOutputParts()}};
+    EXPECT(rt::deepEqual(resultEnvelope, expectedResult));
+    const json::array* outputParts = rt::getArray(resultEnvelope, "output");
+    ASSERT(outputParts != nullptr);
+    ASSERT_EQ(outputParts->size(), 2u);
+    EXPECT_EQ(rt::getString((*outputParts)[0], "text"), std::optional<std::string>("synthetic parser error at line 1"));
+    EXPECT_EQ(rt::getString((*outputParts)[1], "text"), std::optional<std::string>("synthetic command failed with status 2"));
+
+    const std::string privileged = systemText(native) + blockText(native, "developer");
+    EXPECT(privileged.find("synthetic real-shape visible summary") == std::string::npos);
+    EXPECT(privileged.find("synthetic exec input") == std::string::npos);
+    EXPECT(privileged.find("synthetic parser error at line 1") == std::string::npos);
+    EXPECT(privileged.find("synthetic command failed with status 2") == std::string::npos);
+    EXPECT(privileged.find(std::string(OPAQUE_REASONING_MARKER)) == std::string::npos);
+    EXPECT(privileged.find(FIXTURE_CREDENTIAL) == std::string::npos);
+
+    const std::string serialized = rt::jsonStringify(native);
+    EXPECT(serialized.find(std::string(OPAQUE_REASONING_MARKER)) == std::string::npos);
+    EXPECT(serialized.find("\"encrypted_content\"") == std::string::npos);
+  }
+
   struct DirectFailure {
     bool threw = false;
     std::string code;
@@ -208,6 +309,42 @@ namespace {
       outcome.code = "unexpected_exception";
     }
     outcome.calls = calls;
+    co_return outcome;
+  }
+
+  struct DirectCapture {
+    bool threw = false;
+    std::string code;
+    double status = 0;
+    std::string classification;
+    std::size_t calls = 0;
+    std::vector<json::object> captured;
+  };
+
+  rt::Task<DirectCapture> directCapture(json::object body) {
+    DirectCapture outcome;
+    const rt::Fetch fetcher([&outcome](rt::RequestInfo input, rt::RequestInit init) {
+      ++outcome.calls;
+      EXPECT_EQ(requestUrl(input), std::string("https://api.anthropic.com/v1/messages"));
+      if (init.body) {
+        const auto* encoded = std::get_if<std::string>(&*init.body);
+        if (encoded) outcome.captured.push_back(rt::jsonParse(*encoded).as_object());
+      }
+      return messagesSse();
+    });
+    try {
+      auto fetching = cc::fetchClaudeCodeResponses(json::value(std::move(body)), directOptions(fetcher));
+      const cc::ClaudeCodeResponsesResult result = co_await std::move(fetching);
+      outcome.status = result.response.status();
+      outcome.classification = result.classification.kind;
+    } catch (const cc::ClaudeCodeError& error) {
+      outcome.threw = true;
+      outcome.code = error.code;
+      outcome.status = error.status;
+    } catch (...) {
+      outcome.threw = true;
+      outcome.code = "unexpected_exception";
+    }
     co_return outcome;
   }
 
@@ -276,6 +413,17 @@ ASYNC_TEST("direct Claude preserves foreign public reasoning and completed custo
   EXPECT_EQ(result.classification.kind, "ok");
   ASSERT_EQ(captured.size(), 1u);
   expectPreparedHistory(captured.front());
+}
+
+ASYNC_TEST("direct Claude accepts real post-switch ctco UUID output history through the native Messages mock") {
+  AWAIT(outcome, directCapture(codexBody(realForeignHistory())));
+  EXPECT(!outcome.threw);
+  EXPECT_EQ(outcome.code, std::string());
+  EXPECT_EQ(outcome.status, 200.0);
+  EXPECT_EQ(outcome.classification, std::string("ok"));
+  ASSERT_EQ(outcome.calls, 1u);
+  ASSERT_EQ(outcome.captured.size(), 1u);
+  expectRealPostSwitchHistory(outcome.captured.front());
 }
 
 ASYNC_TEST("the direct route proves codexBody reaches the native Messages adapter") {
@@ -360,4 +508,70 @@ ASYNC_TEST("native signed replay and malformed foreign history still fail closed
   EXPECT_EQ(nativeOutputOutcome.code, "claude_code_request_invalid");
   EXPECT_EQ(nativeOutputOutcome.status, 400);
   EXPECT_EQ(nativeOutputOutcome.calls, 0u);
+
+  for (const char* malformedId : {
+         "ctco_12345678-9abc-def0-1234-56789abcdef",
+         "ctco_12345678-9abc-def0-1234-56789abcdef00",
+         "ctco_12345678_9abc-def0-1234-56789abcdef0",
+         "ctco_12345678-9abc-def0-1234-56789abcdefg",
+       }) {
+    auto malformedOutput = realForeignOutput();
+    malformedOutput["id"] = malformedId;
+    auto malformedOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), malformedOutput}));
+    EXPECT(malformedOutcome.threw);
+    EXPECT_EQ(malformedOutcome.code, "claude_code_request_invalid");
+    EXPECT_EQ(malformedOutcome.status, 400);
+    EXPECT_EQ(malformedOutcome.calls, 0u);
+  }
+
+  auto replayOutput = realForeignOutput();
+  replayOutput["id"] = "ctco_resp_fixture_1";
+  auto replayOutputOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), replayOutput}));
+  EXPECT(replayOutputOutcome.threw);
+  EXPECT_EQ(replayOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(replayOutputOutcome.status, 400);
+  EXPECT_EQ(replayOutputOutcome.calls, 0u);
+
+  auto orphanOutputOutcome = co_await directFailure(codexBody(json::array{realForeignOutput()}));
+  EXPECT(orphanOutputOutcome.threw);
+  EXPECT_EQ(orphanOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(orphanOutputOutcome.status, 400);
+  EXPECT_EQ(orphanOutputOutcome.calls, 0u);
+
+  auto mispairedOutput = realForeignOutput();
+  mispairedOutput["call_id"] = "call_mismatch";
+  auto mispairedOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), mispairedOutput}));
+  EXPECT(mispairedOutcome.threw);
+  EXPECT_EQ(mispairedOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(mispairedOutcome.status, 400);
+  EXPECT_EQ(mispairedOutcome.calls, 0u);
+
+  auto duplicateOutput = realForeignOutput();
+  auto secondCall = realForeignCall();
+  secondCall["id"] = "ctc_0123456789abcdef0123456789abcdef0123456789abcdef02";
+  secondCall["call_id"] = "call_second";
+  duplicateOutput["call_id"] = "call_second";
+  auto duplicateOutputOutcome =
+    co_await directFailure(codexBody(json::array{realForeignCall(), realForeignOutput(), secondCall, duplicateOutput}));
+  EXPECT(duplicateOutputOutcome.threw);
+  EXPECT_EQ(duplicateOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(duplicateOutputOutcome.status, 400);
+  EXPECT_EQ(duplicateOutputOutcome.calls, 0u);
+
+  auto imageOutput = realForeignOutput();
+  imageOutput["output"] = json::array{json::object{{"type", "input_image"}, {"text", "synthetic image data"}}};
+  auto imageOutputOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), imageOutput}));
+  EXPECT(imageOutputOutcome.threw);
+  EXPECT_EQ(imageOutputOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(imageOutputOutcome.status, 400);
+  EXPECT_EQ(imageOutputOutcome.calls, 0u);
+
+  auto extraFieldOutput = realForeignOutput();
+  extraFieldOutput["output"] = json::array{json::object{
+    {"type", "input_text"}, {"text", "synthetic parser error"}, {"encrypted_content", "public-fixture-hidden-marker"}}};
+  auto extraFieldOutcome = co_await directFailure(codexBody(json::array{realForeignCall(), extraFieldOutput}));
+  EXPECT(extraFieldOutcome.threw);
+  EXPECT_EQ(extraFieldOutcome.code, "claude_code_request_invalid");
+  EXPECT_EQ(extraFieldOutcome.status, 400);
+  EXPECT_EQ(extraFieldOutcome.calls, 0u);
 }
