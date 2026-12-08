@@ -606,8 +606,10 @@ ASYNC_TEST("direct Claude preparation preserves absent and null custom history n
       ASSERT(outputContent != nullptr && outputContent->size() == 1u);
       EXPECT_EQ(rt::getString((*callContent)[0], "type"), std::optional<std::string>("text"));
       EXPECT_EQ(rt::getString((*outputContent)[0], "type"), std::optional<std::string>("text"));
-      const json::object preparedCall = envelopeAfter(rt::getString((*callContent)[0], "text").value_or(""), CALL_LABEL);
-      const json::object preparedOutput = envelopeAfter(rt::getString((*outputContent)[0], "text").value_or(""), RESULT_LABEL);
+      const json::object preparedCall =
+        envelopeAfter(std::string(rt::getString((*callContent)[0], "text").value_or("")), CALL_LABEL);
+      const json::object preparedOutput =
+        envelopeAfter(std::string(rt::getString((*outputContent)[0], "text").value_or("")), RESULT_LABEL);
       EXPECT(rt::deepEqual(preparedCall, call));
       EXPECT(rt::deepEqual(preparedOutput, output));
       EXPECT_EQ(rt::getString(preparedCall, "call_id"), rt::getString(preparedOutput, "call_id"));
