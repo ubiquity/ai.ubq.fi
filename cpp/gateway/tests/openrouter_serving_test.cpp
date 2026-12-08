@@ -55,6 +55,7 @@
 #include "uos/rt/kv.hpp"
 #include "uos/rt/text_codec.hpp"
 #include "uos/provider/openrouter_handlers.hpp"
+#include "uos/responses_handler.hpp"
 #include "uos/handler/terminal_route.hpp"
 #include "uos/api_keys.hpp"
 #include "uos/utils.hpp"
@@ -416,6 +417,71 @@ ASYNC_TEST("openrouter responses forwards the client body and reports the upstre
   deps.fetchResponses = [&](const json::object& body, const upstream::OpenRouterDispatchInit&) { captured = body; return rt::fulfilledTask(jsonResponse(responsePayload("completed", json::object{{"input_tokens", 4}, {"output_tokens", 1}, {"total_tokens", 5}}))); };
   const auto raw = routeBody(false, "vendor/beta"); AWAIT(response, routeCall(false, raw, "vendor/beta", nullptr, deps)); EXPECT_EQ(response.status(), 200); ASSERT(captured); EXPECT_EQ(rt::getString(*captured, "model"), "vendor/beta"); EXPECT_EQ(response.headers().get("x-uos-upstream"), "openrouter");
 }
+ASYNC_TEST("Responses resolves a non-Codex default before native provider dispatch") {
+  Scope isolation;
+  const auto kv = std::make_shared<rt::MemoryKv>(rt::dateNow);
+  uos::kv::setKvForTest(kv);
+  uos::runtime_config::resetRuntimeConfigCacheForTest();
+  uos::provider::selection::resetProviderSelectionCacheForTest();
+  const auto cleanup = rt::scopeExit([] {
+    uos::runtime_config::resetRuntimeConfigCacheForTest();
+    uos::provider::selection::resetProviderSelectionCacheForTest();
+    uos::provider::health::resetProviderHealthThrottleForTest();
+  });
+  const json::object snapshot{{"source", "codex"}, {"updated_at_ms", 1}, {"models", json::array{
+    json::object{{"slug", "vendor/alpha"}}, json::object{{"slug", "vendor/beta"}}}}};
+  const rt::KvValue config(json::object{{"version", 2}, {"default_model", "vendor/alpha"},
+    {"default_reasoning_effort", "none"}, {"codex_models", snapshot}, {"updated_at_ms", 1}});
+  auto storing = kv->set(uos::runtime_config::RUNTIME_CONFIG_V2_KEY, config);
+  co_await std::move(storing);
+  co_await warm();
+
+  std::vector<std::string> forwardedModels;
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo url, rt::RequestInit init) {
+    EXPECT_EQ(std::get<std::string>(url), std::string(upstream::OPENROUTER_RESPONSES_URL));
+    if (!init.body) throw rt::JsError("missing upstream body");
+    const auto body = rt::jsonParse(std::get<std::string>(*init.body));
+    forwardedModels.emplace_back(rt::getString(body, "model").value_or(""));
+    const auto payload = responsePayload();
+    if (rt::getBool(body, "stream") == true) {
+      const json::object terminal{{"type", "response.completed"}, {"response", payload}};
+      return sseResponse({"event: response.completed\ndata: " + rt::jsonStringify(terminal) + "\n\n"});
+    }
+    return jsonResponse(payload);
+  }));
+  const std::vector<json::object> requests{
+    json::object{{"input", "hi"}},
+    json::object{{"input", "hi"}, {"model", nullptr}},
+    json::object{{"input", "hi"}, {"model", ""}},
+    json::object{{"input", "hi"}, {"model", " \t "}},
+    json::object{{"input", "hi"}, {"model", "vendor/beta"}},
+  };
+  for (int streamMode = 0; streamMode < 2; ++streamMode) {
+    for (const auto& fields : requests) {
+      auto body = fields;
+      body["stream"] = streamMode == 1;
+      const rt::Request request("https://ai.ubq.fi/v1/responses", rt::RequestInit{
+        .method = "POST", .body = rt::jsonStringify(body)});
+      const auto previousCalls = forwardedModels.size();
+      AWAIT(response, uos::responses_handler::handleResponses(request));
+      EXPECT_EQ(response.status(), 200);
+      EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>(upstream::OPENROUTER_UPSTREAM_LABEL));
+      EXPECT_EQ(forwardedModels.size(), previousCalls + 1);
+      ASSERT(!forwardedModels.empty());
+      EXPECT_EQ(forwardedModels.back(), rt::getString(fields, "model") == "vendor/beta" ? "vendor/beta" : "vendor/alpha");
+      AWAIT(text, response.text());
+      if (streamMode == 1) EXPECT(rt::includes(text, "response.completed"));
+      else EXPECT(rt::deepEqual(rt::jsonParse(text), responsePayload()));
+    }
+  }
+  const auto previousCalls = forwardedModels.size();
+  const rt::Request invalid("https://ai.ubq.fi/v1/responses", rt::RequestInit{
+    .method = "POST", .body = std::string(R"({"model":42,"input":"hi"})")});
+  AWAIT(response, uos::responses_handler::handleResponses(invalid));
+  EXPECT_EQ(response.status(), 400);
+  EXPECT_EQ(forwardedModels.size(), previousCalls);
+}
+
 ASYNC_TEST("openrouter buffered Responses fails an empty completion closed without masking truncation") {
   Scope isolation; co_await warm(); const std::vector<json::value> outputs{json::array{}, nullptr, json::array{json::object{{"type", "reasoning"}, {"summary", json::array{}}}}};
   for (const auto& output : outputs) {

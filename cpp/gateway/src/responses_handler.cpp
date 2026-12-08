@@ -413,6 +413,14 @@ namespace {
     co_await rt::microtask();
     if (const auto* error = std::get_if<reqs::ResponsesStepNotOk>(&request)) co_return error->response;
     auto rawRecord = std::get<reqs::ResponsesStepOk<reqs::ReadResponsesRequestValue>>(std::move(request)).value.rawRecord;
+    // Provider-specific dispatch must see the effective model, not just the client field.
+    // Resolving a non-Codex default only in the ordinary tail skips its native handler.
+    const auto clientModel = rt::getString(rawRecord, "model");
+    if (rt::isNullish(rt::get(rawRecord, "model")) || (clientModel && rt::trim(*clientModel).empty())) {
+      auto defaultModel = co_await openai::getDefaultModel();
+      co_await rt::microtask();
+      if (defaultModel && !defaultModel->empty()) rawRecord["model"] = *defaultModel;
+    }
     auto extensionsTask = provider::openrouter_request_controls::openRouterPromptCacheRequestExtensions(rawRecord); rt::Promise<std::optional<rt::OrderedSet<std::string>>> extensionsPending(std::move(extensionsTask)); const auto extensions = co_await extensionsPending.wait();
     const auto invalid = reqs::validateResponsesRequestFields(rawRecord, rawRecord, extensions ? &*extensions : nullptr); if (invalid) co_return *invalid;
     const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
