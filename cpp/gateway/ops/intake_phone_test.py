@@ -45,12 +45,31 @@ class PhoneTests(unittest.TestCase):
                              [(request, turn, 200)])
             journal = b"\n".join(("[ai.ubq.fi] request_terminal " + json.dumps({
                 "request_id": rid, "status": 200, "stream_terminal_type": "response.completed",
-                "attempted_providers": ["claude_code"], "sensitive_text": secret})).encode() for rid in (request, unrelated))
+                "delivery_outcome": "delivered", "attempted_providers": [], "first_provider_dispatch_ms": 0, "sensitive_text": secret})).encode() for rid in (request, unrelated))
             with patch.object(phone.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, journal, b"")):
-                gateway = phone.gateway_records(http, 10, 20)
+                gateway = phone.gateway_records([request], 10, 20)
             self.assertEqual(gateway["records"], [{"request_id": request, "http_status": 200,
-                                                   "stream_terminal": "response.completed", "upstream_attempted": True}])
+                                                   "stream_terminal": "response.completed", "delivery_outcome": "delivered", "upstream_attempted": True}])
             self.assertNotIn(secret, json.dumps([http, turns, gateway]))
+
+    def test_journal_delivery_allowlist_and_limits(self):
+        request = str(uuid4())
+        for value, expected in (("interrupted", "interrupted"), ("unobserved", "unobserved"),
+                                ("sensitive-value", None), (None, None)):
+            record = json.dumps({"request_id": request, "delivery_outcome": value}).encode()
+            lines = (b"[ai.ubq.fi] request_terminal " + record + b"\n") * (phone.LIMIT + 1)
+            with patch.object(phone.subprocess, "run", return_value=subprocess.CompletedProcess([], 0, lines, b"")) as run:
+                result = phone.gateway_records([request], 10, 20, unit="fixture.service")
+                self.assertIn("--unit=fixture.service", run.call_args.args[0])
+                self.assertIn(f"--lines={phone.LIMIT + 1}", run.call_args.args[0])
+            self.assertEqual(result["status"], "truncated")
+            self.assertEqual(len(result["records"]), phone.LIMIT)
+            self.assertTrue(all(row["delivery_outcome"] == expected for row in result["records"]))
+        with patch.object(phone.subprocess, "run") as run:
+            self.assertEqual(phone.gateway_records([request], 10, 1000)["status"], "invalid_window")
+            self.assertEqual(phone.gateway_records([".*"], 10, 20)["status"], "invalid_request_ids")
+            self.assertEqual(phone.gateway_records([request], 10, 20, unit="*.service")["status"], "invalid_unit")
+            run.assert_not_called()
 
 
 if __name__ == "__main__":

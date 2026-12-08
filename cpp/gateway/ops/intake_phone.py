@@ -81,36 +81,56 @@ def http_records(path, thread, lo, hi):
                      ORDER BY ts LIMIT ?""", (thread, lo, hi, LIMIT + 1), project)
 
 
-def gateway_records(http, lo, hi):
-    ids = {row["request_id"] for row in http.get("records", []) if row["request_id"]}
+def gateway_records(request_ids, lo, hi, *, unit="ai-ubq-fi.service"):
+    """Read bounded, request-ID-matched terminal observations from the native gateway journal."""
+    if type(lo) is not int or type(hi) is not int or lo < 0 or not 0 <= hi - lo <= 900:
+        return {"status": "invalid_window"}
+    if not isinstance(unit, str) or not re.fullmatch(r"[A-Za-z0-9_@.:-]{1,240}\.service", unit):
+        return {"status": "invalid_unit"}
+    ids = set()
+    for i, request_id in enumerate(request_ids):
+        if i >= LIMIT or not isinstance(request_id, str) or not re.fullmatch(UUID_PATTERN, request_id, re.I):
+            return {"status": "invalid_request_ids"}
+        ids.add(request_id.lower())
     if not ids:
         return {"status": "no_request_ids"}
     prefix = "[ai.ubq.fi] request_terminal "
     match = "^" + re.escape(prefix) + r'\{"request_id":"(' + "|".join(sorted(ids)) + ')"'
     try:
-        result = subprocess.run(["journalctl", "--unit=ai-ubq-fi.service", "--no-pager", "--quiet", "--output=cat",
-                                 f"--since=@{lo}", f"--until=@{hi + 1}", f"--grep={match}", f"--lines={LIMIT}"],
+        result = subprocess.run(["journalctl", f"--unit={unit}", "--no-pager", "--quiet", "--output=cat",
+                                 f"--since=@{lo}", f"--until=@{hi + 1}", f"--grep={match}", f"--lines={LIMIT + 1}"],
                                 capture_output=True, timeout=8, check=False)
     except (OSError, subprocess.TimeoutExpired):
         return {"status": "journal_unavailable"}
     if result.returncode not in (0, 1) or result.stderr.strip():
         return {"status": "journal_unavailable"}
     records = []
-    for line in result.stdout.splitlines():
+    lines = result.stdout.splitlines()
+    for line in lines[:LIMIT]:
         if not line.startswith(prefix.encode()):
             continue
         try:
             event = json.loads(line[len(prefix):])
         except (ValueError, UnicodeError):
             continue
-        if not isinstance(event, dict) or event.get("request_id") not in ids:
+        if not isinstance(event, dict) or not isinstance(event.get("request_id"), str) or event["request_id"] not in ids:
             continue
         status = event.get("status")
         terminal = event.get("stream_terminal_type")
+        delivery = event.get("delivery_outcome")
+        providers = event.get("attempted_providers")
+        dispatched = type(event.get("first_provider_dispatch_ms")) in (int, float)
+        attempted = None
+        if dispatched or (isinstance(providers, list) and providers):
+            attempted = True
+        elif providers == [] and event.get("provider") == "gateway" and "first_provider_dispatch_ms" in event:
+            attempted = False
         records.append({"request_id": event["request_id"], "http_status": status if type(status) is int and 100 <= status < 600 else None,
                         "stream_terminal": terminal if terminal in ("response.completed", "response.incomplete", "response.failed", "error") else None,
-                        "upstream_attempted": bool(event["attempted_providers"]) if isinstance(event.get("attempted_providers"), list) else None})
-    return {"status": "observed" if records else "no_match_in_readable_journal", "records": records}
+                        "delivery_outcome": delivery if delivery in ("delivered", "interrupted", "unobserved") else None,
+                        "upstream_attempted": attempted})
+    status = "truncated" if len(lines) > LIMIT else ("observed" if records else "no_match_in_readable_journal")
+    return {"status": status, "records": records}
 
 
 def main():
@@ -126,8 +146,9 @@ def main():
     thread = str(args.thread)
     turns = turn_records(args.codex_home / "thread_history_1.sqlite", thread, lo, hi)
     http = http_records(args.codex_home / "logs_2.sqlite", thread, lo, hi)
+    request_ids = [row["request_id"] for row in http.get("records", []) if row["request_id"]]
     print(json.dumps({"thread_id": thread, "window_start": stamp(lo), "window_end": stamp(hi),
-                      "turns": turns, "http": http, "gateway": gateway_records(http, lo, hi)}))
+                      "turns": turns, "http": http, "gateway": gateway_records(request_ids, lo, hi)}))
 
 
 if __name__ == "__main__":

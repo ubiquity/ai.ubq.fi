@@ -18,7 +18,7 @@ import tomllib
 import uuid
 
 from intake_metrics import sample
-from intake_phone import utc as parse_utc
+from intake_phone import gateway_records, utc as parse_utc
 from intake_report import summarize
 from intake_stream import run_burst
 
@@ -120,6 +120,57 @@ def take_sample(db, args, phase, run=None):
     add_event(db, "sample", run, dict(reading, phase=phase))
 
 
+def _server_failure(record):
+    if record.get("delivery_outcome") == "interrupted":
+        return "server_delivery_interrupted"
+    if record.get("http_status") is not None and record["http_status"] != 200:
+        return "server_http_error"
+    if record.get("stream_terminal") in ("response.failed", "response.incomplete", "error"):
+        return "server_terminal_failure"
+    return None
+
+
+def correlate_delivery(lanes, unit, started, finished):
+    """Record terminal observations for all client lanes with one bounded journal read."""
+    ids = [row["request_id"].lower() for row in lanes if row.get("request_id")]
+    journal = gateway_records(sorted(set(ids)), int(started) - 1, int(finished), unit=unit) if ids else {}
+    for lane in lanes:
+        request_id = (lane.get("request_id") or "").lower()
+        matches = [row for row in journal.get("records", []) if row.get("request_id") == request_id]
+        # A duplicate request ID or contradictory terminal rows cannot verify a
+        # success. Preserve any explicit failure even when the evidence conflicts.
+        failure_row = next((row for row in matches if _server_failure(row)), None)
+        terminal = failure_row or (matches[0] if matches else {})
+        if not request_id:
+            evidence = "no_request_id"
+        elif ids.count(request_id) != 1 or any(row != terminal for row in matches):
+            evidence = "ambiguous"
+        elif journal.get("status") == "truncated":
+            evidence = "truncated"
+        elif terminal:
+            evidence = "matched"
+        elif journal.get("status") in ("observed", "no_match_in_readable_journal"):
+            evidence = "no_match"
+        else:
+            evidence = "journal_unavailable"
+        client_ok = lane["ok"]
+        server_failure = _server_failure(terminal)
+        outcome = terminal.get("delivery_outcome")
+        http_status = terminal.get("http_status")
+        stream_terminal = terminal.get("stream_terminal")
+        if not client_ok or server_failure:
+            status = "failed"
+        elif evidence == "matched" and outcome == "delivered" and http_status == 200 and stream_terminal == "response.completed":
+            status = "passed"
+        else:
+            status = "unverified"
+        lane.update(status=status, ok=status == "passed", client_ok=client_ok,
+                    delivery_evidence=evidence, delivery_outcome=outcome,
+                    server_http_status=http_status, server_terminal=stream_terminal, server_failure=server_failure)
+        if client_ok:
+            lane["failure"] = server_failure
+
+
 def burst(db, args, stop, run, source):
     # The start row is committed before any network request. A killed probe leaves
     # an observable unfinished burst and cannot replay the same scheduled slot.
@@ -136,6 +187,7 @@ def burst(db, args, stop, run, source):
         except (OSError, UnicodeError, KeyError, ValueError, TypeError, subprocess.SubprocessError):
             result["error"] = "credential_unavailable"
         else:
+            dispatched_at = time.time()
             add_event(db, "dispatch", run, {"concurrency": args.concurrency})
             print(json.dumps({"time": utc(time.time()), "run": run, "sending": args.concurrency}), flush=True)
             with concurrent.futures.ThreadPoolExecutor(max_workers=1) as worker:
@@ -143,11 +195,23 @@ def burst(db, args, stop, run, source):
                 if not concurrent.futures.wait([pending], timeout=0.5).done:
                     take_sample(db, args, "during", run)
                 result["lanes"] = pending.result()
-        add_event(db, "finish", run, result)
+                # Preserve the client observations even if the monitor is stopped
+                # while waiting for terminal records. The finish row adds correlation.
+                add_event(db, "client_finish", run, {"lanes": result["lanes"]})
+        after = time.monotonic()
         take_sample(db, args, "after", run)
-        if not stop.wait(args.settle_seconds):
+        # Allow the gateway's terminal logger to drain, including for a manual
+        # burst with no requested post-burst resource settling interval.
+        journal_grace = 2 if any(lane.get("request_id") for lane in result["lanes"]) else 0
+        delay = max(0, after + max(args.settle_seconds, journal_grace) - time.monotonic())
+        if not stop.wait(delay):
             take_sample(db, args, "settled", run)
-        outcome = "passed" if result["lanes"] and all(lane["ok"] for lane in result["lanes"]) else "failed"
+        if result["lanes"]:
+            correlate_delivery(result["lanes"], args.unit, dispatched_at, time.time())
+        states = {lane["status"] for lane in result["lanes"]}
+        outcome = "failed" if not states or "failed" in states else ("unverified" if "unverified" in states else "passed")
+        result["status"] = outcome
+        add_event(db, "finish", run, result)
         print(json.dumps({"time": utc(time.time()), "run": run, "outcome": outcome, **result}), flush=True)
         return outcome
 

@@ -226,6 +226,32 @@ class IntakeStreamTests(unittest.TestCase):
 
 
 class CampaignTests(unittest.TestCase):
+    def test_cumulative_events_need_a_prior_sample_of_the_same_process(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.closing(monitor.open_database(Path(work))) as db:
+            def sample(ts, pid, stable, oom, kills, restarts, sha=SHA):
+                data = {"phase": "idle", "process_sample_stable": stable,
+                        "health": {"http_status": 200, "status": "available", "git_sha": sha},
+                        "process": {"boot_id": "boot", "pid": pid, "start_ticks": 100},
+                        "service": {"active_state": "active", "restarts": restarts},
+                        "cgroup": {"oom": oom, "oom_kill": kills}}
+                db.execute("INSERT INTO events (ts, kind, data) VALUES (?, 'sample', ?)", (ts, json.dumps(data)))
+
+            sample(1, None, False, None, None, 12)
+            sample(2, 10, True, 2, None, 4)   # First stable observations establish the baseline.
+            sample(3, 10, True, 2, 5, 4)      # First readable kill count also establishes a baseline.
+            sample(4, 10, True, 3, 6, 5)
+            sample(5, None, False, 25, 26, 40)
+            sample(6, 10, True, 4, 6, 5)      # Same confirmed identity on both sides of the gap.
+            sample(6.5, None, False, None, None, None)
+            sample(7, 20, True, 10, 18, 22, None)   # Newly observed process, with historical counts.
+            sample(8, 20, True, 10, 19, 22)
+            sample(9, 20, True, 10, 19, 22, "a" * 40)  # Release identity alone does not identify a restart.
+            result = monitor.summarize(db, 10)
+            self.assertEqual([(row["ts"], row["reasons"]) for row in result["recent_abnormal_samples"]], [
+                (8, ["oom_kill"]), (7, ["gateway_process_changed"]), (6.5, ["process_sample_unstable"]),
+                (6, ["oom"]), (5, ["process_sample_unstable"]),
+                (4, ["oom", "oom_kill", "restarts"]), (1, ["process_sample_unstable"])])
+
     def test_durable_slot_survives_restart_and_does_not_extend_deadline(self):
         with tempfile.TemporaryDirectory() as work, contextlib.closing(monitor.open_database(Path(work))) as db:
             args = SimpleNamespace(state_dir=Path(work), port=7999, unit="fixture.service", model=MODEL,
@@ -246,6 +272,67 @@ class CampaignTests(unittest.TestCase):
             self.assertEqual(report["bursts"]["missing_finish"], 1)
             self.assertEqual(report["campaign"]["status"], "ended")
 
+    def test_report_separates_confirmed_delivery_from_legacy_and_untrusted_fields(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.closing(monitor.open_database(Path(work))) as db:
+            monitor.add_event(db, "start", RUN_ID, {"concurrency": 4})
+            success = {"http_status": 200, "ok": True, "completed": True, "marker_match": True}
+            server = {"delivery_evidence": "matched", "delivery_outcome": "delivered",
+                      "server_http_status": 200, "server_terminal": "response.completed", "client_ok": True}
+            rows = [
+                dict(success, **server, lane=0, scenario="fresh"),
+                dict(success, lane=1, scenario="mixed_history"),  # Historical client-only acknowledgment.
+                dict(success, lane=2, scenario="fresh", delivery_evidence=PRIVATE_TEXT,
+                     delivery_outcome=PRIVATE_TEXT, server_failure=PRIVATE_TEXT, server_terminal=PRIVATE_TEXT),
+                dict(success | server, lane=3, scenario="mixed_history", ok=False, status="failed",
+                     delivery_outcome="interrupted", server_failure="server_delivery_interrupted"),
+            ]
+            monitor.add_event(db, "finish", RUN_ID, {"lanes": rows})
+            report = monitor.summarize(db, time.time())
+            self.assertEqual(report["last_burst"]["status"], "failed")
+            lanes = report["last_burst"]["lanes"]
+            self.assertEqual([lane["status"] for lane in lanes], ["passed", "unverified", "unverified", "failed"])
+            self.assertEqual(lanes[0]["delivery_evidence"], "matched")
+            self.assertEqual(lanes[0]["delivery_outcome"], "delivered")
+            self.assertEqual(lanes[1]["delivery_evidence"], "not_recorded")
+            self.assertEqual(lanes[2]["delivery_evidence"], "not_recorded")
+            self.assertIsNone(lanes[2]["server_terminal"])
+            self.assertEqual(lanes[3]["delivery_outcome"], "interrupted")
+            self.assertEqual(report["scenarios"]["fresh"]["passed"], 1)
+            self.assertEqual(report["scenarios"]["fresh"]["unverified"], 1)
+            self.assertEqual(report["scenarios"]["mixed_history"]["failed"], 1)
+            self.assertEqual(report["scenarios"]["mixed_history"]["client_passed"], 2)
+            self.assertNotIn(PRIVATE_TEXT, json.dumps(report))
+
+    def test_client_results_survive_missing_finish_without_incrementing_final_counts(self):
+        with tempfile.TemporaryDirectory() as work, contextlib.closing(monitor.open_database(Path(work))) as db:
+            def add(ts, kind, data):
+                db.execute("INSERT INTO events (ts, kind, run, data) VALUES (?, ?, ?, ?)",
+                           (ts, kind, RUN_ID, json.dumps(data)))
+
+            lane = {"lane": 0, "scenario": "fresh", "ok": True, "http_status": 200,
+                    "completed": True, "marker_match": True, "request_id": RUN_ID, "total_ms": 20}
+            add(100, "start", {"concurrency": 1})
+            add(105, "client_finish", {"lanes": [lane]})
+            for now, status in ((110, "in_flight"), (705, "missing_finish")):
+                report = monitor.summarize(db, now)
+                burst = report["last_burst"]
+                self.assertEqual(burst["status"], status)
+                self.assertFalse(burst["lanes_finalized"])
+                self.assertTrue(burst["lanes"][0]["client_ok"])
+                self.assertEqual(burst["lanes"][0]["status"], "unverified")
+                self.assertEqual(burst["lanes"][0]["request_id"], RUN_ID)
+                self.assertEqual(report["scenarios"]["fresh"]["observed"], 0)
+
+            add(710, "finish", {"lanes": [dict(lane, client_ok=True, status="passed", delivery_evidence="matched",
+                                               delivery_outcome="delivered", server_http_status=200,
+                                               server_terminal="response.completed")]})
+            report = monitor.summarize(db, 715)
+            self.assertEqual(report["bursts"]["late_finishes"], 1)
+            self.assertEqual(report["bursts"]["missing_finish"], 0)
+            self.assertTrue(report["last_burst"]["lanes_finalized"])
+            self.assertEqual(report["last_burst"]["status"], "passed")
+            self.assertEqual(report["scenarios"]["fresh"]["observed"], 1)
+
     def test_manual_burst_records_samples_and_complete_lanes(self):
         def reply(handler, marker, request_id, _stop):
             handler.stream_headers(request_id)
@@ -256,14 +343,50 @@ class CampaignTests(unittest.TestCase):
                 args = SimpleNamespace(state_dir=Path(work), port=port, unit="fixture.service", model=MODEL,
                                        concurrency=2, timeout=3, settle_seconds=0)
                 with patch.object(monitor, "sample", return_value={}), patch.dict(os.environ, INTAKE_GATEWAY_TOKEN=BEARER):
-                    self.assertEqual(monitor.burst(db, args, threading.Event(), RUN_ID, "manual"), "passed")
+                    self.assertEqual(monitor.burst(db, args, threading.Event(), RUN_ID, "manual"), "unverified")
                 self.assertEqual(len(requests), 2)
             phases = [json.loads(row[0])["phase"] for row in db.execute("SELECT data FROM events WHERE kind='sample' ORDER BY id")]
             self.assertEqual([phase for phase in phases if phase != "during"], ["before", "after", "settled"])
             report = monitor.summarize(db, time.time())
-            self.assertEqual(report["last_burst"]["status"], "passed")
-            self.assertEqual(report["scenarios"]["mixed_history"]["passed"], 1)
+            self.assertEqual(report["last_burst"]["status"], "unverified")
+            self.assertEqual(report["scenarios"]["mixed_history"]["client_passed"], 1)
+            self.assertEqual(report["scenarios"]["mixed_history"]["unverified"], 1)
             self.assertNotIn(BEARER, json.dumps(report))
+
+
+class BurstJournalTests(unittest.TestCase):
+    def test_lanes_join_independent_receipts_in_one_bounded_lookup(self):
+        ids = [str(uuid.uuid4()) for _ in range(4)]
+        rows = [{"request_id": request_id, "ok": True, "failure": None} for request_id in ids]
+        delivered = {"http_status": 200, "stream_terminal": "response.completed", "delivery_outcome": "delivered"}
+        records = [
+            dict(delivered, request_id=ids[1], delivery_outcome="interrupted"),
+            dict(delivered, request_id=ids[0]),
+            dict(delivered, request_id=ids[3], stream_terminal="response.incomplete"),
+        ]
+        with patch.object(monitor, "gateway_records", return_value={"status": "observed", "records": records}) as lookup:
+            monitor.correlate_delivery(rows, "example.service", 100, 107)
+        lookup.assert_called_once_with(sorted(ids), 99, 107, unit="example.service")
+        self.assertEqual([r["status"] for r in rows], ["passed", "failed", "unverified", "failed"])
+        self.assertTrue(all(r["client_ok"] for r in rows))
+        self.assertEqual([r["ok"] for r in rows], [True, False, False, False])
+        self.assertEqual(rows[1]["server_failure"], "server_delivery_interrupted")
+        self.assertEqual(rows[2]["delivery_evidence"], "no_match")
+        self.assertIsNone(rows[2]["failure"])
+        self.assertEqual(rows[3]["failure"], "server_terminal_failure")
+
+    def test_unknown_journal_preserves_explicit_client_failure_and_success(self):
+        rows = [{"request_id": str(uuid.uuid4()), "ok": True, "failure": None},
+                {"request_id": None, "ok": False, "failure": "timeout"}]
+        with patch.object(monitor, "gateway_records", return_value={"status": "journal_unavailable"}):
+            monitor.correlate_delivery(rows, "example.service", 100, 107)
+        self.assertEqual(rows[0]["status"], "unverified")
+        self.assertEqual(rows[0]["delivery_evidence"], "journal_unavailable")
+        self.assertTrue(rows[0]["client_ok"])
+        self.assertIsNone(rows[0]["failure"])
+        self.assertEqual(rows[1]["delivery_evidence"], "no_request_id")
+        self.assertEqual(rows[1]["status"], "failed")
+        self.assertEqual(rows[1]["failure"], "timeout")
 
 
 def isolated_tests():

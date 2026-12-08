@@ -15,6 +15,19 @@ burst results and manual runs are stored in the monitor user's private
 ## Install and run
 
 Run these commands on the VPS as the gateway's Codex operator from the repository root.
+Before installing, check that the operator's user manager can start at boot and keep
+running after the last SSH session closes.
+
+```sh
+loginctl show-user "$(id -un)" --property=Linger
+```
+
+The production VPS returned `Linger=yes` for `codex` on 2026-12-08. If the check
+returns `Linger=no`, enable lingering for that account with
+`loginctl enable-linger "$(id -un)"` (a login administrator can run
+`sudo loginctl enable-linger codex` for the production account). Rerun the check
+and confirm `Linger=yes` before enabling the unit.
+
 The monitor can obtain a bearer through the active Codex profile's configured auth command
 when the profile points to the same loopback endpoint. It also accepts
 `INTAKE_GATEWAY_TOKEN` in its process environment. Keep tokens out of the unit file and
@@ -29,16 +42,17 @@ install -d -m 0700 "$app" "$state"
 mkdir -p "$units"
 install -m 0600 cpp/gateway/ops/intake_monitor.py cpp/gateway/ops/intake_metrics.py \
   cpp/gateway/ops/intake_stream.py cpp/gateway/ops/intake_report.py cpp/gateway/ops/intake_phone.py "$app/"
+install -m 0600 cpp/gateway/ops/intake-monitor/README.md "$app/README.md"
 install -m 0644 "cpp/gateway/ops/intake-monitor/$unit" "$units/$unit"
 systemctl --user daemon-reload
-systemctl --user enable --now "$unit"
+test "$(loginctl show-user "$(id -un)" --property=Linger --value)" = yes &&
+  systemctl --user enable --now "$unit"
 systemctl --user status "$unit" --no-pager
-loginctl show-user "$(id -un)" -p Linger
 ```
 
-With `Linger=yes`, the user manager can run the enabled unit after logout and start it at
-boot. Unexpected process failures trigger a restart after 60 seconds. A successful end
-to the observation period leaves the unit inactive. To stop early and keep it disabled
+Future operators can read the installed runbook at
+`~/.local/share/ai-gateway-intake-monitor/README.md`. Unexpected process failures trigger
+a restart after 60 seconds. A successful end to the observation period leaves the unit inactive. To stop early and keep it disabled
 across reboots, run `systemctl --user disable --now ai-gateway-intake-monitor.service`.
 Use `systemctl --user enable --now ai-gateway-intake-monitor.service` to resume an
 unfinished watch with its existing observation directory.
@@ -62,9 +76,16 @@ the phone shows a sent turn, a retry banner, or a streaming reply.
 python3 -B "$app/intake_monitor.py" burst --state-dir "$state"
 ```
 
-Check each failed lane's UTC time, request ID if present, HTTP status, terminal outcome
-and latency alongside the running release SHA. To investigate memory growth, compare
-pre-burst, immediate and settled anonymous RSS and allocator in-use bytes across bursts
+For each request, `client_ok` records whether the probe received the expected streamed
+answer. A full `passed` also requires the gateway to log HTTP 200, `response.completed`
+and `delivered` for the same `request_id`. A client or server failure yields `failed`.
+A successful client response with missing or inconclusive server evidence yields
+`unverified`. Each result includes its UTC burst time, latency and release SHA when
+available. A server can deliver an HTTP error, so `delivered` alone cannot establish
+that inference succeeded.
+
+To investigate memory growth, compare pre-burst, immediate and settled anonymous RSS
+and allocator in-use bytes across bursts
 on the same boot and gateway process. Use the five-minute samples for the trend between
 bursts. Changes in process identity, service restarts and cgroup OOM counters help locate
 interruptions in that trend.
@@ -89,8 +110,11 @@ side of the tap and reports retained thread turns, thread-associated HTTP reques
 gateway terminal records matched by request ID. If the stream was slow, widen the window
 up to 300 seconds on each side. Check each section's status before interpreting an empty
 result. A tap with no retained turn or HTTP request leaves no server-side proof that the
-send reached the gateway. A matching request ID lets the operator follow a received send
-through delivery. Compare that window with the watch's nearby samples and burst outcomes.
+send reached the gateway. For a match, read `delivery_outcome` from the corresponding
+`gateway.records` entry alongside `http_status` and `stream_terminal`. Compare the
+server's recorded delivery with the observed phone UI, the retained turn and the HTTP
+client record. A server-reported delivery alone cannot establish that the phone
+rendered the reply. Compare the same window with the watch's nearby samples and burst outcomes.
 The point-in-time report shows the latest observation at or before the tap. Run the
 ordinary report after the burst to see its results. To inspect all recorded observations
 near the tap, query the monitor database with UTC bounds:
