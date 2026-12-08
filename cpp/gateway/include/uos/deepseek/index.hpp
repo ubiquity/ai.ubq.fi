@@ -159,8 +159,9 @@ namespace uos::deepseek::index {
 
   /** One SSE frame is a single generated chunk; bound it so a peer cannot pin memory. */
   inline constexpr double MAX_DEEPSEEK_SSE_FRAME_BYTES = 4 * 1024 * 1024;
-  // `/\r\n\r\n|\n\n|\r\r/` and `/\r\n|\r|\n/`
-  inline const rt::Regex SSE_FRAME_BOUNDARY{"\\r\\n\\r\\n|\\n\\n|\\r\\r"};
+  // Two SSE line endings, including mixed styles. The lookahead keeps a single
+  // CRLF from backtracking into two line endings; a final CR may end a frame.
+  inline const rt::Regex SSE_FRAME_BOUNDARY{"(?:\\r\\n|\\r(?!\\n)|\\n)(?:\\r\\n?|\\n)"};
   inline const rt::Regex SSE_LINE_BOUNDARY{"\\r\\n|\\r|\\n"};
 
   // `(input: RequestInfo | URL, init?: RequestInit) => Promise<Response>`
