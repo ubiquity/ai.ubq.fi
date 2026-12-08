@@ -398,6 +398,7 @@ namespace uos::upstream_wire {
     const auto text = captured.complete ? rt::decodeUtf8(captured.bytes) : std::string{};
     const auto details = captured.complete ? parseUpstreamErrorDetails(text, upstream.statusText()) : UpstreamErrorDetails{"Upstream returned an oversized or incomplete error response."};
     rt::Headers headers{{"x-uos-upstream", provider}};
+    if (const auto requestId = providerRequestIdFromResponse(upstream)) headers.set("x-uos-provider-request-id", *requestId);
     for (const auto key : {"x-uos-debug-scenario", "x-uos-warning", "Retry-After"}) if (const auto value = upstream.headers().get(key); value && !value->empty()) headers.set(key, *value);
     bool hasAuthWarning = false;
     if (const auto warning = upstream.headers().get("x-uos-warning")) for (const auto& value : rt::split(*warning, ",")) if (rt::trim(value) == ca::CODEX_AUTH_REAUTH_WARNING) hasAuthWarning = true;

@@ -308,6 +308,46 @@ ASYNC_TEST("OpenAI upstream refusals preserve envelope fields auth warnings and 
     EXPECT(rt::deepEqual(actual, expected));
   }
 }
+ASYNC_TEST("OpenAI HTTP errors retain bounded provider request IDs without forwarding private headers") {
+  Isolated isolated;
+  for (const auto status : {400, 401, 403, 429, 500, 502, 503, 504}) {
+    for (const auto alias : {"X-Request-Id", "X-Api-Request-Id", "X-Oneapi-Request-Id"}) {
+      const rt::Response upstream(R"({"error":{"message":"upstream refusal","type":"server_error","code":"fixture_error"}})",
+        {.status = status, .headers = rt::Headers{{alias, "  req-http-error  "}, {"Retry-After", "7"}, {"x-private-upstream-header", "private-value"}}});
+      const rt::AbortController controller;
+      auto task = w::toOpenAiUpstreamErrorResponse(upstream, "chatgpt_codex", controller.signal());
+      auto response = co_await std::move(task);
+      EXPECT_EQ(response.status(), status);
+      EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("chatgpt_codex"));
+      EXPECT_EQ(response.headers().get("x-uos-provider-request-id"), std::optional<std::string>("req-http-error"));
+      EXPECT_EQ(response.headers().get("Retry-After"), std::optional<std::string>("7"));
+      EXPECT(!response.headers().get(alias));
+      EXPECT(!response.headers().get("x-private-upstream-header"));
+      auto reading = response.json(); const auto body = co_await std::move(reading);
+      EXPECT_EQ(rt::getString(*rt::getObject(body, "error"), "code"), std::optional<std::string_view>("fixture_error"));
+    }
+  }
+}
+
+ASYNC_TEST("OpenAI HTTP errors omit missing invalid and blank-precedence provider request IDs") {
+  Isolated isolated;
+  const std::vector<rt::Headers> cases{
+    rt::Headers{},
+    rt::Headers{{"X-Request-Id", ""}, {"X-Api-Request-Id", "must-not-replace-first-id"}},
+    rt::Headers{{"X-Request-Id", "   "}},
+    rt::Headers{{"X-Request-Id", std::string(257, 'x')}},
+  };
+  for (const auto& headers : cases) {
+    const rt::Response upstream("upstream unavailable", {.status = 503, .headers = headers});
+    const rt::AbortController controller;
+    auto task = w::toOpenAiUpstreamErrorResponse(upstream, "chatgpt_codex", controller.signal());
+    auto response = co_await std::move(task);
+    EXPECT_EQ(response.status(), 503);
+    EXPECT(!response.headers().get("x-uos-provider-request-id"));
+    auto reading = response.text(); (void)co_await std::move(reading);
+  }
+}
+
 ASYNC_TEST("Lithos upstream504 provenance wins over a later request abort") {
   Isolated isolated;
   const rt::console::Capture quiet({rt::console::Method::warn});
