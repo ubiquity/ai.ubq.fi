@@ -149,8 +149,25 @@ def summarize(connection, now):
               "recent_abnormal_samples": [], "memory_trend": None}
     if campaign is not None:
         start, end, config = campaign
-        result["campaign"] = {"start": start, "start_utc": _utc(start), "end": end, "end_utc": _utc(end), "config": _decode(config),
-                              "status": "scheduled" if now < start else ("active" if now < end else "ended")}
+        config = _decode(config)
+        # Upgrades edit the single campaign row in place. The first subsequent
+        # change carries the settings that applied at the requested snapshot.
+        upgrade = connection.execute(
+            "SELECT data FROM events WHERE kind='watch_upgraded' AND ts>=? AND ts>? ORDER BY ts,id LIMIT 1",
+            (start, now),
+        ).fetchone()
+        if upgrade:
+            prior = _decode(upgrade[0])
+            previous_config = prior.get("previous_config")
+            if isinstance(previous_config, str):
+                previous_config = _decode(previous_config)
+            if isinstance(previous_config, dict) and "previous_end" in prior:
+                config, end = previous_config, prior["previous_end"]
+        passive = config.get("mode") == "passive" or end is None
+        result["campaign"] = {"start": start, "start_utc": _utc(start), "end": end, "end_utc": _utc(end) if end is not None else None,
+                              "config": config, "mode": "passive" if passive else "scheduled_bursts",
+                              "inference": "manual_only" if passive else "scheduled_and_manual",
+                              "status": "scheduled" if now < start else ("active" if end is None or now < end else "ended")}
     result["observation_scope"] = "all observations in the state directory through as_of"
 
     def error(ts, category, run, detail=None):
