@@ -1,5 +1,9 @@
 # Gateway decisions
 
+## 2026-12-08 — Direct Claude preserves post-switch public history as untrusted text
+
+The direct Claude subscription lane receives the normalized `codexBody`. After a Codex switch back from GPT, that history can contain public OpenAI reasoning and completed custom tool calls, while native Messages has neither signed reasoning nor custom-tool history without a new active tool declaration. The direct adapter therefore projects only exact foreign IDs (`rs_` plus hexadecimal reasoning IDs and `ctc_` plus hexadecimal custom-call IDs) into labeled user and assistant text history. The visible reasoning summary and raw custom call/result fields are preserved in order; opaque `encrypted_content` bytes are omitted, and no tool declaration, `tool_use`/`tool_result` block, execution capability, or system/developer authority is added. Malformed, orphaned, duplicate, conflicting, or independently identified foreign history remains a lossless-build refusal. Native replay-shaped IDs are untouched, so `restoreAnthropicReplay`, signed receipt validation and native-shaped output-ID rejection remain the strict gate.
+
 ## 2026-12-07 — Gemini subscription is normal gateway behaviour
 
 The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.
