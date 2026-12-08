@@ -37,6 +37,7 @@
 #include "uos/rt/fetch.hpp"
 #include "uos/models/openrouter_models.hpp"
 #include "uos/provider/selection.hpp"
+#include "uos/provider/health.hpp"
 
 using namespace uos;
 namespace fixture = tests::helpers::terminal_log_harness;
@@ -158,6 +159,7 @@ ASYNC_TEST("Decisions pre-dispatch errors retain their mapped terminal code and 
     ASSERT_EQ(events.size(), 1U);
     EXPECT_EQ(rt::getString(events[0], "failure_kind"), code);
     EXPECT_EQ(rt::getString(events[0], "error_code"), code);
+    EXPECT(events[0].at("upstream_status").is_null());
     EXPECT_EQ(rt::getString(events[0], "model"), "baseten/elephant-1:free");
     EXPECT_EQ(rt::getString(events[0], "provider"), "openrouter");
     EXPECT(events[0].at("attempted_providers").as_array().empty());
@@ -169,9 +171,88 @@ ASYNC_TEST("Decisions pre-dispatch errors retain their mapped terminal code and 
     ASSERT_EQ(diagnostics.size(), 1U);
     EXPECT_EQ(rt::getString(diagnostics[0], "request_id"), requestId);
     EXPECT_EQ(rt::getString(diagnostics[0], "error_code"), code);
+    EXPECT(diagnostics[0].at("upstream_status").is_null());
     EXPECT_EQ(rt::getString(diagnostics[0], "exception"), code);
     EXPECT(diagnostics[0].at("before_transport").as_bool());
     EXPECT(!diagnostics[0].at("retrying").as_bool());
+    EXPECT_EQ(controller.snapshot().active, 0);
+    EXPECT_EQ(controller.snapshot().waiting, 0);
+  }
+}
+
+ASYNC_TEST("Decisions upstream failures retain their status and quota code in correlated terminal logs") {
+  namespace catalogue = models::openrouter_models;
+  const std::vector<int> statuses{402, 429, 503};
+  for (const int upstreamStatus : statuses) {
+    fixture::Isolation isolation;
+    auto store = std::make_shared<tests::helpers::counting_kv::CountingKv>();
+    kv::setKvForTest(store);
+    provider::selection::resetProviderSelectionCacheForTest();
+    provider::health::resetProviderHealthThrottleForTest();
+    catalogue::resetOpenRouterModelsCacheForTest();
+    const std::string token = "terminal-decisions-fixture";
+    EXPECT(!config::config.authTokens.contains(token));
+    config::config.authTokens.insert(token);
+    const inference_admission::PartialInferenceAdmissionLimits limits{.maxActive = 1, .maxWaiting = 0};
+    auto controller = inference_admission::createInferenceAdmissionController(limits);
+    handler::admission::setInferenceAdmissionControllerForTest(controller);
+    const auto cleanup = rt::scopeExit([token] {
+      handler::admission::setInferenceAdmissionControllerForTest(std::nullopt);
+      config::config.authTokens.erase(token);
+      catalogue::setOpenRouterModelsFetchForTest({});
+      catalogue::resetOpenRouterModelsCacheForTest();
+      provider::selection::resetProviderSelectionCacheForTest();
+      provider::health::resetProviderHealthThrottleForTest();
+      kv::setKvForTest(nullptr);
+    });
+    rt::env::ScopedEnvironment environment(std::vector<std::pair<std::string, std::string>>{{"OPENROUTER_API_KEY", "fixture-key"}});
+    catalogue::setOpenRouterModelsFetchForTest(rt::Fetch([](rt::RequestInfo, rt::RequestInit) {
+      return rt::Response::json(json::object{{"data", json::array{json::object{
+        {"id", "baseten/elephant-1:free"}, {"architecture", json::object{{"output_modalities", json::array{"decisions"}}}}}}}});
+    }));
+    int fetches = 0;
+    rt::GlobalFetchOverride fetch(rt::Fetch([&fetches, upstreamStatus](rt::RequestInfo, rt::RequestInit) {
+      ++fetches;
+      return rt::Response("fixture upstream detail must not be exposed", rt::ResponseInit{.status = upstreamStatus});
+    }));
+    rt::console::Capture logs({rt::console::Method::info, rt::console::Method::error});
+    const std::string requestId = "terminal-decisions-http-" + std::to_string(upstreamStatus);
+    const rt::Request request("https://fixture.invalid/v1/decisions", rt::RequestInit{
+      .method = "POST", .headers = rt::Headers{{"Authorization", "Bearer " + token}, {"Content-Type", "application/json"}},
+      .body = R"({"model":"baseten/elephant-1:free","state":"fixture","questions":{"yes":{"type":"noul","instructions":"Is this true?"}}})"});
+    auto handling = handler::terminal_route::handleTerminalRoute(request, "/v1/decisions", std::nullopt, requestId,
+      rt::dateNow(), rt::performanceNow());
+    const auto response = co_await std::move(handling);
+    const auto body = co_await response.json();
+    const std::string code = upstreamStatus == 402 ? "openrouter_quota_exhausted" : "openrouter_upstream_error";
+    EXPECT_EQ(response.status(), upstreamStatus == 503 ? 502 : upstreamStatus);
+    EXPECT_EQ(rt::getString(body.at("error"), "code"), code);
+    EXPECT_EQ(rt::getString(body.at("error"), "message"), upstreamStatus == 402 ? "Decisions upstream quota exhausted" : "Decisions upstream error");
+    EXPECT_EQ(fetches, 1);
+    const auto events = fixture::terminalPayloads(logs, requestId);
+    ASSERT_EQ(events.size(), 1U);
+    EXPECT_EQ(rt::getNumber(events[0], "upstream_status"), upstreamStatus);
+    EXPECT_EQ(rt::getString(events[0], "failure_kind"), code);
+    EXPECT_EQ(rt::getString(events[0], "error_code"), code);
+    EXPECT_EQ(rt::getString(events[0], "provider"), "openrouter");
+    EXPECT(rt::deepEqual(events[0].at("attempted_providers"), json::array{"openrouter"}));
+    std::vector<json::value> diagnostics;
+    for (const auto& call : logs.calls()) {
+      if (call.args.size() >= 2 && call.args[0] == "[ai.ubq.fi] decisions_dispatch_failed")
+        diagnostics.push_back(rt::jsonParse(call.args[1].string()));
+      for (const auto& arg : call.args)
+        EXPECT(arg.string().find("fixture upstream detail") == std::string::npos);
+    }
+    ASSERT_EQ(diagnostics.size(), 1U);
+    EXPECT_EQ(rt::getString(diagnostics[0], "request_id"), requestId);
+    EXPECT_EQ(rt::getString(diagnostics[0], "error_code"), code);
+    EXPECT_EQ(rt::getNumber(diagnostics[0], "upstream_status"), upstreamStatus);
+    EXPECT(!diagnostics[0].at("before_transport").as_bool());
+    EXPECT(!diagnostics[0].at("retrying").as_bool());
+    co_await rt::sleep(1);
+    const auto health = co_await provider::health::getOpenRouterProviderHealth();
+    EXPECT_EQ(health.last_status, upstreamStatus);
+    EXPECT_EQ(health.last_event, upstreamStatus == 503 ? "upstream_error" : "quota_exhausted");
     EXPECT_EQ(controller.snapshot().active, 0);
     EXPECT_EQ(controller.snapshot().waiting, 0);
   }

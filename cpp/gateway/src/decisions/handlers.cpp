@@ -217,6 +217,7 @@ namespace uos::decisions::handlers {
                                      const std::string& code, bool dispatched, bool retrying = false) {
       rt::console::error("[ai.ubq.fi] decisions_dispatch_failed", rt::jsonStringify(json::object{
         {"request_id", rt::orNull(context.requestId).toJson().value()}, {"error_code", code},
+        {"upstream_status", rt::orNull(context.responseTelemetry->upstreamStatus).toJson().value()},
         {"before_transport", !dispatched}, {"retrying", retrying},
         {"exception", upstream_wire::formatErrorSnippet(failure)}}));
     }
@@ -242,9 +243,13 @@ namespace uos::decisions::handlers {
         return mapped(http::openaiError(499, "Request was cancelled.", "request_cancelled", {.type = "server_error", .param = std::optional<std::string>{}}), "request_cancelled");
       try { std::rethrow_exception(failure); }
       catch (const router::OpenRouterError& error) {
+        context.responseTelemetry->upstreamStatus = error.upstreamStatus;
         if (error.code == "openrouter_upstream_error" && error.upstreamStatus) recordDecisionsResponseHealth(*error.upstreamStatus);
         else if (!error.beforeTransport && error.code != "openrouter_api_key_missing")
           (void)provider::health::recordOpenRouterProviderHealth("upstream_error", std::nullopt, rt::dateNow);
+        // Surface the quota cause on Decisions without changing the shared System One adapter.
+        if (error.code == "openrouter_upstream_error" && error.upstreamStatus == 402)
+          return mapped(http::openaiError(402, "Decisions upstream quota exhausted", "openrouter_quota_exhausted"), "openrouter_quota_exhausted");
         for (const auto& [code, message] : DECISIONS_ERROR_MESSAGES)
           if (code == error.code) return mapped(http::openaiError(error.status, std::string(message), error.code), error.code);
         return mapped(http::openaiError(error.status, "", error.code), error.code);
