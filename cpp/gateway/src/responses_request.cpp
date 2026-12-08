@@ -163,6 +163,11 @@ ResponsesUpstreamBodies buildResponsesUpstreamBodies(const std::string& model, c
   const std::vector<policy::PassthroughToolSchemaKey> keys{"tools", "tool_choice", "parallel_tool_calls", "prompt_cache_key", "prompt_cache_options", "prompt_cache_retention", "text", "include", "context_management"};
   policy::applyPassthroughToCodexRequest(codexBody, rawRecord, keys); codexBody["model"] = model; codexBody["stream"] = true; codexBody["store"] = false;
   auto removedProviderBody = codexBody; removedProviderBody["input"] = json::value_from(input);
+  // Instructions are optional in the public API, but the Codex transport requires a string.
+  // Keep this subscription-only default out of the paid-provider request.
+  if (!instructions) {
+    codexBody["instructions"] = "";
+  }
   for (const auto* key : {"max_output_tokens", "max_tool_calls", "metadata", "safety_identifier", "service_tier", "temperature", "top_p", "truncation", "user"}) if (const auto* value = rt::get(rawRecord, key)) removedProviderBody[key] = *value;
   return {std::move(codexBody), std::move(removedProviderBody)};
 }

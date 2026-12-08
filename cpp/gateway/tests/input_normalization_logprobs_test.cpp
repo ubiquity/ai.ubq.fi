@@ -522,3 +522,36 @@ ASYNC_TEST("captured Codex 0.163.0 request normalizes without changing client hi
   const auto bodies=rq::buildResponsesUpstreamBodies(std::string(rt::getString(fixture,"model").value()),items,std::nullopt,*rt::getObject(fixture,"reasoning"),value.rawRecord);
   EXPECT(rt::deepEqual(*rt::get(bodies.codexBody,"input"),actual));EXPECT(rt::deepEqual(*rt::get(bodies.removedProviderBody,"input"),actual));const auto serialized=rt::jsonStringify(json::object{{"codexBody",bodies.codexBody},{"removedProviderBody",bodies.removedProviderBody}});EXPECT(serialized.find("\"logprobs\"")==std::string::npos);EXPECT(serialized.find("\"annotations\"")==std::string::npos);EXPECT(rt::deepEqual(fixture,original));
 }
+
+TEST("Responses without instructions supply a Codex-only empty string") {
+  namespace rq = uos::responses_request;
+  const json::object raw{{"model", "gpt-6.1-sol"}, {"input", "Say hello"}};
+  const auto normalized = rq::normalizeResponsesInput(rt::get(raw, "input"));
+  using Input = rq::ResponsesStepOk<std::vector<uos::types::ResponseInputItem>>;
+  ASSERT(std::holds_alternative<Input>(normalized));
+  const auto& input = std::get<Input>(normalized).value;
+  for (const bool explicitNull : {false, true}) {
+    auto request = raw;
+    if (explicitNull)
+      request["instructions"] = nullptr;
+    const auto original = request;
+    const auto bodies = rq::buildResponsesUpstreamBodies("gpt-6.1-sol", input, std::nullopt, std::nullopt, request);
+    EXPECT_EQ(rt::getString(bodies.codexBody, "instructions"), std::optional<std::string_view>(""));
+    const auto wire = rt::jsonParse(rt::jsonStringify(bodies.codexBody));
+    EXPECT_EQ(rt::getString(wire, "instructions"), std::optional<std::string_view>(""));
+    EXPECT(!rt::hasOwn(bodies.removedProviderBody, "instructions"));
+    EXPECT_EQ(rt::getBool(bodies.codexBody, "stream"), std::optional(true));
+    EXPECT_EQ(rt::getBool(bodies.codexBody, "store"), std::optional(false));
+    EXPECT(rt::deepEqual(*rt::get(bodies.codexBody, "input"), json::value_from(input)));
+    EXPECT(rt::deepEqual(request, original));
+  }
+}
+
+TEST("Responses preserve explicit instructions for both upstream request bodies") {
+  namespace rq = uos::responses_request;
+  for (const std::string& instructions : {std::string(""), std::string("Answer briefly.")}) {
+    const auto bodies = rq::buildResponsesUpstreamBodies("gpt-6.1-sol", {}, instructions, std::nullopt, {});
+    EXPECT_EQ(rt::getString(bodies.codexBody, "instructions"), std::optional<std::string_view>(instructions));
+    EXPECT_EQ(rt::getString(bodies.removedProviderBody, "instructions"), std::optional<std::string_view>(instructions));
+  }
+}
