@@ -1,4 +1,4 @@
-# Incident #1464: confirmed HTTP 503 classification
+# Incidents #1464 and #1507: confirmed HTTP 503 classification
 
 Investigated offline on December 8, 2026, at base
 `be0ac6d3c8bc81a4b1dae58885804c02d539390d`.
@@ -55,3 +55,30 @@ No production recovery or root cause is claimed. No live request, credential
 refresh, provider-selection change or paid fallback was attempted. Changing
 routing or treating every 503 as quota exhaustion would not be justified by
 this aggregate fingerprint.
+
+## Follow-up investigation: #1507
+
+Rechecked offline on December 9, 2026, at base
+`697097cfd3afee1d976f57067b21173ae3b7d075`. The supplied fingerprint, count,
+observation window and failing revision match the metadata investigated above.
+The existing lookup again returns the exact HTTP 503 classification above, and
+`git diff` against the failing revision reports no changes to
+`src/sentinel/incident_outbox.cpp` or its header. Matching this coarse
+classification does **not** establish a shared provider or root cause with #1464.
+Also, `stream: false` describes the observed response, not necessarily the
+client's requested streaming mode.
+
+The evidence locator supplied for #1507 is:
+
+- Incident: `provider-61dc9e3f-b0ec-43d0-b967-035cf22a7589`
+- Reference: `artifact://sentinel/provider-61dc9e3f-b0ec-43d0-b967-035cf22a7589/85f86335-ddf8-4524-8a11-81ed420afa78`
+- Expected digest: `4c68e2840d813bd39f720603a382a1496bdec4fc42114d5919e395d844945ee0`
+
+That artifact is not available in the provided checkout; its contents and digest
+could not be verified. The next step remains authorized retrieval and digest
+verification of that exact artifact, followed by a private inspection of the
+response error code and provider-attempt sequence. Use those facts to construct
+a loopback regression before changing runtime behavior. Do not treat this
+classification lookup as a replay or evidence of recovery. No runtime change is
+justified by the available aggregate metadata alone, and #1507's root cause and
+endpoint recovery remain unverified.
