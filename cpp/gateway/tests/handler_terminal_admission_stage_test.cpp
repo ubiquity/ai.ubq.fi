@@ -37,6 +37,7 @@
 #include "uos/rt/fetch.hpp"
 #include "uos/models/openrouter_models.hpp"
 #include "uos/provider/selection.hpp"
+#include "uos/upstream_wire.hpp"
 
 using namespace uos;
 namespace fixture = tests::helpers::terminal_log_harness;
@@ -175,4 +176,167 @@ ASYNC_TEST("Decisions pre-dispatch errors retain their mapped terminal code and 
     EXPECT_EQ(controller.snapshot().active, 0);
     EXPECT_EQ(controller.snapshot().waiting, 0);
   }
+}
+
+ASYNC_TEST("normalized HTTP 500 diagnostics survive missing dispatch telemetry and terminal correlation scrubbing") {
+  fixture::Isolation isolation;
+  rt::console::Capture logs({rt::console::Method::info});
+  const rt::Response upstream(R"({"error":{"message":"fixture refusal","code":"fixture_error"}})",
+    {.status = 500, .headers = rt::Headers{{"X-Api-Request-Id", "  req-normalized-error  "},
+      {"Retry-After", "7"}, {"x-private-upstream-header", "excluded"}}});
+  auto run = openai_telemetry::runWithResponseTelemetry(std::nullopt,
+    [upstream](openai_telemetry::UsageContext) -> rt::Task<rt::Response> {
+      const rt::AbortController controller;
+      // Deliberately no dispatch telemetry: normalization is the only ID source.
+      auto normalized = upstream_wire::toOpenAiUpstreamErrorResponse(upstream, "openrouter", controller.signal());
+      co_return co_await std::move(normalized);
+    });
+  const auto response = co_await std::move(run);
+  const auto telemetry = openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry);
+  EXPECT_EQ(telemetry->providerRequestId, std::optional<std::string>("req-normalized-error"));
+  EXPECT_EQ(telemetry->failureKind, std::optional<std::string>("upstream_http_5xx"));
+  EXPECT_EQ(telemetry->errorCode, std::optional<std::string>("fixture_error"));
+  EXPECT(!telemetry->usageObserved);
+  EXPECT(!telemetry->completed);
+  auto options = fixture::terminalOptions("normalized-http-error");
+  options.telemetryResponse = response;
+  // The same correlation and logging wrappers used by finishTerminalResponse.
+  auto correlated = handler::http::withProviderRequestId(response, telemetry->providerRequestId);
+  auto wrapped = terminal::withTerminalRequestLog(correlated, options);
+  const auto delivered = co_await wrapped.wait();
+  EXPECT_EQ(delivered.status(), 500);
+  EXPECT_EQ(delivered.headers().get("x-uos-provider-request-id"), std::optional<std::string>("req-normalized-error"));
+  EXPECT_EQ(delivered.headers().get("Retry-After"), std::optional<std::string>("7"));
+  EXPECT(!delivered.headers().get("X-Api-Request-Id"));
+  EXPECT(!delivered.headers().get("x-private-upstream-header"));
+  const auto body = co_await delivered.json();
+  EXPECT_EQ(rt::getString(body.at("error"), "code"), "fixture_error");
+  const auto events = fixture::terminalPayloads(logs, "normalized-http-error");
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(rt::getString(events[0], "provider_request_id"), "req-normalized-error");
+  EXPECT_EQ(rt::getString(events[0], "failure_kind"), "upstream_http_5xx");
+  EXPECT_EQ(rt::getString(events[0], "error_code"), "fixture_error");
+}
+
+ASYNC_TEST("error metadata inheritance preserves dispatch state and rejects another provider or a discarded failure") {
+  fixture::Isolation isolation;
+  for (const std::string scenario : {"dispatch", "other-provider", "recovered"}) {
+    auto run = openai_telemetry::runWithResponseTelemetry(std::nullopt,
+      [scenario](openai_telemetry::UsageContext context) -> rt::Task<rt::Response> {
+        auto state = context.responseTelemetry;
+        state->provider = scenario == "other-provider" ? "chatgpt_codex" : "openrouter";
+        state->model = "fixture-model";
+        state->accountSlot = 2;
+        state->inputTokens = 17;
+        if (scenario == "dispatch") {
+          state->providerRequestId = "dispatch-id";
+          state->failureKind = "dispatch-failure";
+          state->errorCode = "dispatch-code";
+        }
+        const rt::Response upstream(R"({"error":{"code":"normalized-code"}})",
+          {.status = 500, .headers = rt::Headers{{"X-Request-Id", "normalized-id"}}});
+        const rt::AbortController controller;
+        auto normalizing = upstream_wire::toOpenAiUpstreamErrorResponse(upstream, "openrouter", controller.signal());
+        auto normalized = co_await std::move(normalizing);
+        if (scenario == "recovered") co_return rt::Response::json(json::object{{"ok", true}});
+        co_return normalized;
+      });
+    const auto response = co_await std::move(run);
+    const auto telemetry = openai_telemetry::getResponseTelemetry(response);
+    ASSERT(telemetry);
+    EXPECT_EQ(telemetry->model, std::optional<std::string>("fixture-model"));
+    EXPECT_EQ(telemetry->accountSlot, std::optional<double>(2));
+    EXPECT_EQ(telemetry->inputTokens, std::optional<double>(17));
+    if (scenario == "dispatch") {
+      EXPECT_EQ(telemetry->providerRequestId, std::optional<std::string>("dispatch-id"));
+      EXPECT_EQ(telemetry->failureKind, std::optional<std::string>("dispatch-failure"));
+      EXPECT_EQ(telemetry->errorCode, std::optional<std::string>("dispatch-code"));
+    } else {
+      EXPECT(!telemetry->providerRequestId);
+      EXPECT(!telemetry->failureKind);
+      EXPECT(!telemetry->errorCode);
+    }
+    const auto body = co_await response.text();
+    EXPECT(!body.empty());
+  }
+}
+
+ASYNC_TEST("normalized HTTP error classification never trusts a provider-supplied canonical correlation header") {
+  fixture::Isolation isolation;
+  for (const int status : {302, 400, 429, 500, 503}) {
+    auto run = openai_telemetry::runWithResponseTelemetry(std::nullopt,
+      [status](openai_telemetry::UsageContext) -> rt::Task<rt::Response> {
+        const rt::Response upstream("fixture error", {.status = status,
+          .headers = rt::Headers{{"x-uos-provider-request-id", "untrusted-id"}, {"X-Request-Id", std::string(257, 'x')}}});
+        const rt::AbortController controller;
+        auto normalized = upstream_wire::toOpenAiUpstreamErrorResponse(upstream, "openrouter", controller.signal());
+        co_return co_await std::move(normalized);
+      });
+    const auto response = co_await std::move(run);
+    const auto telemetry = openai_telemetry::getResponseTelemetry(response);
+    ASSERT(telemetry);
+    EXPECT(!telemetry->providerRequestId);
+    EXPECT_EQ(telemetry->failureKind, std::optional<std::string>(
+      status >= 500 ? "upstream_http_5xx" : status >= 400 ? "upstream_http_4xx" : "upstream_http_error"));
+    EXPECT_EQ(telemetry->errorCode, std::optional<std::string>("upstream_error"));
+    const auto correlated = handler::http::withProviderRequestId(response, telemetry->providerRequestId);
+    EXPECT_EQ(correlated.status(), status);
+    EXPECT(!correlated.headers().get("x-uos-provider-request-id"));
+    const auto body = co_await correlated.text();
+    EXPECT(!body.empty());
+  }
+}
+
+ASYNC_TEST("Responses HTTP 500 reaches the real terminal route with correlated classified diagnostics") {
+  namespace catalogue = models::openrouter_models;
+  fixture::Isolation isolation;
+  auto store = std::make_shared<tests::helpers::counting_kv::CountingKv>();
+  kv::setKvForTest(store);
+  provider::selection::resetProviderSelectionCacheForTest();
+  catalogue::resetOpenRouterModelsCacheForTest();
+  const std::string token = "terminal-responses-fixture";
+  EXPECT(!config::config.authTokens.contains(token));
+  config::config.authTokens.insert(token);
+  const inference_admission::PartialInferenceAdmissionLimits limits{.maxActive = 1, .maxWaiting = 0};
+  handler::admission::setInferenceAdmissionControllerForTest(inference_admission::createInferenceAdmissionController(limits));
+  const auto cleanup = rt::scopeExit([token] {
+    handler::admission::setInferenceAdmissionControllerForTest(std::nullopt);
+    config::config.authTokens.erase(token);
+    catalogue::setOpenRouterModelsFetchForTest({});
+    catalogue::resetOpenRouterModelsCacheForTest();
+    provider::selection::resetProviderSelectionCacheForTest();
+    kv::setKvForTest(nullptr);
+  });
+  rt::env::ScopedEnvironment environment(std::vector<std::pair<std::string, std::string>>{{"OPENROUTER_API_KEY", "fixture-key"}});
+  catalogue::setOpenRouterModelsFetchForTest(rt::Fetch([](rt::RequestInfo, rt::RequestInit) {
+    return rt::Response::json(json::object{{"data", json::array{json::object{
+      {"id", "baseten/elephant-1:free"}, {"architecture", json::object{{"output_modalities", json::array{"text"}}}}}}}});
+  }));
+  int fetches = 0;
+  rt::GlobalFetchOverride fetch(rt::Fetch([&fetches](rt::RequestInfo, rt::RequestInit) {
+    ++fetches;
+    return rt::Response(R"({"error":{"message":"fixture refusal","code":"fixture_error"}})",
+      {.status = 500, .headers = rt::Headers{{"X-Request-Id", "req-terminal-error"}, {"Retry-After", "7"}}});
+  }));
+  rt::console::Capture logs({rt::console::Method::info});
+  const rt::Request request("https://fixture.invalid/v1/responses", rt::RequestInit{
+    .method = "POST", .headers = rt::Headers{{"Authorization", "Bearer " + token}, {"Content-Type", "application/json"}},
+    .body = R"({"model":"baseten/elephant-1:free","input":"fixture","stream":false})"});
+  auto handling = handler::terminal_route::handleTerminalRoute(request, "/v1/responses", std::nullopt,
+    "terminal-responses-http-500", rt::dateNow(), rt::performanceNow());
+  const auto response = co_await std::move(handling);
+  EXPECT_EQ(response.status(), 500);
+  EXPECT_EQ(response.headers().get("x-uos-provider-request-id"), std::optional<std::string>("req-terminal-error"));
+  EXPECT_EQ(response.headers().get("Retry-After"), std::optional<std::string>("7"));
+  EXPECT(!response.headers().get("X-Request-Id"));
+  const auto body = co_await response.json();
+  EXPECT_EQ(rt::getString(body.at("error"), "code"), "fixture_error");
+  EXPECT_EQ(fetches, 1);
+  const auto events = fixture::terminalPayloads(logs, "terminal-responses-http-500");
+  ASSERT_EQ(events.size(), 1U);
+  EXPECT_EQ(rt::getString(events[0], "provider"), "openrouter");
+  EXPECT_EQ(rt::getString(events[0], "provider_request_id"), "req-terminal-error");
+  EXPECT_EQ(rt::getString(events[0], "failure_kind"), "upstream_http_5xx");
+  EXPECT_EQ(rt::getString(events[0], "error_code"), "fixture_error");
 }

@@ -101,6 +101,7 @@
 #include "uos/codex/auth.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/http.hpp"
+#include "uos/openai_telemetry.hpp"
 #include "uos/provider/cerebras.hpp"
 #include "uos/provider/cerebras_rate_limits.hpp"
 #include "uos/provider/lithos.hpp"
@@ -398,13 +399,21 @@ namespace uos::upstream_wire {
     const auto text = captured.complete ? rt::decodeUtf8(captured.bytes) : std::string{};
     const auto details = captured.complete ? parseUpstreamErrorDetails(text, upstream.statusText()) : UpstreamErrorDetails{"Upstream returned an oversized or incomplete error response."};
     rt::Headers headers{{"x-uos-upstream", provider}};
-    if (const auto requestId = providerRequestIdFromResponse(upstream)) headers.set("x-uos-provider-request-id", *requestId);
+    const auto requestId = providerRequestIdFromResponse(upstream);
+    if (requestId) headers.set("x-uos-provider-request-id", *requestId);
     for (const auto key : {"x-uos-debug-scenario", "x-uos-warning", "Retry-After"}) if (const auto value = upstream.headers().get(key); value && !value->empty()) headers.set(key, *value);
     bool hasAuthWarning = false;
     if (const auto warning = upstream.headers().get("x-uos-warning")) for (const auto& value : rt::split(*warning, ",")) if (rt::trim(value) == ca::CODEX_AUTH_REAUTH_WARNING) hasAuthWarning = true;
     const auto message = hasAuthWarning && !rt::includes(text, ca::CODEX_AUTH_REAUTH_MESSAGE) ? details.message + " " + std::string(ca::CODEX_AUTH_REAUTH_MESSAGE) : details.message;
     http::OpenaiErrorOptions options{.type = hasAuthWarning && upstream.status() >= 500 ? "server_error" : upstreamStatusToErrorType(upstream.status(), details.type), .param = details.param, .headers = headers};
-    co_return http::openaiError(upstream.status(), message, details.code.value_or("upstream_error"), options);
+    auto response = http::openaiError(upstream.status(), message, details.code.value_or("upstream_error"), options);
+    // Keep trusted normalization metadata on the response, not just in headers:
+    // the terminal wrapper deliberately scrubs native correlation headers.
+    auto telemetry = openai_telemetry::createResponseTelemetryState();
+    telemetry->providerRequestId = requestId;
+    telemetry->failureKind = upstream.status() >= 500 ? "upstream_http_5xx" : upstream.status() >= 400 ? "upstream_http_4xx" : "upstream_http_error";
+    telemetry->errorCode = details.code.value_or("upstream_error");
+    co_return openai_telemetry::attachResponseTelemetry(std::move(response), std::move(telemetry));
   }
   void cancelResponseBody(rt::Response response) {
     try { if (auto body = response.body()) { auto cancellation = body->cancel(); rt::spawn(std::move(cancellation), rt::ignoreRejection); } } catch (...) {}
