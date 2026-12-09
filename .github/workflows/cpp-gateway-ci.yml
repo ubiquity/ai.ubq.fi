@@ -324,6 +324,13 @@ jobs:
           done
       - name: Build and self-test the fixed consumer
         run: bash cpp/gateway/tools/sentinel-replay-build.sh "$RUNNER_TEMP/sentinel-replay"
+      - name: Upload the self-tested consumer
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-replay-consumer
+          path: ${{ runner.temp }}/sentinel-replay
+          if-no-files-found: error
+          retention-days: 7
 
   result:
     name: Gateway CI result

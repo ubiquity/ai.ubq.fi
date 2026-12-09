@@ -395,6 +395,29 @@ ASYNC_TEST("recorder bounds: attempts, chunks, and bytes with permanent truncati
   EXPECT_EQ(firstAttempt(byteTrace).chunks_base64.size(), std::size_t{2});
 }
 
+ASYNC_TEST("recorder retains many small chunks below the byte bound") {
+  SentinelUpstreamRecorder recorder = createSentinelUpstreamRecorder();
+  constexpr std::int64_t retainedChunks = SENTINEL_UPSTREAM_MAX_CHUNKS / 2;
+  auto chunkIndex = std::make_shared<std::int64_t>(0);
+  rt::UnderlyingSource<rt::ByteChunk> underlying;
+  underlying.pull = [chunkIndex](rt::ReadableStreamDefaultController<rt::ByteChunk> controller) {
+    if (*chunkIndex < retainedChunks) controller.enqueue(rt::ByteChunk{0x61});
+    else controller.close();
+    *chunkIndex += 1;
+  };
+  rt::ByteStream source(std::move(underlying), zeroHighWaterMark());
+  const rt::Response wrapped = recorder.startAttempt("chatgpt_codex").wrap(rt::Response(rt::BodyInit(std::move(source)), responseInit(200, {{"Content-Type", "text/event-stream"}})));
+  const rt::Bytes delivered = co_await wrapped.arrayBuffer();
+  EXPECT_EQ(delivered.size(), static_cast<std::size_t>(retainedChunks));
+  const SentinelUpstreamTrace trace = recorder.snapshotAndSeal();
+  const SentinelUpstreamAttempt& attempt = firstAttempt(trace);
+  EXPECT_EQ(static_cast<std::int64_t>(attempt.chunks_base64.size()), retainedChunks);
+  EXPECT_EQ(decodedByteLength(attempt), static_cast<std::size_t>(retainedChunks));
+  EXPECT_EQ(trace.chunks_truncated, false);
+  EXPECT_EQ(trace.bytes_truncated, false);
+  recorder.dispose();
+}
+
 ASYNC_TEST("recorder bounds: simultaneous chunk and byte exhaustion discloses both limits") {
   SentinelUpstreamRecorder recorder = createSentinelUpstreamRecorder();
   auto chunkIndex = std::make_shared<std::int64_t>(0);

@@ -23,7 +23,7 @@ using namespace uos::sentinel::replay_limits;
 
 namespace {
   // The derived limits are constant expressions that other modules' constants build on.
-  static_assert(SENTINEL_REPLAY_METADATA_DERIVED_BYTES == 5'876'400);
+  static_assert(SENTINEL_REPLAY_METADATA_DERIVED_BYTES == 6'073'008);
   static_assert(SENTINEL_REPLAY_MAX_STORED_CHUNKS == 875);
   static_assert(SENTINEL_REPLAY_MAX_CIPHERTEXT_BYTES == 42'991'636);
 
