@@ -140,14 +140,16 @@ namespace {
   bool terminalFailureExpected(const ExpectedObservation& expected, const std::string& terminalType) {
     if (terminalType == "response.completed" || terminalType == "[DONE]") return false;
     if (expected.terminalType && *expected.terminalType == terminalType) return true;
-    if (terminalType == "error" && expected.terminalType && *expected.terminalType == "http.error") return true;
+    if (terminalType == "error" && expected.terminalType && *expected.terminalType == "http.error" && expected.status >= 500) return true;
     if (terminalType == "response.failed" && expected.terminalType && *expected.terminalType == "error") return true;
     return false;
   }
 
   bool upstreamHttpErrorExpected(const ExpectedObservation& expected, int upstreamStatus) {
+    // A client-side 4xx is not a gateway failure even when the replay matches it.
+    if (upstreamStatus < 500) return false;
     if (expected.status == static_cast<double>(upstreamStatus)) return true;
-    return upstreamStatus >= 500 && expected.status >= 500;
+    return expected.status >= 500;
   }
 
   json::object routes() {
@@ -480,7 +482,7 @@ namespace {
   std::optional<SentinelUpstreamTrace> syntheticClientHttpError() {
     SentinelUpstreamAttempt attempt;
     attempt.provider = "chatgpt_codex";
-    attempt.status = 400;
+    attempt.status = 404;
     attempt.content_type = "application/json";
     attempt.terminal = "eof";
     attempt.chunks_base64.push_back(uos::rt::btoa(std::string("{\"error\":{\"message\":\"model not found\",\"type\":\"invalid_request_error\"}}")));
