@@ -54,6 +54,7 @@ def decode(fingerprint):
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("fingerprint", help="the incident index fingerprint, not an evidence digest")
+    parser.add_argument("--compact", action="store_true", help="print the canonical compact JSON")
     options = parser.parse_args(argv)
     try:
         classification = decode(options.fingerprint)
@@ -61,11 +62,15 @@ def main(argv=None):
         parser.error(str(error))
     if classification is None:
         print(
-            "No matching v1 incident classification; do not infer a failure cause from this digest.",
+            "No matching v1 incident classification; do not infer a failure cause from this digest. "
+            "This does not establish incident recovery.",
             file=sys.stderr,
         )
         return 1
-    print(json.dumps(classification, indent=2))
+    if options.compact:
+        print(json.dumps(classification, separators=(",", ":")))
+    else:
+        print(json.dumps(classification, indent=2))
     return 0
 
 
