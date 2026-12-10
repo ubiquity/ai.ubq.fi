@@ -11,6 +11,7 @@
 #include "uos/codex/experiment.hpp"
 #include "uos/debug_routing.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/http.hpp"
 #include "uos/kv.hpp"
 #include "uos/models/codex_models_fetch.hpp"
@@ -310,7 +311,7 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
     }
     providers.push_back(row);
   }
-  const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
+  const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt) || synthetic::orchestrator::catalogConfigured();
   providers.push_back(json::object{{"id", std::string(provider::presentation::GATEWAY_PROVIDER_ID)}, {"label", gateway.label}, {"tier", gateway.tier}, {"tier_label", tierLabel(gateway.tier)}, {"detail", gateway.detail}, {"endpoints", json::value_from(gateway.endpoints)}, {"health_key", gateway.health_key}, {"model_count", *counts.get(std::string(provider::presentation::GATEWAY_PROVIDER_ID))}, {"status", ready ? "available" : "unavailable"}, {"configured", ready}, {"subscriptions", json::array{}}});
   json::array tiers; for (const auto& tier : provider::presentation::PROVIDER_TIERS) tiers.push_back(json::object{{"id", std::string(tier.id)}, {"label", std::string(tier.label)}});
   co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"providers", providers}, {"tiers", tiers}, {"selection", json::object{{"provider_ids", selection ? json::value_from(selection->provider_ids) : json::value(json::array{})}, {"updated_at_ms", selection ? selection->updated_at_ms : 0}}}, {"stale_selection_ids", json::value_from(staleSelectionIds)}, {"filter_active", sel::providerSelectionIsActive(selection)}}}}, rt::Headers{{"Cache-Control", "no-store"}});

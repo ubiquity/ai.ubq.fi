@@ -1,5 +1,9 @@
 # Gateway decisions
 
+## 2026-12-10 — Gateway-native synthetic orchestrator
+
+The owner asked: "maybe we should just make a synthetic orchestrator model i.e. ubiquity/orchestrator and then it handles the fallback/waterfalling ?" The gateway now owns `ubiquity/orchestrator` as one subscription-only model. It ranks the six configured Codex, Claude Code and Gemini candidates with the Artificial Analysis intelligence index, using an exact alias map and a built-in fallback order. Ranking is lazy, cached in KV for 24 hours, and never installed as a timer or cron. Per-model cooldowns honor `retry-after`, auth changes and model-not-found state. Fallback stops at the first byte or semantic commitment, conversation affinity is bounded and provider-switch state is stripped, and the catalog uses the minimum context window and common reasoning levels. The owner request authorizes implementation and hosted CI only; deployment, service restart, production KV writes and secret copies remain separate.
+
 ## 2026-12-07 — Gemini subscription is normal gateway behaviour
 
 The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.

@@ -43,6 +43,7 @@
 #include "uos/input_normalization.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/models/codex_models.hpp"
 #include "uos/models/metadata.hpp"
 #include "uos/models/openrouter_models.hpp"
@@ -279,6 +280,31 @@ namespace uos::input_normalization {
         {"effective_context_window_percent", rt::makeNumber(wf::DEEPSEEK_WATERFALL_EFFECTIVE_CONTEXT_WINDOW_PERCENT)},
         {"context_source", "openrouter"},
         {"reasoning_source", "provider_discovery"},
+      }};
+    }
+    json::array configuredOrchestratorModels() {
+      if (!synthetic::orchestrator::catalogConfigured()) return {};
+      return {json::object{{"id", synthetic::orchestrator::MODEL_ID}, {"object", "model"}, {"created", rt::makeNumber(synthetic::orchestrator::CREATED)}, {"owned_by", "ubiquity"}}};
+    }
+    json::array configuredOrchestratorModelCapabilities() {
+      if (!synthetic::orchestrator::catalogConfigured()) return {};
+      const auto contract = synthetic::orchestrator::catalogContract();
+      return {json::object{
+        {"id", synthetic::orchestrator::MODEL_ID},
+        {"object", "uos.model_capabilities"},
+        {"owned_by", "ubiquity"},
+        {"display_name", synthetic::orchestrator::DISPLAY_NAME},
+        {"upstream_provider", "ubiquity"},
+        {"supported_endpoints", json::array{"/v1/responses", "/v1/chat/completions"}},
+        {"supported_reasoning_levels", strings(contract.reasoning_levels)},
+        {"default_reasoning_effort", contract.default_reasoning_level},
+        {"reasoning_effort_wire_map", json::object{}},
+        {"context_window_tokens", rt::makeNumber(contract.context_window)},
+        {"max_context_window_tokens", rt::makeNumber(contract.context_window)},
+        {"auto_compact_token_limit_tokens", rt::makeNumber(recent_model_context::deriveAutoCompactTokenLimit(contract.context_window))},
+        {"effective_context_window_percent", rt::makeNumber(synthetic::orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT)},
+        {"context_source", "synthetic_intersection"},
+        {"reasoning_source", "synthetic_intersection"},
       }};
     }
     json::array replaceConfigured(const json::array& models, const json::array& configured) {
@@ -519,6 +545,8 @@ namespace uos::input_normalization {
   json::array withConfiguredLithosModels(const json::array& models, bool enabled) { return replaceConfigured(models, enabled && li::readLithosApiKey() ? configuredModels(li::LITHOS_MODEL_IDS, "lithos") : json::array{}); }
   json::array withConfiguredDeepSeekWaterfallModels(const json::array& models, bool enabled) { return replaceConfigured(models, enabled ? configuredDeepSeekWaterfallModels() : json::array{}); }
   json::array withConfiguredDeepSeekWaterfallCapabilities(const json::array& data, bool enabled) { return replaceConfigured(data, enabled ? configuredDeepSeekWaterfallModelCapabilities() : json::array{}); }
+  json::array withConfiguredOrchestratorModels(const json::array& models, bool enabled) { return replaceConfigured(models, enabled ? configuredOrchestratorModels() : json::array{}); }
+  json::array withConfiguredOrchestratorCapabilities(const json::array& data, bool enabled) { return replaceConfigured(data, enabled ? configuredOrchestratorModelCapabilities() : json::array{}); }
   json::array configuredOpenRouterModels() {
     json::array result;
     for (const auto& model : openRouterServedModels()) result.push_back(json::object{{"id", model.id}, {"object", "model"}, {"created", 0}, {"owned_by", model.ownedBy}});

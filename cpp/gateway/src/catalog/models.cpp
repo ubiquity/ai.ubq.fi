@@ -4,6 +4,7 @@
 #include "uos/deepseek/forwarded_payload_policy.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/input_normalization.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/models/metadata.hpp"
@@ -240,6 +241,41 @@ json::array withDeepSeekWaterfallModel(json::array models) {
   bool present = false;
   for (auto& row : models) {
     if (rt::getString(row, "slug").value_or(rt::getString(row, "id").value_or("")) != deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID) continue;
+    row = record;
+    present = true;
+  }
+  if (!present) models.push_back(record);
+  return models;
+}
+json::object buildOrchestratorCodexRecord() {
+  const auto contract = synthetic::orchestrator::catalogContract();
+  json::array levels;
+  for (const auto& effort : contract.reasoning_levels) levels.push_back(json::object{{"effort", effort}, {"description", codexReasoningEffortDescription(effort)}});
+  json::object row{
+    {"slug", synthetic::orchestrator::MODEL_ID},
+    {"display_name", synthetic::orchestrator::DISPLAY_NAME},
+    {"description", synthetic::orchestrator::DESCRIPTION},
+    {"owned_by", "ubiquity"},
+    {"supported_endpoint_types", json::array{"openai-response", "openai-chat"}},
+    {"supported_reasoning_levels", std::move(levels)},
+    {"default_reasoning_level", contract.default_reasoning_level},
+    {"context_window", contract.context_window},
+    {"max_context_window", contract.context_window},
+    {"auto_compact_token_limit", recent_model_context::deriveAutoCompactTokenLimit(contract.context_window)},
+    {"effective_context_window_percent", synthetic::orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT},
+  };
+  shellDefaults(row, 0);
+  row["supports_parallel_tool_calls"] = false;
+  row["apply_patch_tool_type"] = nullptr;
+  row["web_search_tool_type"] = nullptr;
+  row["experimental_supported_tools"] = json::array{};
+  return row;
+}
+json::array withOrchestratorModel(json::array models) {
+  const json::value record = buildOrchestratorCodexRecord();
+  bool present = false;
+  for (auto& row : models) {
+    if (rt::getString(row, "slug").value_or(rt::getString(row, "id").value_or("")) != synthetic::orchestrator::MODEL_ID) continue;
     row = record;
     present = true;
   }
