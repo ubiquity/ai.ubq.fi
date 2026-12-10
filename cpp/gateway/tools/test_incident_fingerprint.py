@@ -29,6 +29,12 @@ CLASSIFICATION_1451 = {
     "terminal": "error",
 }
 
+INCIDENT_1456 = "4997bf62c2bf94ff4b5592dc053cea95303895f322df8fd880df2733f7bfc553"
+CANONICAL_1456 = (
+    '{"endpoint":"/v1/chat/completions","method":"POST","status":400,"stream":false,'
+    '"completed":false,"framing_valid":true,"terminal":"response_failed"}'
+)
+
 INCIDENT_1464 = "2a0bdf60a2e88f7730c03d05ee1fdfc795e7c2e04f677ef530ed4d094f0e1676"
 CANONICAL_1464 = (
     '{"endpoint":"/v1/responses","method":"POST","status":503,"stream":false,'
@@ -46,6 +52,17 @@ class IncidentFingerprintTests(unittest.TestCase):
         )
         self.assertEqual(hashlib.sha256(canonical.encode("ascii")).hexdigest(), INCIDENT_1451)
         self.assertEqual(DIAGNOSTIC.decode(INCIDENT_1451), CLASSIFICATION_1451)
+
+    def test_incident_1456_is_a_non_streaming_http_400(self):
+        # A response.failed terminal can come from the HTTP-error path too;
+        # it does not establish that an upstream SSE stream failed.
+        self.assertEqual(hashlib.sha256(CANONICAL_1456.encode("ascii")).hexdigest(), INCIDENT_1456)
+        self.assertEqual(DIAGNOSTIC.decode(INCIDENT_1456), json.loads(CANONICAL_1456))
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = DIAGNOSTIC.main(["--compact", INCIDENT_1456])
+        self.assertEqual(result, 0)
+        self.assertEqual(output.getvalue(), CANONICAL_1456 + "\n")
 
     def test_incident_1464_matches_the_frozen_canonical_bytes(self):
         self.assertEqual(hashlib.sha256(CANONICAL_1464.encode("ascii")).hexdigest(), INCIDENT_1464)
