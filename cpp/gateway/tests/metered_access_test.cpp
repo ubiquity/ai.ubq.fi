@@ -42,16 +42,16 @@ ASYNC_TEST("metered access denies every provider by default and accepts subscrip
   const std::array<std::string_view, 9> providers{"openrouter", "venice", "deepseek", "lithos", "cerebras", "surplus", "metered", "liquid", "voyage"};
   for (const auto provider : providers) {
     AWAIT(denied, metered::authorize("key-1", provider, "some-model", NOW, store));
-    EXPECT_FALSE(denied.ok);
+    EXPECT(!(denied.ok));
     EXPECT_EQ(denied.response.status(), 403);
     AWAIT(body, denied.response.json());
     EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), std::optional<std::string_view>("metered_route_not_allowed"));
   }
 
   AWAIT(subscription, metered::authorize("key-1", "codex", "gpt-6.1-sol", NOW, store));
-  EXPECT_TRUE(subscription.ok);
+  EXPECT(subscription.ok);
   AWAIT(gemini, metered::authorize("key-1", "gemini", "gemini-4-neon", NOW, store));
-  EXPECT_TRUE(gemini.ok);
+  EXPECT(gemini.ok);
   uos::kv::setKvForTest(nullptr);
 }
 
@@ -63,13 +63,13 @@ ASYNC_TEST("metered access requires the exact provider and model") {
   co_await metered::setPolicy(policyWith(std::nullopt), store);
 
   AWAIT(allowed, metered::authorize("key-1", "openrouter", "google/gemini-neo", NOW, store));
-  EXPECT_TRUE(allowed.ok);
+  EXPECT(allowed.ok);
   AWAIT(wrongModel, metered::authorize("key-1", "openrouter", "google/gemini-pro", NOW, store));
-  EXPECT_FALSE(wrongModel.ok);
+  EXPECT(!(wrongModel.ok));
   AWAIT(wrongProvider, metered::authorize("key-1", "venice", "google/gemini-neo", NOW, store));
-  EXPECT_FALSE(wrongProvider.ok);
+  EXPECT(!(wrongProvider.ok));
   AWAIT(alias, metered::authorize("key-1", "openlux", "google/gemini-neo", NOW, store));
-  EXPECT_FALSE(alias.ok);
+  EXPECT(!(alias.ok));
   uos::kv::setKvForTest(nullptr);
 }
 
@@ -83,7 +83,7 @@ ASYNC_TEST("metered access normalizes openlux to the metered provider") {
   co_await metered::setPolicy(policy, store);
 
   AWAIT(allowed, metered::authorize("key-1", "openlux", "openlux-model", NOW, store));
-  EXPECT_TRUE(allowed.ok);
+  EXPECT(allowed.ok);
   uos::kv::setKvForTest(nullptr);
 }
 
@@ -97,7 +97,7 @@ ASYNC_TEST("metered access cap uses the key's settled paid-fallback spend") {
   co_await store->set(uos::api_keys::apiKeyIdKey("key-1"), rt::KvValue(keyRecord));
 
   AWAIT(denied, metered::authorize("key-1", "openrouter", "google/gemini-neo", NOW, store));
-  EXPECT_FALSE(denied.ok);
+  EXPECT(!(denied.ok));
   EXPECT_EQ(denied.response.status(), 403);
   AWAIT(body, denied.response.json());
   EXPECT_EQ(rt::getString(*rt::get(body, "error"), "code"), std::optional<std::string_view>("metered_monthly_cap_exceeded"));
