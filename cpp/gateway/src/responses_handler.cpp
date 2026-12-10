@@ -43,7 +43,7 @@ namespace {
     const std::string keyId = context && context->keyId ? *context->keyId : std::string();
     auto task = provider::metered_access::authorize(keyId, providerName, model);
     auto decision = co_await task.wait();
-    if (!decision.ok) co_return std::move(decision.response);
+    if (!decision.ok) co_return std::optional<rt::Response>(std::move(decision.response));
     co_return std::nullopt;
   }
   const tel::UsageContext* contextFor(const Delivery& delivery) { return delivery->usageContext ? &*delivery->usageContext : nullptr; }
