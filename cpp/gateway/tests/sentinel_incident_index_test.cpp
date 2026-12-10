@@ -857,6 +857,57 @@ ASYNC_TEST("incident index rejects invalid inputs and fails closed on corrupt st
   EXPECT(!rt::hasOwn(payload.as_object(), "data"));
 }
 
+ASYNC_TEST("incident messages expose HTTP status and stream without private classification metadata") {
+  for (const bool stream : {false, true}) {
+    const IndexIngress fixture;
+    const auto kv = fixture.installed.kv;
+    auto observation = clientObservationFor(429);
+    observation.stream = stream;
+    const SentinelIncidentIndexObservationInput input{.endpoint = "/v1/chat/completions", .method = "POST", .gitSha = "",
+      .observedAtMs = rt::dateNow(), .observation = observation,
+      .classification = SentinelIncidentIndexClassification{.provider = "private_provider", .model = "private_model", .reasoning = "private_reasoning",
+        .failure_kind = "private_failure"}};
+    auto recording = recordSentinelIncidentIndexObservation(*kv, input);
+    const auto index = co_await std::move(recording);
+    if (!stream) EXPECT_EQ(index.value.fingerprint, std::string("0bec554848db42e5a37bbfa351b296fa57869ff56bf134ac8b9c5eb5b8172ea8"));
+    auto task = uos::handler::index::handler(adminRequest(indexUrl()));
+    auto response = co_await std::move(task);
+    EXPECT_EQ(response.status(), 200);
+    const auto body = co_await response.json();
+    const auto& rows = field(body, "data").as_array();
+    ASSERT_EQ(rows.size(), std::size_t{1});
+    const auto& context = field(rows[0], "context");
+    const std::string expected = index.value.context.message + " Latest observation: status=429; stream=" + (stream ? "true." : "false.");
+    EXPECT_EQ(rt::getString(context, "message"), std::optional<std::string_view>(expected));
+    EXPECT(field(context, "location").is_null());
+    EXPECT(rt::deepEqual(field(context, "sample"), json::array{}));
+    EXPECT(!rt::hasOwn(rows[0].as_object(), "latest"));
+    const std::string text = rt::jsonStringify(body);
+    for (const auto* privateValue : {"private_provider", "private_model", "private_reasoning", "private_failure"}) EXPECT(!rt::includes(text, privateValue));
+  }
+}
+
+ASYNC_TEST("legacy incident messages remain readable without latest observation metadata") {
+  const IndexIngress fixture;
+  const auto kv = fixture.installed.kv;
+  const SentinelIncidentIndexObservationInput input{.endpoint = "/v1/responses", .method = "POST", .gitSha = "",
+    .observedAtMs = rt::dateNow(), .observation = clientObservationFor(500)};
+  auto recording = recordSentinelIncidentIndexObservation(*kv, input);
+  const auto index = co_await std::move(recording);
+  json::value legacy = json::value_from(index.value);
+  legacy.as_object().erase("latest");
+  auto writing = kv->set(index.key, rt::KvValue(legacy));
+  co_await std::move(writing);
+  auto task = uos::handler::index::handler(adminRequest(indexUrl()));
+  auto response = co_await std::move(task);
+  EXPECT_EQ(response.status(), 200);
+  const auto body = co_await response.json();
+  const auto& rows = field(body, "data").as_array();
+  ASSERT_EQ(rows.size(), std::size_t{1});
+  assertIndexRowShape(rows[0], 1);
+  EXPECT_EQ(rt::getString(field(rows[0], "context"), "message"), std::optional<std::string_view>(index.value.context.message));
+}
+
 ASYNC_TEST("index rows never carry internal KV keys or metadata into wire output") {
   const IndexIngress fixture;
   const auto kv = fixture.installed.kv;
