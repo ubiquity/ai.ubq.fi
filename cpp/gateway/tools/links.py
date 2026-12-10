@@ -299,9 +299,10 @@ def resolve(test, registry, check=True, stack=()):
         raise LinkError("no such test file: %s" % test)
     entry = registry.get(test)
     if entry is not None:
-        result.env = list(entry.env) + ["UOS_GATEWAY_TEST_ALLOW_METERED=1"]
+        result.env = list(entry.env)
         result.skip = entry.skip
         result.notes = list(entry.notes)
+    result.env.append("UOS_GATEWAY_TEST_ALLOW_METERED=1")
     if entry is not None and entry.sources is not None:
         result.origin = "registry (tests/LINKS.txt:%d)" % entry.line
         sources = list(entry.sources)
