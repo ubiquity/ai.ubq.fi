@@ -29,6 +29,7 @@
 #include "uos/rt/clock.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/kv_js.hpp"
 #include "uos/rt/text_codec.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/env.hpp"
@@ -550,7 +551,7 @@ namespace {
     json::array rows;
     for (const auto& [gateway, score] : scores) {
       std::string slug;
-      for (const auto candidate : CANDIDATES) {
+      for (const auto& candidate : CANDIDATES) {
         if (candidate.id != gateway) continue;
         if (candidate.id == "gpt-6.2-astra") slug = "gpt-6-2-astra";
         else if (candidate.id == "gpt-6.2-sol") slug = "gpt-6-2-sol";
@@ -626,7 +627,7 @@ rt::Task<Ranking> loadRanking() {
 rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
   auto kvPromise = kv::getKv();
   std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
-  if (!kv) co_return {};
+  if (!kv) co_return std::vector<ModelCooldown>{};
   const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
   auto reading = kv->get(HEALTH_KV_KEY, options);
   const auto entry = co_await std::move(reading);
@@ -755,7 +756,7 @@ namespace {
   }
 
   rt::Task<std::string> responseErrorCode(const rt::Response& response) {
-    if (response.status() != 400) co_return {};
+    if (response.status() != 400) co_return std::string{};
     try {
       auto clone = response.clone();
       const auto text = co_await clone.text();
@@ -765,7 +766,7 @@ namespace {
       }
     } catch (...) {
     }
-    co_return {};
+    co_return std::string{};
   }
 
   rt::Task<void> pumpPrepared(rs::ResponsesStreamIterator iterator, rt::ReadableStreamDefaultController<rt::Bytes> controller) {

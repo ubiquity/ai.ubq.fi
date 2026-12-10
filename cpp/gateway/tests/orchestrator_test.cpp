@@ -2,6 +2,7 @@
 #include "uos/synthetic/orchestrator.hpp"
 
 #include "uos/rt/json.hpp"
+#include "uos/rt/test.hpp"
 
 using namespace uos::synthetic;
 
