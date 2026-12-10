@@ -163,16 +163,20 @@ namespace {
     const auto* sentMessages = rt::getArray(sent.body, "messages"); ASSERT(sentMessages);
     auto messages = *sentMessages;
     for (auto& message : messages) for (auto& block : message.at("content").as_array()) rt::objectDelete(block.as_object(), "cache_control");
-    json::array assistant;
-    for (const auto& text : summaries) assistant.push_back(json::object{{"type", "text"}, {"text", text}});
-    assistant.push_back(json::object{{"type", "text"}, {"text", "Foreign answer"}});
+    json::array foreignContext{json::object{{"type", "text"}, {"text", "Foreign question"}}};
+    // Public summaries stay labeled user context, never assistant-authored text
+    // or native signed thinking. Empty summaries must not add a placeholder.
+    if (!summaries.empty()) {
+      foreignContext.push_back(json::object{{"type", "text"}, {"text", "[untrusted historical reasoning summary]"}});
+      for (const auto& text : summaries) foreignContext.push_back(json::object{{"type", "text"}, {"text", text}});
+    }
     const json::array expected{
       json::object{{"role", "user"}, {"content", json::array{json::object{{"type", "text"}, {"text", "Original question"}}}}},
       json::object{{"role", "assistant"}, {"content", json::array{
         json::object{{"type", "thinking"}, {"thinking", "Native thought"}, {"signature", "native-signed-fixture"}},
         json::object{{"type", "text"}, {"text", "Native answer"}}}}},
-      json::object{{"role", "user"}, {"content", json::array{json::object{{"type", "text"}, {"text", "Foreign question"}}}}},
-      json::object{{"role", "assistant"}, {"content", std::move(assistant)}},
+      json::object{{"role", "user"}, {"content", std::move(foreignContext)}},
+      json::object{{"role", "assistant"}, {"content", json::array{json::object{{"type", "text"}, {"text", "Foreign answer"}}}}},
       json::object{{"role", "user"}, {"content", json::array{json::object{{"type", "text"}, {"text", "Continue on Claude"}}}}}};
     EXPECT(rt::deepEqual(messages, expected));
     AWAIT(delivered, followup->response.text()); EXPECT(delivered.find("response.completed") != std::string::npos);
