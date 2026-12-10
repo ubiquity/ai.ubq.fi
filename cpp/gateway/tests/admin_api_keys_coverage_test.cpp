@@ -116,6 +116,82 @@ namespace {
   }
 }
 
+ASYNC_TEST("Sentinel incident details expose retained classification only on explicit single-incident lookup") {
+  HarnessScope scope;
+  const ListFunction retained = [](rt::Kv&, SentinelIncidentIndexListOptions options) -> rt::Task<SentinelIncidentIndexPage> {
+    EXPECT_EQ(options.incidentId, std::optional<std::string>("provider-2f1c4a4e-5b6d-4c7e-8f90-1a2b3c4d5e6f"));
+    return resolvedPage(SentinelIncidentIndexPage{.rows = {sentinelRow([](SentinelIncidentIndexRow& value) {
+      value.evidence_ref = std::nullopt;
+      value.evidence_expires_at_ms = std::nullopt;
+      value.latest = SentinelIncidentIndexLatest{
+        .observed_at_ms = 2'000, .revision = std::string(40, 'b'), .provider = "test-provider", .route = "/v1/responses",
+        .model = "test-model", .reasoning = "none", .failure_kind = "upstream_error", .terminal = "error", .status = 402, .stream = false,
+      };
+    })}, .cursor = std::nullopt});
+  };
+  const std::string url = "https://ai.ubq.fi/admin/sentinel/incidents?incident_id=provider-2f1c4a4e-5b6d-4c7e-8f90-1a2b3c4d5e6f";
+  for (const bool includeLatest : {false, true}) {
+    auto handling = handleAdminSentinelIncidents(rt::Request(url + (includeLatest ? "&include=latest" : "")), listing(retained));
+    const rt::Response response = co_await std::move(handling);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("cache-control"), std::optional<std::string>("no-store"));
+    auto parsing = payloadOf(response);
+    const json::value payload = co_await std::move(parsing);
+    const json::value& row = rt::get(payload, "data")->as_array().at(0);
+    EXPECT_EQ(rt::hasOwn(row.as_object(), "latest"), includeLatest);
+    EXPECT(rt::get(row, "evidence_ref")->is_null());
+    EXPECT_EQ(rt::hasOwn(row.as_object(), "version"), false);
+    if (includeLatest) {
+      const json::value expected = json::object{
+        {"observed_at_ms", 2'000}, {"revision", std::string(40, 'b')}, {"provider", "test-provider"}, {"route", "/v1/responses"},
+        {"model", "test-model"}, {"reasoning", "none"}, {"failure_kind", "upstream_error"}, {"terminal", "error"}, {"status", 402}, {"stream", false},
+      };
+      EXPECT(rt::deepEqual(*rt::get(row, "latest"), expected));
+    }
+  }
+}
+
+ASYNC_TEST("Sentinel incident details keep legacy rows readable without inventing classification") {
+  HarnessScope scope;
+  const ListFunction legacy = [](rt::Kv&, SentinelIncidentIndexListOptions) -> rt::Task<SentinelIncidentIndexPage> {
+    return resolvedPage(SentinelIncidentIndexPage{.rows = {sentinelRow()}, .cursor = std::nullopt});
+  };
+  const rt::Request request("https://ai.ubq.fi/admin/sentinel/incidents?incident_id=provider-2f1c4a4e-5b6d-4c7e-8f90-1a2b3c4d5e6f&include=latest");
+  auto handling = handleAdminSentinelIncidents(request, listing(legacy));
+  const rt::Response response = co_await std::move(handling);
+  EXPECT_EQ(response.status(), 200);
+  auto parsing = payloadOf(response);
+  const json::value payload = co_await std::move(parsing);
+  const json::value& row = rt::get(payload, "data")->as_array().at(0);
+  const json::value* latest = rt::get(row, "latest");
+  EXPECT(latest != nullptr);
+  EXPECT(latest->is_null());
+}
+
+ASYNC_TEST("Sentinel incident detail selection rejects malformed and unscoped includes before storage access") {
+  HarnessScope scope;
+  const ListFunction unavailableIndex = [](rt::Kv&, SentinelIncidentIndexListOptions) -> rt::Task<SentinelIncidentIndexPage> {
+    throw rt::JsError("must not be reached");
+    co_return SentinelIncidentIndexPage{};
+  };
+  const std::string base = "https://ai.ubq.fi/admin/sentinel/incidents?";
+  const std::string id = "incident_id=provider-2f1c4a4e-5b6d-4c7e-8f90-1a2b3c4d5e6f";
+  for (const std::string& query : std::vector<std::string>{
+         "include=latest", "include=", id + "&include=", id + "&include=all", id + "&include=LATEST",
+         id + "&include=latest&include=latest", id + "&include=latest&include=", id + "&include=latest&unknown=1",
+         id + "&include=latest&incident_id=", "incident_id=invalid&include=latest",
+       }) {
+    SentinelIncidentAdminDependencies dependencies = listing(unavailableIndex);
+    dependencies.getKv = []() -> rt::Promise<std::shared_ptr<rt::Kv>> { throw rt::JsError("must not open storage"); };
+    auto handling = handleAdminSentinelIncidents(rt::Request(base + query), dependencies);
+    const rt::Response response = co_await std::move(handling);
+    EXPECT_EQ(response.status(), 400);
+    auto parsing = payloadOf(response);
+    const json::value payload = co_await std::move(parsing);
+    EXPECT_EQ(errorField(payload, "type"), std::optional<std::string>("invalid_request_error"));
+  }
+}
+
 ASYNC_TEST("Sentinel incident index rejects malformed pagination and unknown query keys") {
   HarnessScope scope;
   const ListFunction unavailableIndex = [](rt::Kv&, SentinelIncidentIndexListOptions) -> rt::Task<SentinelIncidentIndexPage> {

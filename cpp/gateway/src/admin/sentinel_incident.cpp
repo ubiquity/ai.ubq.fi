@@ -83,8 +83,8 @@ namespace uos::admin::sentinel_incident {
 
     json::value numberOrNull(const std::optional<double>& value) { return value ? json::value(*value) : json::value(nullptr); }
 
-    /** Exact snake_case wire row; internal keys/metadata are never exposed. */
-    json::value rowToWire(const incident_outbox::SentinelIncidentIndexRow& row) {
+    /** Frozen wire row by default; classification details require an explicit lookup. */
+    json::value rowToWire(const incident_outbox::SentinelIncidentIndexRow& row, bool includeLatest) {
       json::array sample;
       for (const std::string& line : row.context.sample) sample.emplace_back(line);
       json::object context;
@@ -108,6 +108,9 @@ namespace uos::admin::sentinel_incident {
       wire["provenance"] = std::move(provenance);
       wire["evidence_ref"] = row.evidence_ref ? wireEvidenceRef(*row.evidence_ref, row.incident_id) : json::value(nullptr);
       wire["evidence_expires_at_ms"] = numberOrNull(row.evidence_expires_at_ms);
+      // The typed classification is bounded on index read. Never expose the raw
+      // KV row, request/response bodies, or encrypted capture metadata here.
+      if (includeLatest) wire["latest"] = row.latest ? json::value_from(*row.latest) : json::value(nullptr);
       return rt::canonicalNumbers(json::value(std::move(wire)));
     }
 
@@ -129,16 +132,20 @@ namespace uos::admin::sentinel_incident {
     const std::optional<std::string> cursor = params.get("cursor");
     const std::optional<std::string> rawIncidentId = params.get("incident_id");
     const std::optional<std::string> incidentId = rawIncidentId;
+    const std::optional<std::string> include = params.get("include");
     // Frozen single-value semantics: a repeated query key is never resolved by
     // arbitrary first-value coercion; explicit empty values are malformed, not
     // silently defaulted or trimmed (optional means the key is absent).
     const std::vector<std::string> keys = params.keys();
     const bool unknownKeys =
-      std::any_of(keys.begin(), keys.end(), [](const std::string& key) { return key != "limit" && key != "cursor" && key != "incident_id"; });
+      std::any_of(keys.begin(), keys.end(), [](const std::string& key) { return key != "limit" && key != "cursor" && key != "incident_id" && key != "include"; });
     const bool duplicatedKeys = std::any_of(keys.begin(), keys.end(), [&params](const std::string& key) { return params.getAll(key).size() != 1; });
     if (!limit || !validCursor(cursor) || unknownKeys || duplicatedKeys || (incidentId && !incident_outbox::isSentinelIncidentId(rt::KvValue(*incidentId)))) {
       co_return http::openaiError(400, "limit must be an integer from 1 to 100, cursor, and incident_id must be valid, and unknown query keys are rejected",
                                   std::string("invalid_request_error"));
+    }
+    if (include && (*include != "latest" || !incidentId)) {
+      co_return http::openaiError(400, "include must be latest and requires incident_id", std::string("invalid_request_error"));
     }
     std::optional<rt::Response> response;
     try {
@@ -157,7 +164,7 @@ namespace uos::admin::sentinel_incident {
                                                                   : incident_outbox::listSentinelIncidentIndexRows(*kv, std::move(options));
         const incident_outbox::SentinelIncidentIndexPage page = co_await std::move(listing);
         json::array data;
-        for (const incident_outbox::SentinelIncidentIndexRow& row : page.rows) data.push_back(rowToWire(row));
+        for (const incident_outbox::SentinelIncidentIndexRow& row : page.rows) data.push_back(rowToWire(row, include.has_value()));
         json::object coverage;
         coverage["status"] = "complete";
         json::object body;
