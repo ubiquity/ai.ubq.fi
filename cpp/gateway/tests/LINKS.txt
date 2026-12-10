@@ -32,7 +32,7 @@ src/chat/envelope.cpp: src/provider/venice_handlers.cpp src/provider/metered_acc
 src/health.cpp: src/provider/gemini.cpp src/provider/venice.cpp src/subscription/gemini.cpp src/subscription/types.cpp
 src/models/catalog.cpp: src/provider/venice.cpp
 src/responses_handler.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp
-src/provider/metered_access.cpp: src/api_keys.cpp src/http.cpp src/kv.cpp src/utils.cpp
+src/provider/metered_access.cpp: src/api_keys.cpp src/kv.cpp src/utils.cpp
 src/admin/metered_access.cpp: src/provider/metered_access.cpp src/api_keys.cpp src/http.cpp src/kv.cpp src/request.cpp src/utils.cpp
 src/deepseek/waterfall_handler.cpp: src/provider/metered_access.cpp
 src/paid_fallback/routing.cpp: src/provider/metered_access.cpp

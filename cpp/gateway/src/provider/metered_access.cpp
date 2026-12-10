@@ -1,7 +1,6 @@
 #include "uos/provider/metered_access.hpp"
 
 #include "uos/api_keys.hpp"
-#include "uos/http.hpp"
 #include "uos/kv.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/json.hpp"
@@ -36,6 +35,11 @@ namespace uos::provider::metered_access {
     }
 
     rt::KvGetOptions strongRead() { return rt::KvGetOptions{.consistency = rt::KvConsistencyLevel::strong}; }
+
+    rt::Response errorResponse(double status, const std::string& message, const std::string& code) {
+      return rt::Response::json(json::object{{"error", json::object{{"message", message}, {"type", "invalid_request_error"}, {"code", code}}}},
+                                rt::ResponseInit{.status = status});
+    }
 
     std::optional<Policy> normalizePolicy(const json::value& value) {
       if (!utils::isRecord(value) || !value.is_object()) return std::nullopt;
@@ -91,13 +95,13 @@ namespace uos::provider::metered_access {
   rt::Response notAllowedResponse(std::string_view provider, std::string_view model) {
     const std::string message = "This API key is not allowed to use metered provider '" + std::string(provider) + "' for model '" + std::string(model) +
                                 "'. Add an explicit per-key provider and model allowlist entry before dispatch.";
-    return http::openaiError(403, message, "metered_route_not_allowed");
+    return errorResponse(403, message, "metered_route_not_allowed");
   }
 
   rt::Response capExceededResponse(std::string_view provider, std::string_view model) {
     const std::string message = "This API key's metered-provider cap is exhausted before dispatch to '" + std::string(provider) + "' for model '" +
                                 std::string(model) + "'.";
-    return http::openaiError(403, message, "metered_monthly_cap_exceeded");
+    return errorResponse(403, message, "metered_monthly_cap_exceeded");
   }
 
   rt::Task<std::optional<Policy>> loadPolicy(std::string_view keyId) {
@@ -123,7 +127,7 @@ namespace uos::provider::metered_access {
     if (!isMeteredProvider(provider)) co_return AccessDecision{.ok = true, .response = rt::Response()};
     if (rt::trim(keyId).empty()) co_return AccessDecision{.ok = false, .response = notAllowedResponse(provider, model)};
     if (!store) store = co_await database();
-    if (!store) co_return AccessDecision{.ok = false, .response = http::openaiError(503, "Metered-provider policy storage is unavailable.", "server_error")};
+    if (!store) co_return AccessDecision{.ok = false, .response = errorResponse(503, "Metered-provider policy storage is unavailable.", "server_error")};
 
     const std::string id = rt::trim(keyId);
     std::optional<Policy> policy;
