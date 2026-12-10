@@ -1,5 +1,6 @@
 #include "uos/provider/openrouter.hpp"
 #include "uos/models/openrouter_models.hpp"
+#include "uos/rt/console.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/regex.hpp"
@@ -83,8 +84,11 @@ namespace uos::provider::openrouter {
       if (input.apiKey.isUndefined()) apiKey = readOpenRouterApiKey();
       else if (input.apiKey.hasValue()) apiKey = *input.apiKey;
       if (!apiKey || apiKey->empty()) throw OpenRouterError("openrouter_api_key_missing", 503);
+      rt::console::error("openrouter-debug", "1-after-key");
       const auto deadline = rt::AbortSignal::timeout(input.timeoutMs.value_or(OPENROUTER_FETCH_TIMEOUT_MS));
+      rt::console::error("openrouter-debug", "2-after-timeout");
       const auto signal = input.signal ? rt::AbortSignal::any({*input.signal, deadline}) : deadline;
+      rt::console::error("openrouter-debug", "3-after-signal");
       std::optional<api_key_policy::ApiKeyProviderDispatch> dispatch;
       if (input.hooks && input.hooks->beforeDispatch) {
         rt::Promise<std::optional<api_key_policy::ApiKeyProviderDispatch>> admission(input.hooks->beforeDispatch());
@@ -110,6 +114,7 @@ namespace uos::provider::openrouter {
         request.method = "POST";
         request.headers = rt::Headers{{"accept", "application/json"}, {"authorization", "Bearer " + *apiKey}, {"content-type", "application/json"}};
         request.body = rt::jsonStringify(input.body);
+        rt::console::error("openrouter-debug", "4-after-body");
         request.signal = signal;
         rt::RequestInfo destination(url);
         rt::Promise<rt::Response> transport(fetcher(destination, request));
