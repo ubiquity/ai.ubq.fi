@@ -170,6 +170,9 @@ namespace uos::handler::terminal_log {
         putOptional("stream_terminal_type", terminalType);
         putOptional("failure_kind", failureKind ? failureKind : deliveryFailure);
         if (telemetry && telemetry->errorCode) terminal.emplace("error_code", *telemetry->errorCode);
+        // Extend dispatch-error telemetry without changing unrelated terminal records.
+        if (telemetry && (telemetry->errorCode || telemetry->upstreamStatus))
+          putTelemetry("upstream_status", &ResponseTelemetry::upstreamStatus);
         if (telemetry && telemetry->upstreamAuthFollowerStale) terminal.emplace("upstream_auth_reason", upstream_auth::FOLLOWER_STALE);
         terminal.emplace("response_created_observed", telemetry ? telemetry->responseCreatedObserved : false);
         putTelemetry("synthetic_terminal_type", &ResponseTelemetry::syntheticTerminalType);

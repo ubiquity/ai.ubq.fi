@@ -662,7 +662,8 @@ ASYNC_TEST("Decisions source dispatch: http-401") {
 }
 
 ASYNC_TEST("Decisions source dispatch: http-402") {
-  const auto row = rt::jsonParse(R"json({"name":"http-402","status":402,"expected":{"outcome":{"status":502,"body":{"error":{"message":"Decisions upstream error","type":"invalid_request_error","code":"openrouter_upstream_error"}},"attached":false},"counts":{"before":1,"started":1,"cancelled":0,"fetch":1},"health":{"state":"exhausted","event":"quota_exhausted","status":402},"telemetry":{"provider":"openrouter","model":"baseten/elephant-1:free","completed":false,"usageObserved":false,"usageTelemetryStatus":"missing","input":null,"cached":null,"output":null,"total":null,"attempted":["openrouter"],"dispatched":true,"headers":true}}})json");
+  // Intentional #1485 contract change from the recorded generic 502.
+  const auto row = rt::jsonParse(R"json({"name":"http-402","status":402,"expected":{"outcome":{"status":402,"body":{"error":{"message":"Decisions upstream quota exhausted","type":"invalid_request_error","code":"openrouter_quota_exhausted"}},"attached":false},"counts":{"before":1,"started":1,"cancelled":0,"fetch":1},"health":{"state":"exhausted","event":"quota_exhausted","status":402},"telemetry":{"provider":"openrouter","model":"baseten/elephant-1:free","completed":false,"usageObserved":false,"usageTelemetryStatus":"missing","input":null,"cached":null,"output":null,"total":null,"attempted":["openrouter"],"dispatched":true,"headers":true}}})json");
   auto running = runSourceDispatch(row); co_await std::move(running);
 }
 
