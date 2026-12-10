@@ -11,6 +11,7 @@
 #include "uos/provider/openrouter_request_controls.hpp"
 #include "uos/provider/venice.hpp"
 #include "uos/provider/venice_handlers.hpp"
+#include "uos/provider/metered_access.hpp"
 #include "uos/deepseek/handlers.hpp"
 #include "uos/deepseek/waterfall_handler.hpp"
 #include "uos/deepseek/waterfall.hpp"
@@ -38,6 +39,13 @@ namespace {
   using State = std::shared_ptr<reqs::ResponsesHandlerState>;
   using Delivery = std::shared_ptr<reqs::ResponsesDeliveryState>;
   const tel::UsageContext* contextFor(const State& state) { return state->usageContext ? &*state->usageContext : nullptr; }
+  rt::Task<std::optional<rt::Response>> meteredDenial(const tel::UsageContext* context, std::string_view providerName, std::string_view model) {
+    const std::string keyId = context && context->keyId ? *context->keyId : std::string();
+    auto task = provider::metered_access::authorize(keyId, providerName, model);
+    auto decision = co_await task.wait();
+    if (!decision.ok) co_return std::move(decision.response);
+    co_return std::nullopt;
+  }
   const tel::UsageContext* contextFor(const Delivery& delivery) { return delivery->usageContext ? &*delivery->usageContext : nullptr; }
   std::shared_ptr<tel::ResponseTelemetryState> telemetryFor(const State& state) { const auto* context = contextFor(state); return context ? context->responseTelemetry : nullptr; }
   std::shared_ptr<tel::ResponseTelemetryState> telemetryFor(const Delivery& delivery) { const auto* context = contextFor(delivery); return context ? context->responseTelemetry : nullptr; }
@@ -421,6 +429,7 @@ namespace {
       auto selecting = provider::selection::loadProviderSelectionCached();
       const auto selection = co_await std::move(selecting);
       const bool enabled = provider::selection::isProviderEnabled(provider::venice::PROVIDER_ID, selection);
+      if (enabled) { if (auto denial = co_await meteredDenial(dispatch, provider::venice::PROVIDER_ID, requested)) co_return std::move(*denial); }
       auto task = provider::venice::handleTextRequest(req, std::move(rawRecord), requested,
         provider::venice::Endpoint::responses, enabled, dispatch);
       co_return co_await std::move(task);
@@ -437,21 +446,21 @@ namespace {
     if (!requested.empty() && deepseek::waterfall::isDeepSeekWaterfallModel(requested)) { auto task = deepseek::waterfall_handler::handleDeepSeekWaterfallResponses(req, rawRecord, rawRecord, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult6 = co_await pending.wait(); co_return awaitedResult6; }
     if (!requested.empty() && deepseek::index::deepSeekUpstreamModelFor(requested)) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
-      if (provider::selection::isProviderEnabled("deepseek", selection)) { auto task = deepseek::handlers::handleDeepSeekResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult7 = co_await pending.wait(); co_return awaitedResult7; }
+      if (provider::selection::isProviderEnabled("deepseek", selection)) { if (auto denial = co_await meteredDenial(dispatch, "deepseek", requested)) co_return std::move(*denial); auto task = deepseek::handlers::handleDeepSeekResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult7 = co_await pending.wait(); co_return awaitedResult7; }
     }
     if (!requested.empty() && provider::lithos::lithosUpstreamModelFor(requested)) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
-      if (provider::selection::isProviderEnabled("lithos", selection)) { auto task = provider::lithos_handlers::handleLithosResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult8 = co_await pending.wait(); co_return awaitedResult8; }
+      if (provider::selection::isProviderEnabled("lithos", selection)) { if (auto denial = co_await meteredDenial(dispatch, "lithos", requested)) co_return std::move(*denial); auto task = provider::lithos_handlers::handleLithosResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult8 = co_await pending.wait(); co_return awaitedResult8; }
     }
     if (!requested.empty() && provider::cerebras::cerebrasUpstreamModelFor(requested)) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
-      if (provider::selection::isProviderEnabled("cerebras", selection)) { auto task = provider::cerebras_responses::handleCerebrasResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult9 = co_await pending.wait(); co_return awaitedResult9; }
+      if (provider::selection::isProviderEnabled("cerebras", selection)) { if (auto denial = co_await meteredDenial(dispatch, "cerebras", requested)) co_return std::move(*denial); auto task = provider::cerebras_responses::handleCerebrasResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult9 = co_await pending.wait(); co_return awaitedResult9; }
     }
     if (!requested.empty()) {
       const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
       if (provider::selection::isProviderEnabled("openrouter", selection)) {
         auto resolveTask = provider::openrouter::resolveOpenRouterUpstreamModel(requested); rt::Promise<std::optional<std::string>> resolvePending(std::move(resolveTask)); const auto model = co_await resolvePending.wait();
-        if (model && !model->empty()) { auto task = provider::openrouter_handlers::handleOpenRouterResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult10 = co_await pending.wait(); co_return awaitedResult10; }
+        if (model && !model->empty()) { if (auto denial = co_await meteredDenial(dispatch, "openrouter", requested)) co_return std::move(*denial); auto task = provider::openrouter_handlers::handleOpenRouterResponses(req, rawRecord, requested, dispatch); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult10 = co_await pending.wait(); co_return awaitedResult10; }
       }
     }
     const ResponsesTailOptions options;
