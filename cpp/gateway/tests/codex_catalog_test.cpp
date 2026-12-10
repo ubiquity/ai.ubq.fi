@@ -31,6 +31,7 @@
 #include "uos/models/codex_models_whitelist.hpp"
 #include "tests/helpers/codex_diff_kv.hpp"
 #include "uos/catalog/index.hpp"
+#include "uos/catalog/models.hpp"
 #include "uos/models/catalog.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
