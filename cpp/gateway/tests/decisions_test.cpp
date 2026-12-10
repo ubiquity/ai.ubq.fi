@@ -653,15 +653,20 @@ namespace {
     } catch (...) { failure = std::current_exception(); }
     if (failure) outcome = json::object{{"thrown", true}, {"identityMatches", failure == sentinel}};
     co_await rt::sleep(1); const auto view = co_await health::getOpenRouterProviderHealth(); const auto& expected = row.at("expected");
+    if (!rt::deepEqual(outcome, expected.at("outcome"))) rt::console::error("source-dispatch-diff", rt::jsonStringify(json::object{{"name", name}, {"field", "outcome"}, {"actual", outcome}, {"expected", expected.at("outcome")}}));
     EXPECT(rt::deepEqual(outcome, expected.at("outcome")));
     const json::object actualCounts{{"before", counts->before}, {"started", counts->started}, {"cancelled", counts->cancelled}, {"fetch", counts->fetch}};
+    if (!rt::deepEqual(actualCounts, expected.at("counts"))) rt::console::error("source-dispatch-diff", rt::jsonStringify(json::object{{"name", name}, {"field", "counts"}, {"actual", actualCounts}, {"expected", expected.at("counts")}}));
     EXPECT(rt::deepEqual(actualCounts, expected.at("counts")));
-    json::object observed{{"state", view.state}}; rt::objectSet(observed, "event", rt::orNull(view.last_event)); rt::objectSet(observed, "status", rt::orNull(view.last_status)); EXPECT(rt::deepEqual(observed, expected.at("health")));
+    json::object observed{{"state", view.state}}; rt::objectSet(observed, "event", rt::orNull(view.last_event)); rt::objectSet(observed, "status", rt::orNull(view.last_status));
+    if (!rt::deepEqual(observed, expected.at("health"))) rt::console::error("source-dispatch-diff", rt::jsonStringify(json::object{{"name", name}, {"field", "health"}, {"actual", observed}, {"expected", expected.at("health")}}));
+    EXPECT(rt::deepEqual(observed, expected.at("health")));
     json::object projection{{"completed", state->completed}, {"usageObserved", state->usageObserved}, {"usageTelemetryStatus", state->usageTelemetryStatus},
       {"attempted", json::value_from(state->attemptedProviders)}, {"dispatched", state->firstProviderDispatchMs.has_value()}, {"headers", state->firstProviderHeadersMs.has_value()}};
     rt::objectSet(projection, "provider", rt::orNull(state->provider)); rt::objectSet(projection, "model", rt::orNull(state->model));
     rt::objectSet(projection, "input", rt::orNull(state->inputTokens)); rt::objectSet(projection, "cached", rt::orNull(state->cachedInputTokens));
     rt::objectSet(projection, "output", rt::orNull(state->outputTokens)); rt::objectSet(projection, "total", rt::orNull(state->totalTokens));
+    if (!rt::deepEqual(projection, expected.at("telemetry"))) rt::console::error("source-dispatch-diff", rt::jsonStringify(json::object{{"name", name}, {"field", "telemetry"}, {"actual", projection}, {"expected", expected.at("telemetry")}}));
     EXPECT(rt::deepEqual(projection, expected.at("telemetry")));
   }
 }
@@ -1053,7 +1058,7 @@ ASYNC_TEST("Liquid monthly cap defaults to two dollars and is checked before dis
   deps.liquidApiKey = [] { return std::optional<std::string>("liquid-test-key"); };
   int calls = 0; deps.liquidFetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++calls; return rt::Response::json(liquidPayload()); });
   const auto key = liquid::liquidMonthlySpendKey(rt::dateNow());
-  scope.store->seed(uos::tests::helpers::counting_kv::encodeKey(key), rt::KvValue(rt::KvU64(2'000'000)));
+  scope.store->seed(key, rt::KvValue(rt::KvU64(2'000'000)));
   const auto blocked = co_await decisions::handleDecisions(request(liquidBody()), nullptr, deps);
   EXPECT_EQ(blocked.status(), 402); EXPECT_EQ(calls, 0);
   const auto payload = co_await blocked.json();
