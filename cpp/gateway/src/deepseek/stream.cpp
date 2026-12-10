@@ -1,6 +1,7 @@
 #include "uos/deepseek/stream.hpp"
 
 #include "uos/deepseek/index.hpp"
+#include "uos/abortable_stream_read.hpp"
 #include "uos/inference_deadline.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/json.hpp"
@@ -120,37 +121,6 @@ namespace uos::deepseek::stream {
       std::int64_t length = 0;
     };
 
-    // `signal.reason instanceof Error ? signal.reason : new DOMException("The stream was aborted.", "AbortError")`
-    rt::Reason streamAbortReason(const rt::AbortSignal& signal) {
-      return rt::isError(signal.reason()) ? signal.reason() : rt::makeReason(rt::DOMException("The stream was aborted.", "AbortError"));
-    }
-
-    /** Races one upstream read against the composed cancellation/deadline signal. */
-    rt::Task<ReadResult> raceReaderRead(rt::ReadableStreamDefaultReader<rt::ByteChunk> reader, rt::AbortSignal signal) {
-      rt::EventListener onAbort = [] {};
-      const rt::Promise<ReadResult> aborted = rt::newPromise<ReadResult>([&onAbort, &signal](const rt::Resolve<ReadResult>&, const rt::Reject& reject) {
-        // The listener lives in the signal, so it reaches the signal weakly.
-        const std::weak_ptr<rt::detail::AbortSignalState> weakSignal = signal.state();
-        onAbort = rt::EventListener([reject, weakSignal] {
-          if (const std::shared_ptr<rt::detail::AbortSignalState> state = weakSignal.lock()) reject(streamAbortReason(rt::AbortSignal(state)));
-        });
-        signal.addEventListener("abort", onAbort, {.once = true});
-        if (signal.aborted()) onAbort();
-      });
-      std::optional<ReadResult> result;
-      rt::Reason failure;
-      try {
-        std::vector<rt::Promise<ReadResult>> racers{reader.readPromise(), aborted};
-        const rt::Promise<ReadResult> race = rt::race(std::move(racers));
-        result = co_await race.wait();
-      } catch (...) {
-        failure = std::current_exception();
-      }
-      signal.removeEventListener("abort", onAbort);
-      if (failure) std::rethrow_exception(failure);
-      co_return std::move(*result);
-    }
-
     /**
      * Owns one upstream SSE read loop: the reader lock, the first-event and
      * inactivity watchdogs, and the frame queue. Kept outside the generator so
@@ -215,7 +185,7 @@ namespace uos::deepseek::stream {
             co_return frame;
           }
           if (session->eof) co_return std::nullopt;
-          const rt::Promise<ReadResult> reading(raceReaderRead(session->reader, session->signal));
+          const rt::Promise<ReadResult> reading(readStreamWithAbort(session->reader, session->signal));
           ReadResult result = co_await reading.wait();
           session->eof = result.done;
           session->frames.push(result.done ? nullptr : &*result.value);

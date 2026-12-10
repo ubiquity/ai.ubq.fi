@@ -153,6 +153,7 @@ namespace uos::systemone::handlers {
         };
         hooks.onDispatch = [context] { telemetry::recordFirstProviderDispatch(context.get()); };
         hooks.onHeaders = [context] { telemetry::recordFirstProviderHeaders(context.get()); };
+        hooks.sentinelUpstreamRecorder = context->sentinelUpstreamRecorder;
         input.hooks = hooks;
         rt::Promise<json::object> fetching(router::fetchOpenRouterSystemOne(input));
         payload = co_await fetching.wait();

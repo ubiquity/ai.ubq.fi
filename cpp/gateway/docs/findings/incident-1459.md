@@ -48,6 +48,12 @@ KV, environment, or credential reads. Constraints are optional; omitting them
 searches the complete v1 classification domain. No match exits 1 rather than
 guessing a provider or failure cause; invalid inputs exit 2.
 
+Unfiltered invocations retain the shared diagnostic's bare classification output
+(or canonical compact JSON with `--compact`). Constraints emit a
+`{"fingerprint": ..., "matches": [...]}` report. Use `--matches` without constraints
+to request that report for a complete-domain search; `--compact` also works with
+match reports.
+
 ```sh
 python3 -B cpp/gateway/tools/incident-fingerprint.py \
   feaa702a90e74f863885b3fbd42794e0c2749ec60e942171eab11e6d07aaecb1 \

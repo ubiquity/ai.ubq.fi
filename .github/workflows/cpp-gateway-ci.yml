@@ -302,9 +302,39 @@ jobs:
           if-no-files-found: warn
           retention-days: 14
 
+  sentinel-replay:
+    name: Sentinel replay consumer
+    runs-on: ubuntu-26.04-arm
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y -qq cmake ninja-build mold ccache pkg-config libboost-json-dev libboost-container-dev \
+            libssl-dev zlib1g-dev libicu-dev libbrotli-dev libzstd-dev libsqlite3-dev
+      - name: Link the native Boost archives expected by the portable profile
+        run: |
+          for library in boost_json boost_container; do
+            source=$(find /usr/lib -name "lib${library}.a" -print -quit)
+            test -n "$source"
+            if [[ ! -e "/usr/lib/lib${library}.a" ]]; then sudo ln -s "$source" "/usr/lib/lib${library}.a"; fi
+          done
+      - name: Build and self-test the fixed consumer
+        run: bash cpp/gateway/tools/sentinel-replay-build.sh "$RUNNER_TEMP/sentinel-replay"
+      - name: Upload the self-tested consumer
+        uses: actions/upload-artifact@v4
+        with:
+          name: sentinel-replay-consumer
+          path: ${{ runner.temp }}/sentinel-replay
+          if-no-files-found: error
+          retention-days: 7
+
   result:
     name: Gateway CI result
-    needs: [changes, suite, fuzz]
+    needs: [changes, suite, fuzz, sentinel-replay]
     if: always() && (contains(needs.*.result, 'failure') || contains(needs.*.result, 'cancelled'))
     runs-on: ubuntu-latest
     timeout-minutes: 5

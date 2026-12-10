@@ -651,6 +651,40 @@ ASYNC_TEST("Anthropic Responses JSON privately preserves signed assistant blocks
   EXPECT(!restoreAnthropicReplay(output, {.scope = scope, .provider = "metered", .model = model}));
 }
 
+ASYNC_TEST("empty native argument deltas publish a replayable no-argument tool call") {
+  const CredentialIsolation isolation;
+  const std::string scope = "principal_" + rt::crypto::randomUUID();
+  const JsonRecord nativeTool = obj(R"({"type":"tool_use","id":"toolu_empty","name":"list_agents","input":{}})");
+  const std::vector<JsonRecord> native{
+    start(),
+    JsonRecord{{"type", "content_block_start"}, {"index", 0}, {"content_block", nativeTool}},
+    obj(R"({"type":"content_block_delta","index":0,"delta":{"type":"input_json_delta","partial_json":""}})"),
+    obj(R"({"type":"content_block_stop","index":0})"),
+    obj(R"({"type":"message_delta","delta":{"stop_reason":"tool_use"},"usage":{"output_tokens":4}})"),
+    obj(R"({"type":"message_stop"})"),
+  };
+  AnthropicResponsesOptions options = modelOnly();
+  options.provider = "claude_code";
+  options.reasoningReplayScope = scope;
+  const auto events = co_await collectNormalized(streamResponse(native), std::move(options));
+  std::string arguments;
+  bool done = false;
+  bool itemDone = false;
+  for (const auto& event : events) {
+    const auto type = stringAt(event, "type");
+    if (type == "response.function_call_arguments.delta") arguments += stringAt(event, "delta").value();
+    if (type == "response.function_call_arguments.done") done = stringAt(event, "arguments") == "{}";
+    if (type == "response.output_item.done") itemDone = stringAt(at(event, "item"), "arguments") == "{}";
+  }
+  EXPECT_EQ(arguments, "{}");
+  EXPECT(done);
+  EXPECT(itemDone);
+  const auto& output = rt::get(terminalResponse(events), "output")->as_array();
+  ASSERT_EQ(output.size(), 1u);
+  EXPECT_EQ(stringAt(output[0], "arguments"), std::optional<std::string>("{}"));
+  EXPECT(restoresBlocks(output, scope, "claude_code", json::array{nativeTool}));
+}
+
 ASYNC_TEST("Anthropic Responses SSE privately reconstructs fragmented thinking signatures and tool arguments") {
   const CredentialIsolation isolation;
   const std::string scope = "principal_" + rt::crypto::randomUUID();

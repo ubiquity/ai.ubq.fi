@@ -39,7 +39,7 @@ class IncidentFingerprintTest(unittest.TestCase):
         endpoints = re.search(r"INDEX_ENDPOINTS\{([^}]+)\}", source).group(1)
         terminals = re.search(r"SENTINEL_INCIDENT_TERMINAL_CATEGORIES\{([^}]+)\}", header).group(1)
         self.assertEqual(tuple(re.findall(r'"([^"]+)"', endpoints)) + ("other",), DECODER.ENDPOINTS)
-        self.assertEqual(tuple(re.findall(r'"([^"]+)"', terminals)), DECODER.TERMINALS)
+        self.assertEqual(tuple(re.findall(r'"([^"]+)"', terminals)), DECODER.TERMINAL_CATEGORIES)
         function = source.split("std::string sentinelIncidentClassification(", 1)[1]
         function = function.split("return ", 1)[0]
         self.assertEqual(re.findall(r'classification\["([^"]+)"\]', function), list(CLASSIFICATION))
@@ -70,6 +70,36 @@ class IncidentFingerprintTest(unittest.TestCase):
             json.loads(output.getvalue()),
             {"fingerprint": FINGERPRINT, "matches": [CLASSIFICATION]},
         )
+
+    def test_cli_unfiltered_preserves_shared_output(self):
+        for flags in ([], ["--compact"]):
+            with self.subTest(flags=flags):
+                output = io.StringIO()
+                with contextlib.redirect_stdout(output):
+                    result = DECODER.main([FINGERPRINT, *flags])
+                self.assertEqual(result, 0)
+                self.assertEqual(json.loads(output.getvalue()), CLASSIFICATION)
+                if flags:
+                    canonical = json.dumps(CLASSIFICATION, separators=(",", ":"))
+                    self.assertEqual(output.getvalue(), canonical + "\n")
+
+    def test_cli_matches_mode_can_search_the_full_domain(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = DECODER.main([FINGERPRINT, "--matches"])
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {"fingerprint": FINGERPRINT, "matches": [CLASSIFICATION]},
+        )
+
+    def test_cli_compact_mode_keeps_constrained_matches(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = DECODER.main([FINGERPRINT, "--method", "POST", "--compact"])
+        self.assertEqual(result, 0)
+        expected = {"fingerprint": FINGERPRINT, "matches": [CLASSIFICATION]}
+        self.assertEqual(output.getvalue(), json.dumps(expected, separators=(",", ":")) + "\n")
 
     def test_no_match_fails_explicitly(self):
         output, errors = io.StringIO(), io.StringIO()
