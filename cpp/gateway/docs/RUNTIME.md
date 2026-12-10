@@ -157,6 +157,7 @@ the process flags and the environment read by the native build and test tooling.
 | `UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER` | Unset | Exact value `1` serves Codex with the local KV auth pool, disables credential refresh, admin writes to the auth pool, the Codex app-server connection and Antigravity. |
 | `UOS_GATEWAY_UPSTREAM_AUTH_LEADER_STATE` | Unset | Canonical absolute path to a separate same-host leader state root. Requires `UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER=1`. The follower can adopt validated Codex logins from the live leader database. [Read access and health fields](#live-codex-login-for-followers) |
 | `UOS_GATEWAY_ENABLE_ANTIGRAVITY` | Retired | No effect. Gemini availability follows the KV subscription pool; this former opt-in is ignored. |
+| `UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP` | `2` | Hard monthly cap in USD for the pinned Liquid Decisions model. `0` disables Liquid dispatch; invalid or absent values use `2`. |
 | `UOS_GATEWAY_ACTIVE_BUILD` | Set by `build.py` (compiler wrapper falls back to its working directory) | Locates the active profile owner and generated test registry. |
 | `UOS_GATEWAY_BUILD_DIR` | Set by the native build owner | Selects the CMake presets' build directory. |
 | `UOS_GATEWAY_BUILD_EVIDENCE` | Required and set by the build owner | Locates native build receipts and instruction snapshots. CMake refuses direct configuration without it. |
@@ -174,7 +175,7 @@ the process flags and the environment read by the native build and test tooling.
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runtime and identity             | `DENO_DEPLOY`, `DENO_DEPLOYMENT_ID`, `DENO_REGION`, `DENO_TIMELINE`, `DENO_DEPLOY_BUILD_ID`, `DENO_DEPLOY_APP_SLUG`, `DENO_DEPLOY_ORG_SLUG`                                                                                                                           |
 | Gateway and native authority     | `UOS_AI_TOKEN`, `DENO_DEPLOY_TOKEN`, `CODEX_AUTH_JSON_B64`, `CODEX_HOME`, `HOME`, `UOS_AI_KERNEL_PUBLIC_KEY`                                                                                                                                                          |
-| Provider credentials and scope   | `DEEPSEEK_API_KEY`, `SURPLUS_API_KEY`, `METERED_API_KEY`, `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`, `LITHOSAI_API_KEY`, `VOYAGEAI_API_KEY`, `CLAUDE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_WORKSPACE_ID`, `CLAUDE_CODE_ALLOWED_KEY_IDS` |
+| Provider credentials and scope   | `DEEPSEEK_API_KEY`, `SURPLUS_API_KEY`, `METERED_API_KEY`, `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `UOS_GATEWAY_LIQUID_API_KEY`, `CEREBRAS_API_KEY`, `LITHOSAI_API_KEY`, `VOYAGEAI_API_KEY`, `CLAUDE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_WORKSPACE_ID`, `CLAUDE_CODE_ALLOWED_KEY_IDS` |
 | Capture, TLS and process helpers | `SENTINEL_REPLAY_KEY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `PATH`, `TMPDIR`, `TMP`, `TEMP`; startup supplies the existing SQLite-library variable `SQLITE_TMPDIR`                                                                 |
 
 OpenSSL also reads its standard trust-store environment. The native TLS adapter retains its existing environment
@@ -192,6 +193,14 @@ Pinned SQLite 3.54.0 uses `mode=ro` for the main file. Its Unix VFS normally tri
 A clean checkpointed database can be read after the leader closes and removes both sidecars. While a WAL exists, the follower needs a readable WAL and an initialized, readable shared-memory index. A missing or unreadable sidecar, a stale index left by an interrupted writer, or a leader requiring exclusive WAL access can prevent a safe read. The follower keeps its last saved login, and a later inference request can try again. A login still within its JWT lifetime can serve during the renewal margin unless Codex rejects it.
 
 On a configured follower, `GET /health` adds `upstream_auth.leader_state`, `leader_last_success_age_ms` and `leader_last_read_outcome`. The age measures time since the last completed `ok` or `unchanged` check and is `null` before the first success. `ok` means the follower saved a validated replacement. `unchanged` means the checked pool offered no newer matching credential. Other outcomes are `busy`, `unreadable` and `invalid`. The existing `earliest_access_token_expires_in_ms` is the time to the earliest known local expiry, `0` for an expired token or `null` when expiry is unavailable. [Same-host setup and cutover](CUTOVER.md#running-side-by-side-on-one-host)
+
+### Liquid Decisions
+
+When `UOS_GATEWAY_LIQUID_API_KEY` is set, `POST /v1/decisions` serves the pinned `~liquid/d1-ultra-latest` alias directly from Liquid's native TypeSafe System One endpoint at `https://api.liquid.ai/decisions/v1/systemone`. The gateway maps `~liquid/d1-ultra-latest`, `liquid/d1.3-ultra`, `liquid/d1.3-ultra-20261130` and `d1.3-ultra` to Liquid's exact `d1.3-ultra` model. No other decision model, route, provider selection id or synthetic waterfall can read the key. With the key absent the existing OpenRouter Decisions behavior is unchanged; with it present the pinned model never falls back to OpenRouter.
+
+The native Liquid request drops OpenRouter-only metadata (`provider`, `session_id`, `trace`, `user`) and forwards only `model`, `state` and `questions`. State-contained image parts remain valid. The adapter has a 20-second total deadline, retries one 5xx response, and returns the upstream `answers` and `usage.cost` unchanged under `x-uos-upstream: liquid`.
+
+`UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP` is checked before dispatch against the gateway's monthly `provider_liquid` micro-USD KV accounting. A successful response's `usage.cost` is settled after completion. A reached cap returns 402 `liquid_monthly_cap_reached`; unavailable or malformed accounting fails closed with 503 `liquid_usage_unavailable`. Successful decisions emit the non-prompt journal event `decisions_provider` with `provider=liquid`.
 
 ### Gemini subscription
 

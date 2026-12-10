@@ -1,5 +1,15 @@
 # Gateway decisions
 
+## 2026-12-10 — Liquid Decisions is a single key-scoped direct provider
+
+Owner direction: "im gonna just set up liquid ai api so that its only possible to use decision model. set that up the infra". The owner later pinned the model to Liquid's best available decision model, `d1.3-ultra`.
+
+`POST /v1/decisions` now dispatches directly to Liquid's native TypeSafe System One endpoint at `https://api.liquid.ai/decisions/v1/systemone` when `UOS_GATEWAY_LIQUID_API_KEY` is configured. The gateway maps `~liquid/d1-ultra-latest`, `liquid/d1.3-ultra`, `liquid/d1.3-ultra-20261130`, and `d1.3-ultra` to Liquid's exact `d1.3-ultra` model. No other model id is accepted while the key is present, and no failure falls back to OpenRouter. With the key absent, the existing OpenRouter Decisions behavior is unchanged.
+
+The key is read only by the decisions handler and the Liquid provider. Liquid is not a selectable provider, not a catalog provider, and not reachable through Responses, Chat Completions, System One, or the synthetic DeepSeek waterfall. The Liquid request carries only `model`, `state`, and `questions`; OpenRouter-only metadata is deliberately discarded. The adapter uses a 20-second total deadline and retries one 5xx response. It emits `x-uos-upstream: liquid` and a non-prompt `decisions_provider` journal event.
+
+`UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP` defaults to `$2` and is enforced before dispatch from the gateway's monthly `provider_liquid` micro-USD KV accounting. A reached cap returns 402 `liquid_monthly_cap_reached`; unavailable accounting fails closed with 503 `liquid_usage_unavailable`. A successful response settles `usage.cost` after completion. A single authorized direct Liquid API check returned HTTP 200 with `model: d1.3-ultra`, a typed `repair_action` choice, and `usage.cost: 0.000010962`; no deployment or restart was performed.
+
 ## 2026-12-07 — Gemini subscription is normal gateway behaviour
 
 The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.

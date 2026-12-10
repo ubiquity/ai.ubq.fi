@@ -1,5 +1,13 @@
 {
   "modules": {
+    "cpp/gateway/src/provider/liquid.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/provider/liquid.hpp",
+      "impl": "cpp/gateway/src/provider/liquid.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/decisions_test.cpp"]
+    },
     "cpp/gateway/src/subscription/codex.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/subscription/codex.hpp",
@@ -5763,8 +5771,8 @@
   },
   "summary": {
     "loc": 112949,
-    "modules": 331,
+    "modules": 332,
     "ported_loc": 112949,
-    "ported_modules": 331
+    "ported_modules": 332
   }
 }
