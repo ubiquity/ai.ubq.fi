@@ -123,8 +123,7 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
   const std::string accessKeyId = usageContext && usageContext->keyId ? *usageContext->keyId : std::string();
   std::vector<wf::DeepSeekWaterfallProvider> allowedPlan;
   for (const auto& provider : plan) {
-    auto authorizeTask = provider::metered_access::authorize(accessKeyId, provider, modelFor(aliases.models, provider));
-    auto decision = co_await authorizeTask.wait();
+    auto decision = co_await provider::metered_access::authorize(accessKeyId, provider, modelFor(aliases.models, provider));
     if (decision.ok) allowedPlan.push_back(provider);
   }
   if (allowedPlan.empty()) co_return provider::metered_access::notAllowedResponse(plan.front(), modelFor(aliases.models, plan.front()));

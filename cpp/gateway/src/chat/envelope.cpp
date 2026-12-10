@@ -41,8 +41,7 @@ namespace {
   namespace sel = provider::selection;
   rt::Task<std::optional<rt::Response>> meteredDenial(const tel::UsageContext* context, std::string_view providerName, std::string_view model) {
     const std::string keyId = context && context->keyId ? *context->keyId : std::string();
-    auto task = provider::metered_access::authorize(keyId, providerName, model);
-    auto decision = co_await task.wait();
+    auto decision = co_await provider::metered_access::authorize(keyId, providerName, model);
     if (!decision.ok) co_return std::optional<rt::Response>(std::move(decision.response));
     co_return std::nullopt;
   }

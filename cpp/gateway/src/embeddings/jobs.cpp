@@ -471,8 +471,7 @@ namespace uos::embeddings::jobs {
     const auto missingBefore = co_await jsAwait(state.computeMissing());
     if (missingBefore.empty()) { auto response = co_await jsAwait(state.succeedJob()); co_return response; }
     const std::string accessKeyId = params.usageContext && params.usageContext->keyId ? *params.usageContext->keyId : std::string();
-    auto accessTask = provider::metered_access::authorize(accessKeyId, "voyage", params.job.model);
-    auto access = co_await accessTask.wait();
+    auto access = co_await provider::metered_access::authorize(accessKeyId, "voyage", params.job.model);
     if (!access.ok) co_return std::move(access.response);
     auto loadTask = state.loadInputItems(missingBefore);
     const auto loaded = co_await jsAwait(std::move(loadTask));

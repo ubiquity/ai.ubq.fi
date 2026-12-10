@@ -371,8 +371,7 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
   const auto selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask();
   const std::string accessKeyId = options.usageContext && options.usageContext->keyId ? *options.usageContext->keyId : std::string();
   if (request_policy::isTemporaryFreeSurplusModel(options.model) && provider::selection::isProviderEnabled("surplus", selection)) {
-    auto freeAccessTask = provider::metered_access::authorize(accessKeyId, "surplus", options.model);
-    auto freeAccess = co_await freeAccessTask.wait();
+    auto freeAccess = co_await provider::metered_access::authorize(accessKeyId, "surplus", options.model);
     if (freeAccess.ok) {
       health::TemporaryFreeSurplusRoutedResponsesOptions freeOptions{.model = options.model, .usageContext = options.usageContext, .signal = options.signal};
       auto task = health::fetchTemporaryFreeSurplusRoutedResponses(body, freeOptions); auto awaitedResult2 = co_await std::move(task); co_return awaitedResult2;
@@ -387,12 +386,11 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
   const std::string firstPaidProvider = paidProvidersConfigured ? catalogs.routing.paidProviders.front() : std::string("metered");
   std::vector<std::string> allowedPaidProviders;
   for (const auto& paidProvider : catalogs.routing.paidProviders) {
-    auto accessTask = provider::metered_access::authorize(accessKeyId, paidProvider, options.model);
-    auto access = co_await accessTask.wait();
+    auto access = co_await provider::metered_access::authorize(accessKeyId, paidProvider, options.model);
     if (access.ok) allowedPaidProviders.push_back(paidProvider);
   }
   catalogs.routing.paidProviders = std::move(allowedPaidProviders);
-  if (paidProvidersConfigured && catalogs.routing.paidProviders.empty() && !catalogs.codexModelKnown) {
+  if (paidProvidersConfigured && catalogs.routing.paidProviders.empty() && (!catalogs.codexModelKnown || !catalogs.routing.codexEnabled)) {
     co_return Routed{.response = provider::metered_access::notAllowedResponse(firstPaidProvider, options.model), .provider = "gateway",
                      .paidFallback = std::nullopt, .gatewayResponse = true, .fallbackReason = "dynamic_paid_model"};
   }

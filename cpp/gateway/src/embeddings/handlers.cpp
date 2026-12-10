@@ -380,8 +380,7 @@ namespace uos::embeddings::handlers {
       co_await jsAwait(state.loadCachedVectorsAndMissing());
       if (!state.missing.empty()) {
         const std::string accessKeyId = context && context->keyId ? *context->keyId : std::string();
-        auto accessTask = provider::metered_access::authorize(accessKeyId, "voyage", state.parsed.model);
-        auto access = co_await accessTask.wait();
+        auto access = co_await provider::metered_access::authorize(accessKeyId, "voyage", state.parsed.model);
         if (!access.ok) co_return std::move(access.response);
         const auto failure = co_await jsAwait(state.fillMissingVectors());
         if (failure) co_return *failure;

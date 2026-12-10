@@ -130,8 +130,7 @@ namespace uos::systemone::handlers {
       if (const auto* failure = std::get_if<rt::Response>(&parsed)) co_return *failure;
       const auto request = std::get<SystemOneRequest>(parsed);
       const std::string accessKeyId = usageContext && usageContext->keyId ? *usageContext->keyId : std::string();
-      auto accessTask = provider::metered_access::authorize(accessKeyId, "openrouter", request.model);
-      auto access = co_await accessTask.wait();
+      auto access = co_await provider::metered_access::authorize(accessKeyId, "openrouter", request.model);
       if (!access.ok) co_return std::move(access.response);
       rt::Promise<std::optional<provider::selection::ProviderSelection>> loading(provider::selection::loadProviderSelectionCached());
       const auto selected = co_await loading.wait();
