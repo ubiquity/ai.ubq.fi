@@ -30,9 +30,14 @@ namespace uos::provider::venice {
     double updatedAtMs;
   };
 
+  struct FetchTextModelsOptions {
+    bool force = false;
+  };
+
   std::optional<std::string> readApiKey();
   bool configured();
   bool isVeniceModel(std::string_view model);
-  rt::Task<std::shared_ptr<const ModelsSnapshot>> fetchTextModels();
+  rt::Task<std::shared_ptr<const ModelsSnapshot>> fetchTextModels(FetchTextModelsOptions options = {});
   std::shared_ptr<const ModelsSnapshot> cachedTextModels();
+  void resetTextModelsCacheForTest();
 }

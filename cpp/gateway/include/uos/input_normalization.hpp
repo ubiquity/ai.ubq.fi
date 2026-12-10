@@ -36,6 +36,8 @@ namespace uos::input_normalization {
   json::array withConfiguredLithosModels(const json::array& models, bool enabled);
   json::array withConfiguredDeepSeekWaterfallModels(const json::array& models, bool enabled);
   json::array withConfiguredDeepSeekWaterfallCapabilities(const json::array& data, bool enabled);
+  json::array withConfiguredOrchestratorModels(const json::array& models, bool enabled);
+  json::array withConfiguredOrchestratorCapabilities(const json::array& data, bool enabled);
   inline constexpr std::string_view OPENROUTER_SERVED_MODEL_ID = "typesafe/jev-latest";
   json::array configuredOpenRouterModels();
   json::array configuredOpenRouterModelCapabilities();

@@ -72,6 +72,14 @@
       "ported": true,
       "tests": ["tests/gemini_subscription_test.cpp"]
     },
+    "cpp/gateway/src/provider/metered_access.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/provider/metered_access.hpp",
+      "impl": "cpp/gateway/src/provider/metered_access.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/metered_access_test.cpp"]
+    },
     "cpp/gateway/src/provider/venice.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/provider/venice.hpp",
@@ -5767,12 +5775,20 @@
       "loc": 0,
       "ported": true,
       "tests": ["tests/admin_subscriptions_test.cpp"]
+    },
+    "cpp/gateway/src/admin/metered_access.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/admin/metered_access.hpp",
+      "impl": "cpp/gateway/src/admin/metered_access.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/metered_access_test.cpp"]
     }
   },
   "summary": {
     "loc": 112949,
-    "modules": 332,
+    "modules": 334,
     "ported_loc": 112949,
-    "ported_modules": 332
+    "ported_modules": 334
   }
 }

@@ -157,6 +157,7 @@ the process flags and the environment read by the native build and test tooling.
 | `UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER` | Unset | Exact value `1` serves Codex with the local KV auth pool, disables credential refresh, admin writes to the auth pool, the Codex app-server connection and Antigravity. |
 | `UOS_GATEWAY_UPSTREAM_AUTH_LEADER_STATE` | Unset | Canonical absolute path to a separate same-host leader state root. Requires `UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER=1`. The follower can adopt validated Codex logins from the live leader database. [Read access and health fields](#live-codex-login-for-followers) |
 | `UOS_GATEWAY_ENABLE_ANTIGRAVITY` | Retired | No effect. Gemini availability follows the KV subscription pool; this former opt-in is ignored. |
+| `UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY` | Unset | Optional key for the gateway-owned `ubiquity/orchestrator` ranking. It is sent only to `artificialanalysis.ai`; the gateway caches the last good ranking in KV and falls back to a built-in candidate order when unset or unavailable. |
 | `UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP` | `2` | Hard monthly cap in USD for the pinned Liquid Decisions model. `0` disables Liquid dispatch; invalid or absent values use `2`. |
 | `UOS_GATEWAY_ACTIVE_BUILD` | Set by `build.py` (compiler wrapper falls back to its working directory) | Locates the active profile owner and generated test registry. |
 | `UOS_GATEWAY_BUILD_DIR` | Set by the native build owner | Selects the CMake presets' build directory. |
@@ -175,7 +176,7 @@ the process flags and the environment read by the native build and test tooling.
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runtime and identity             | `DENO_DEPLOY`, `DENO_DEPLOYMENT_ID`, `DENO_REGION`, `DENO_TIMELINE`, `DENO_DEPLOY_BUILD_ID`, `DENO_DEPLOY_APP_SLUG`, `DENO_DEPLOY_ORG_SLUG`                                                                                                                           |
 | Gateway and native authority     | `UOS_AI_TOKEN`, `DENO_DEPLOY_TOKEN`, `CODEX_AUTH_JSON_B64`, `CODEX_HOME`, `HOME`, `UOS_AI_KERNEL_PUBLIC_KEY`                                                                                                                                                          |
-| Provider credentials and scope   | `DEEPSEEK_API_KEY`, `SURPLUS_API_KEY`, `METERED_API_KEY`, `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `UOS_GATEWAY_LIQUID_API_KEY`, `CEREBRAS_API_KEY`, `LITHOSAI_API_KEY`, `VOYAGEAI_API_KEY`, `CLAUDE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_WORKSPACE_ID`, `CLAUDE_CODE_ALLOWED_KEY_IDS` |
+| Provider credentials and scope   | `DEEPSEEK_API_KEY`, `SURPLUS_API_KEY`, `METERED_API_KEY`, `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`, `LITHOSAI_API_KEY`, `VOYAGEAI_API_KEY`, `CLAUDE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_WORKSPACE_ID`, `CLAUDE_CODE_ALLOWED_KEY_IDS`, `UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY`, `UOS_GATEWAY_LIQUID_API_KEY` |
 | Capture, TLS and process helpers | `SENTINEL_REPLAY_KEY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `PATH`, `TMPDIR`, `TMP`, `TEMP`; startup supplies the existing SQLite-library variable `SQLITE_TMPDIR`                                                                 |
 
 OpenSSL also reads its standard trust-store environment. The native TLS adapter retains its existing environment
@@ -193,6 +194,25 @@ Pinned SQLite 3.54.0 uses `mode=ro` for the main file. Its Unix VFS normally tri
 A clean checkpointed database can be read after the leader closes and removes both sidecars. While a WAL exists, the follower needs a readable WAL and an initialized, readable shared-memory index. A missing or unreadable sidecar, a stale index left by an interrupted writer, or a leader requiring exclusive WAL access can prevent a safe read. The follower keeps its last saved login, and a later inference request can try again. A login still within its JWT lifetime can serve during the renewal margin unless Codex rejects it.
 
 On a configured follower, `GET /health` adds `upstream_auth.leader_state`, `leader_last_success_age_ms` and `leader_last_read_outcome`. The age measures time since the last completed `ok` or `unchanged` check and is `null` before the first success. `ok` means the follower saved a validated replacement. `unchanged` means the checked pool offered no newer matching credential. Other outcomes are `busy`, `unreadable` and `invalid`. The existing `earliest_access_token_expires_in_ms` is the time to the earliest known local expiry, `0` for an expired token or `null` when expiry is unavailable. [Same-host setup and cutover](CUTOVER.md#running-side-by-side-on-one-host)
+
+### Metered provider access
+
+Metered upstreams are denied by default for every API key. The metered set is `openrouter`, `venice`, `deepseek`, `lithos`, `cerebras`, `surplus`, `metered` (OpenLux; `openlux` normalizes to it), `liquid` and the paid `voyage` embeddings provider. A denied dispatch returns HTTP 403 with error code `metered_route_not_allowed` before any provider transport. The synthetic `ubiquity/deepseek-flash` waterfall filters each hop, so an allowlist cannot fall through to an unapproved hop.
+
+Administer the policy with the existing administrator token:
+
+```sh
+curl -H "Authorization: Bearer $DENO_DEPLOY_TOKEN" http://127.0.0.1:7999/admin/metered-access
+curl -X POST -H "Authorization: Bearer $DENO_DEPLOY_TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:7999/admin/metered-access \
+  -d '{"key_id":"<api-key-id>","allowlist":[{"provider":"openrouter","model":"google/gemini-neo"}],"monthly_limit_usd":5}'
+curl -X DELETE -H "Authorization: Bearer $DENO_DEPLOY_TOKEN" \
+  "http://127.0.0.1:7999/admin/metered-access?key_id=<api-key-id>"
+```
+
+`allowlist` accepts only exact `(provider, model)` pairs. It is stored at `uos_ai/metered_access/v1/<key_id>` and is cached for five seconds. The optional `monthly_limit_usd` is a non-negative number or `null`; before dispatch the gateway compares it with the key's settled `paid_fallback_spent_microcredits + paid_fallback_reserved_microcredits` and returns HTTP 403 `metered_monthly_cap_exceeded` when exhausted. That accounting covers gateway-settled metered and Surplus charges; the allowlist remains the primary control for direct providers that do not report a settled cost.
+
+The Codex, Claude Code and Gemini subscription providers are unaffected. The Codex model picker whitelist is a catalog filter only and is not an access control. There is no default allowlist: existing keys must be granted explicitly. The Liquid decisions route is a separate owner-approved exception owned by its own branch.
 
 ### Liquid Decisions
 
@@ -232,6 +252,16 @@ An existing roster account with `source: "cli-shared"` is adopted once when its 
 The adapter posts a native Gemini request to `https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse` with the CLI's user agent. Responses are SSE; text, `thoughtSignature` markers and native `functionCall` parts are read from the stream, and declared OpenAI tools become `functionDeclarations`. Replayed calls send the recorded signature, or `skip_thought_signature_validator` when a client did not preserve one. No child process runs. [Official CLI documentation](https://antigravity.google/docs/cli/) remains only background for the wire shape.
 
 Admin Analytics shows the measured subscription buckets from `v1internal:retrieveUserQuotaSummary` and exposes an explicit refresh. Quota also refreshes after each served turn.
+
+## Synthetic orchestrator
+
+`ubiquity/orchestrator` is one gateway-owned Codex, Claude Code and Gemini subscription route. It orders the six configured frontier candidates by the Artificial Analysis intelligence index, then uses the built-in order when no key or last-good ranking exists. The ranking is refreshed lazily at most once per 24 hours and cached at `["uos_ai","orchestrator_ranking","v1"]`; no timer or cron is installed. The key is read only from `UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY` in the approved launcher environment.
+
+Per-model availability state is stored at `["uos_ai","orchestrator_model_health","v1"]`. A `429` stores the upstream `retry-after` deadline, `auth` stores the provider account generation, `model_not_found` stores 24 hours, and transient upstream failures get a short bounded cooldown. Updates re-read the row and commit with a versionstamp check, with bounded retries. Before dispatch, Codex candidates are checked against the current account/catalog evidence, Claude candidates against the cached Claude model catalog, and Gemini against the subscription roster; a missing model id is skipped without an upstream request or a 24-hour cooldown. Conversation affinity is a process-local, mutex-protected seven-day, 4,096-entry pin keyed by `prompt_cache_key` or the Codex thread/session headers. A forced model switch strips `previous_response_id` and provider-specific reasoning input items.
+
+The synthetic catalog advertises the normal Codex efforts `low`, `medium`, `high`, `xhigh`, `max` and `ultra`, with `ultra` normalized to `max` and each candidate clamped to its own highest supported level (Claude `max`, Gemini `xhigh`, GPT `max`). `none` and `minimal` are accepted and clamped to `low`; an unknown effort is still rejected. The synthetic route disables the ordinary paid fallback for every candidate, including when the caller's context otherwise enables it.
+
+Fallback is allowed only before response headers, a first byte, or a semantic item is committed. The native early-SSE header commit is disabled for this synthetic id, and SSE responses are buffered through the ordinary pre-commit validator. The catalog advertises the minimum candidate context window and both Responses and Chat Completions, while keeping the conservative shell/function tool shape and omitting apply-patch, web-search and parallel-tool claims. This route is not deployed by this change; enabling `ubiquity` in provider selection is the rollback switch.
 
 ## Cutover requirements
 

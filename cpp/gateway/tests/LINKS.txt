@@ -30,10 +30,17 @@ src/paid_fallback/ledger_backfill.cpp: src/authority/native_paid.cpp
 src/paid_fallback/ledger_settlement.cpp: src/authority/native_paid.cpp
 src/subscription/gemini.cpp: src/subscription/types.cpp src/subscription/lease.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
 src/catalog/models.cpp: src/provider/venice.cpp
-src/chat/envelope.cpp: src/provider/venice_handlers.cpp
+src/chat/envelope.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp
 src/health.cpp: src/provider/gemini.cpp src/provider/venice.cpp src/subscription/gemini.cpp src/subscription/types.cpp
 src/models/catalog.cpp: src/provider/venice.cpp
-src/responses_handler.cpp: src/provider/venice_handlers.cpp
+src/responses_handler.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp
+src/provider/metered_access.cpp: src/api_keys.cpp src/kv.cpp src/utils.cpp
+src/admin/metered_access.cpp: src/provider/metered_access.cpp src/api_keys.cpp src/http.cpp src/kv.cpp src/request.cpp src/utils.cpp
+src/deepseek/waterfall_handler.cpp: src/provider/metered_access.cpp
+src/paid_fallback/routing.cpp: src/provider/metered_access.cpp
+src/embeddings/handlers.cpp: src/provider/metered_access.cpp
+src/embeddings/jobs.cpp: src/provider/metered_access.cpp
+src/systemone/handlers.cpp: src/provider/metered_access.cpp
 src/provider/venice.cpp: src/bounded_response_body.cpp
 src/provider/venice_handlers.cpp: src/provider/venice.cpp src/chat/stream_translation.cpp src/http.cpp src/inference_deadline.cpp
     src/openai.cpp src/openai_telemetry.cpp src/provider/health.cpp src/provider/openrouter_streams.cpp src/provider/stream_relay.cpp
@@ -43,7 +50,7 @@ src/provider/venice_handlers.cpp: src/provider/venice.cpp src/chat/stream_transl
 src/admin/claude_code.cpp: src/health.cpp src/provider/claude_code.cpp src/provider/claude_code_access.cpp src/provider/claude_code_accounts.cpp src/provider/claude_code_credentials.cpp src/provider/claude_code_models.cpp src/provider/claude_code_quota.cpp src/request.cpp
 src/admin/codex.cpp: src/admin/subscriptions.cpp
 src/admin/subscriptions.cpp: src/admin/claude_code.cpp src/admin/codex.cpp src/codex/auth_refresh.cpp src/codex/routing_state.cpp src/provider/claude_code_accounts.cpp src/provider/gemini.cpp src/provider/selection.cpp src/subscription/codex.cpp src/subscription/claude_code.cpp src/subscription/gemini.cpp src/http.cpp src/kv.cpp src/request.cpp src/utils.cpp
-src/handler/index.cpp: src/admin/subscriptions.cpp
+src/handler/index.cpp: src/admin/subscriptions.cpp src/admin/metered_access.cpp
 src/provider/claude_code_accounts.cpp: src/provider/selection.cpp
 src/provider/selection.cpp: src/kv.cpp src/utils.cpp
 src/subscription/codex.cpp: src/subscription/types.cpp src/authority/native_codex_contracts.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp

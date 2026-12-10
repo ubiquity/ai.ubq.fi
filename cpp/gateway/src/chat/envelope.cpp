@@ -13,6 +13,8 @@
 #include "uos/provider/selection.hpp"
 #include "uos/provider/venice.hpp"
 #include "uos/provider/venice_handlers.hpp"
+#include "uos/provider/metered_access.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/openai.hpp"
@@ -38,6 +40,12 @@ namespace {
   namespace rs = responses_stream;
   namespace fs = responses_failover_stream;
   namespace sel = provider::selection;
+  rt::Task<std::optional<rt::Response>> meteredDenial(const tel::UsageContext* context, std::string_view providerName, std::string_view model) {
+    const std::string keyId = context && context->keyId ? *context->keyId : std::string();
+    auto decision = co_await provider::metered_access::authorize(keyId, providerName, model);
+    if (!decision.ok) co_return std::optional<rt::Response>(std::move(decision.response));
+    co_return std::nullopt;
+  }
   struct NotOk { rt::Response response; };
   template<class T> using Step = std::variant<T, NotOk>;
   rt::Response invalid(const std::string& message, std::optional<std::string> param = std::nullopt) {
@@ -90,7 +98,20 @@ namespace {
   }
   struct Options { policy::CodexModelMetadata modelMetadata; json::array messagesRaw; std::optional<defaults::ReasoningEffort> reasoningEffort; bool stream; bool includeUsage; };
   rt::Task<Step<Options>> validateChatCompletionsOptions(std::string model, std::string modelRaw, json::object raw) {
-    rt::Promise<policy::CodexModelMetadata> pending(policy::getCodexModelMetadata(model, "chat.completions")); const auto metadata = co_await pending.wait();
+    policy::CodexModelMetadata metadata;
+    if (synthetic::orchestrator::isOrchestratorModel(model)) {
+      const auto contract = synthetic::orchestrator::catalogContract();
+      json::array levels;
+      for (const auto& level : contract.reasoning_levels) levels.push_back(json::object{{"effort", level}, {"description", level}});
+      metadata.record = json::object{{"slug", synthetic::orchestrator::MODEL_ID}, {"supported_reasoning_levels", std::move(levels)},
+                                     {"default_reasoning_level", contract.default_reasoning_level},
+                                     {"reasoning_effort_wire_map", json::object{{"ultra", "max"}}}};
+      metadata.reasoning = policy::getCodexModelReasoning(metadata.record);
+      metadata.supportedEndpoints = std::vector<std::string>{"openai", "openai-response"};
+    } else {
+      rt::Promise<policy::CodexModelMetadata> pending(policy::getCodexModelMetadata(model, "chat.completions"));
+      metadata = co_await pending.wait();
+    }
     const auto unavailable = policy::validateCodexModelAvailable(modelRaw, "chat.completions", metadata); if (unavailable) co_return NotOk{*unavailable};
     const auto capability = openai::temporaryFreeSurplusCapabilityError(model, raw); if (capability) co_return NotOk{*capability};
     const auto* messages = rt::getArray(raw, "messages"); if (!messages) co_return NotOk{invalid("messages must be an array")};
@@ -168,6 +189,65 @@ namespace {
     co_await rt::microtask();
   }
   rt::Task<Step<Dispatched>> dispatchAndPreflightChatCompletions(json::object body, rt::Request req, Model model, Options options, std::optional<std::string> clientVersion, std::string reasoning, std::vector<std::string> warnings, const tel::UsageContext* context, rt::AbortSignal downstream) {
+    if (synthetic::orchestrator::isOrchestratorModel(model.model)) {
+      // The Chat adapter consumes one Responses SSE stream, then buffers or
+      // translates it for the client. Force the candidate request to stream even
+      // when the Chat client asked for a buffered completion.
+      body["stream"] = true;
+      auto response = co_await synthetic::orchestrator::handleOrchestratorResponses(req, body, context);
+      const auto provider = response.headers().get("x-uos-upstream").value_or("ubiquity");
+      const auto providerWarnings = policy::responseWarnings(response);
+      warnings.insert(warnings.end(), providerWarnings.begin(), providerWarnings.end());
+      if (!response.ok()) {
+        tel::recordStreamTerminalType(context, response.status() == 504 ? "deadline" : "error");
+        co_await tel::recordErrorUsage(context).wait();
+        co_return NotOk{std::move(response)};
+      }
+      if (!response.body()) {
+        tel::recordStreamTerminalType(context, "error");
+        co_await tel::recordErrorUsage(context).wait();
+        co_return NotOk{tel::streamErrorResponse(502, "Orchestrator response missing body.", "orchestrator_missing_body", provider, warnings)};
+      }
+      const auto signal = openai::inferenceSignal(req, context);
+      std::optional<rs::PreflightedResponsesStream> first;
+      std::optional<fs::PreparedResponsesStream> prepared;
+      rt::Reason preflightError;
+      try {
+        auto firstTask = rs::preflightResponsesStream(*response.body(), signal, rs::PreflightResponsesStreamOptions{});
+        first = co_await std::move(firstTask);
+        tel::recordFirstUpstreamSseEvent(context);
+        rs::ResponsesStreamIterator replay([source = *first](rt::Yield<rs::ResponsesStreamEvent> yield) -> rt::Task<void> {
+          rt::Reason failure;
+          try { co_await yield(source.first); for (;;) { auto next = co_await source.iterator.next(); if (next.done) break; co_await yield(*next.value); } }
+          catch (...) { failure = std::current_exception(); }
+          try { (void)co_await source.iterator.return_(); } catch (...) {}
+          co_await rt::microtask();
+          if (failure) std::rethrow_exception(failure);
+        });
+        auto prepareTask = fs::prepareResponsesStreamForCommit(replay);
+        prepared = co_await std::move(prepareTask);
+      } catch (...) {
+        preflightError = std::current_exception();
+      }
+      if (preflightError) {
+        const auto type = tel::classifyStreamFailure(preflightError, signal, downstream);
+        tel::recordStreamTerminalType(context, type);
+        if (type != "cancelled") tel::recordResponsesFailureTelemetry(context, preflightError);
+        co_await tel::recordErrorUsage(context).wait();
+        co_return NotOk{tel::streamPreflightFailureResponse(type, provider, warnings)};
+      }
+      const auto usage = completedTerminalUsageOf(*prepared);
+      if (chatCompletionPreflightIsEmpty(*prepared, usage, context)) {
+        auto lifecycle = paid_fallback::health::createMeteredTransportLifecycle(std::nullopt, provider, std::nullopt, std::nullopt, model.model);
+        auto task = rejectEmptyChatCompletion(*prepared, usage, context, lifecycle, [](std::string) {}, provider, warnings);
+        rt::Promise<rt::Response> pending(std::move(task));
+        auto rejected = co_await pending.wait();
+        co_return NotOk{std::move(rejected)};
+      }
+      auto preflight = stream_translation::chatSourceFromPrepared(std::move(*first), std::move(*prepared));
+      auto lifecycle = paid_fallback::health::createMeteredTransportLifecycle(std::nullopt, provider, std::nullopt, std::nullopt, model.model);
+      co_return Dispatched{std::move(preflight), provider, std::move(lifecycle), signal, [](std::string) {}, warnings};
+    }
     const auto deadline = options.stream ? std::optional(inference_deadline::createStreamFirstEventDeadline(downstream)) : std::nullopt;
     const auto signal = deadline ? deadline->signal : openai::inferenceSignal(req, context); std::function<void()> clear = [deadline] { if (deadline) deadline->clear(); };
     const auto codexPreflight = options.stream ? std::make_shared<paid_fallback::routing::CodexStreamPreflight>() : nullptr;
@@ -234,6 +314,7 @@ namespace {
     auto modelTask = resolveChatCompletionsModel(envelope.rawRecord, context); rt::Promise<Step<Model>> modelPending(std::move(modelTask)); const auto modelResult = co_await modelPending.wait(); if (const auto* error = std::get_if<NotOk>(&modelResult)) co_return error->response; const auto model = std::get<Model>(modelResult);
     if (provider::venice::isVeniceModel(model.model)) {
       const bool enabled = sel::isProviderEnabled(provider::venice::PROVIDER_ID, envelope.selection);
+      if (enabled) { if (auto denial = co_await meteredDenial(context, provider::venice::PROVIDER_ID, model.model)) co_return std::move(*denial); }
       auto task = provider::venice::handleTextRequest(req, std::move(envelope.rawRecord), model.modelRaw,
         provider::venice::Endpoint::chatCompletions, enabled, context);
       co_return co_await std::move(task);
@@ -245,10 +326,10 @@ namespace {
       co_return response;
     }
     const auto cerebras = provider::cerebras::cerebrasUpstreamModelFor(model.model);
-    if (sel::isProviderEnabled("cerebras", envelope.selection) && cerebras) { auto task = provider::cerebras_handlers::handleCerebrasChatCompletions(req, envelope.rawRecord, model.modelRaw, context, *cerebras); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
-    if (sel::isProviderEnabled("deepseek", envelope.selection) && deepseek::index::deepSeekUpstreamModelFor(model.model)) { auto task = deepseek::handlers::handleDeepSeekChatCompletions(req, std::move(envelope.rawRecord), model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
-    if (sel::isProviderEnabled("lithos", envelope.selection) && provider::lithos::lithosUpstreamModelFor(model.model)) { auto task = provider::lithos_handlers::handleLithosChatCompletions(req, envelope.rawRecord, model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
-    if (sel::isProviderEnabled("openrouter", envelope.selection)) { rt::Promise<std::optional<std::string>> lookup(provider::openrouter::resolveOpenRouterUpstreamModel(model.model)); const auto upstream = co_await lookup.wait(); if (upstream) { auto task = provider::openrouter_handlers::handleOpenRouterChatCompletions(req, envelope.rawRecord, model.model, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; } }
+    if (sel::isProviderEnabled("cerebras", envelope.selection) && cerebras) { if (auto denial = co_await meteredDenial(context, "cerebras", model.model)) co_return std::move(*denial); auto task = provider::cerebras_handlers::handleCerebrasChatCompletions(req, envelope.rawRecord, model.modelRaw, context, *cerebras); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
+    if (sel::isProviderEnabled("deepseek", envelope.selection) && deepseek::index::deepSeekUpstreamModelFor(model.model)) { if (auto denial = co_await meteredDenial(context, "deepseek", model.model)) co_return std::move(*denial); auto task = deepseek::handlers::handleDeepSeekChatCompletions(req, std::move(envelope.rawRecord), model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
+    if (sel::isProviderEnabled("lithos", envelope.selection) && provider::lithos::lithosUpstreamModelFor(model.model)) { if (auto denial = co_await meteredDenial(context, "lithos", model.model)) co_return std::move(*denial); auto task = provider::lithos_handlers::handleLithosChatCompletions(req, envelope.rawRecord, model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
+    if (sel::isProviderEnabled("openrouter", envelope.selection)) { rt::Promise<std::optional<std::string>> lookup(provider::openrouter::resolveOpenRouterUpstreamModel(model.model)); const auto upstream = co_await lookup.wait(); if (upstream) { if (auto denial = co_await meteredDenial(context, "openrouter", model.model)) co_return std::move(*denial); auto task = provider::openrouter_handlers::handleOpenRouterChatCompletions(req, envelope.rawRecord, model.model, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; } }
     auto optionsTask = validateChatCompletionsOptions(model.model, model.modelRaw, envelope.rawRecord); rt::Promise<Step<Options>> optionsPending(std::move(optionsTask)); const auto optionsResult = co_await optionsPending.wait(); if (const auto* error = std::get_if<NotOk>(&optionsResult)) co_return error->response; const auto options = std::get<Options>(optionsResult);
     const auto inputResult = normalizeChatCompletionsInput(options.messagesRaw, model, options, envelope.rawRecord); if (const auto* error = std::get_if<NotOk>(&inputResult)) co_return error->response; const auto input = std::get<Input>(inputResult);
     auto buildTask = buildChatCompletionsCodexBody(model, input, options, envelope); rt::Promise<Built> builtPending(std::move(buildTask)); const auto built = co_await builtPending.wait(); const auto reasoning = policy::resolveReasoningLabelFromEffort(options.reasoningEffort, built.defaultReasoningLabel);

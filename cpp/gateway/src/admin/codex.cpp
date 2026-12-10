@@ -11,6 +11,7 @@
 #include "uos/codex/experiment.hpp"
 #include "uos/debug_routing.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/http.hpp"
 #include "uos/kv.hpp"
 #include "uos/models/codex_models_fetch.hpp"
@@ -213,8 +214,8 @@ rt::Task<rt::Response> handleAdminModelsCatalogGet(CatalogDependencies dependenc
 }
 rt::Task<rt::Response> handleAdminModelsRefresh() { return handleAdminModelsRefresh(ModelsRefreshDependencies{}); }
 rt::Task<rt::Response> handleAdminModelsRefresh(ModelsRefreshDependencies dependencies) {
-  const auto before = models::openrouter_models::openRouterModelsSnapshot(); const auto beforeLithos = provider::lithos_models::lithosModelsSnapshot();
-  models::openrouter_models::FetchOpenRouterModelsOptions eo; eo.force = true; provider::metered::FetchMeteredModelsOptions mo; mo.force = true; provider::surplus::FetchSurplusModelsOptions so; so.force = true; so.requireApiKey = false; provider::lithos_models::FetchLithosModelsOptions lo; lo.force = true; provider::claude_code_models::CatalogOptions co; co.force = true;
+  const auto before = models::openrouter_models::openRouterModelsSnapshot(); const auto beforeLithos = provider::lithos_models::lithosModelsSnapshot(); const auto beforeVenice = provider::venice::cachedTextModels();
+  models::openrouter_models::FetchOpenRouterModelsOptions eo; eo.force = true; provider::metered::FetchMeteredModelsOptions mo; mo.force = true; provider::surplus::FetchSurplusModelsOptions so; so.force = true; so.requireApiKey = false; provider::lithos_models::FetchLithosModelsOptions lo; lo.force = true; provider::claude_code_models::CatalogOptions co; co.force = true; provider::venice::FetchTextModelsOptions vo; vo.force = true;
   rt::Promise<std::shared_ptr<const models::openrouter_models::OpenRouterModelsSnapshot>> e(dependencies.refreshEnrichment
     ? detail::invokeOwnedTask(std::move(dependencies.refreshEnrichment)) : models::openrouter_models::fetchOpenRouterModels(eo));
   rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>> m(dependencies.refreshOpenlux
@@ -225,10 +226,12 @@ rt::Task<rt::Response> handleAdminModelsRefresh(ModelsRefreshDependencies depend
     ? detail::invokeOwnedTask(std::move(dependencies.refreshLithos), lo) : provider::lithos_models::fetchLithosModels(lo));
   rt::Promise<std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>> c(dependencies.refreshClaude
     ? detail::invokeOwnedTask(std::move(dependencies.refreshClaude), co) : provider::claude_code_models::fetchClaudeCodeModels(co));
-  const auto all = co_await rt::all(e, m, s, l, c).wait(); const auto& enrichment = std::get<0>(all); const auto& metered = std::get<1>(all); const auto& surplus = std::get<2>(all); const auto& lithos = std::get<3>(all); const auto& claude = std::get<4>(all);
-  const auto et = enrichment ? std::optional(enrichment->updated_at_ms) : std::nullopt, lt = lithos ? std::optional(lithos->updated_at_ms) : std::nullopt;
+  rt::Promise<std::shared_ptr<const provider::venice::ModelsSnapshot>> v(dependencies.refreshVenice
+    ? detail::invokeOwnedTask(std::move(dependencies.refreshVenice), vo) : provider::venice::fetchTextModels(vo));
+  const auto all = co_await rt::all(e, m, s, l, c, v).wait(); const auto& enrichment = std::get<0>(all); const auto& metered = std::get<1>(all); const auto& surplus = std::get<2>(all); const auto& lithos = std::get<3>(all); const auto& claude = std::get<4>(all); const auto& venice = std::get<5>(all);
+  const auto et = enrichment ? std::optional(enrichment->updated_at_ms) : std::nullopt, lt = lithos ? std::optional(lithos->updated_at_ms) : std::nullopt, vt = venice ? std::optional(venice->updatedAtMs) : std::nullopt;
   auto nullable = [](std::optional<double> value) { return value ? json::value(*value) : json::value(nullptr); };
-  co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"openrouter", json::object{{"upstream_models", enrichment ? enrichment->models.size() : 0}, {"updated_at_ms", nullable(et)}, {"refreshed", et != (before ? std::optional(before->updated_at_ms) : std::nullopt)}}}, {"openlux", json::object{{"models", metered ? metered->models.size() : 0}, {"updated_at_ms", nullable(metered ? std::optional(metered->updated_at_ms) : std::nullopt)}}}, {"surplus", json::object{{"models", surplus ? surplus->models.size() : 0}, {"updated_at_ms", nullable(surplus ? std::optional(surplus->updated_at_ms) : std::nullopt)}}}, {"lithos", json::object{{"models", lithos ? lithos->models.size() : 0}, {"updated_at_ms", nullable(lt)}, {"refreshed", lt != (beforeLithos ? std::optional(beforeLithos->updated_at_ms) : std::nullopt)}}}, {"claude_code", json::object{{"models", claude ? claude->models.size() : 0}, {"updated_at_ms", nullable(claude ? std::optional(claude->updated_at_ms) : std::nullopt)}, {"status", claude && !claude->stale.value_or(false) ? "available" : "unavailable"}, {"stale", claude ? claude->stale.value_or(false) : false}}}}}}, rt::Headers{{"Cache-Control", "no-store"}});
+  co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"openrouter", json::object{{"upstream_models", enrichment ? enrichment->models.size() : 0}, {"updated_at_ms", nullable(et)}, {"refreshed", et != (before ? std::optional(before->updated_at_ms) : std::nullopt)}}}, {"openlux", json::object{{"models", metered ? metered->models.size() : 0}, {"updated_at_ms", nullable(metered ? std::optional(metered->updated_at_ms) : std::nullopt)}}}, {"surplus", json::object{{"models", surplus ? surplus->models.size() : 0}, {"updated_at_ms", nullable(surplus ? std::optional(surplus->updated_at_ms) : std::nullopt)}}}, {"lithos", json::object{{"models", lithos ? lithos->models.size() : 0}, {"updated_at_ms", nullable(lt)}, {"refreshed", lt != (beforeLithos ? std::optional(beforeLithos->updated_at_ms) : std::nullopt)}}}, {"venice", json::object{{"models", venice ? venice->models.size() : 0}, {"updated_at_ms", nullable(vt)}, {"configured", provider::venice::configured()}, {"refreshed", vt != (beforeVenice ? std::optional(beforeVenice->updatedAtMs) : std::nullopt)}}}, {"claude_code", json::object{{"models", claude ? claude->models.size() : 0}, {"updated_at_ms", nullable(claude ? std::optional(claude->updated_at_ms) : std::nullopt)}, {"status", claude && !claude->stale.value_or(false) ? "available" : "unavailable"}, {"stale", claude ? claude->stale.value_or(false) : false}}}}}}, rt::Headers{{"Cache-Control", "no-store"}});
 }
 rt::Task<rt::Response> handleAdminCodexModelsWhitelistSet(rt::Request req) {
   auto database = co_await databaseForRequest(); if (!database) co_return error(500, "Deno KV is not available; cannot store model whitelist", "server_error", true);
@@ -310,7 +313,7 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
     }
     providers.push_back(row);
   }
-  const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
+  const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt) || synthetic::orchestrator::catalogConfigured();
   providers.push_back(json::object{{"id", std::string(provider::presentation::GATEWAY_PROVIDER_ID)}, {"label", gateway.label}, {"tier", gateway.tier}, {"tier_label", tierLabel(gateway.tier)}, {"detail", gateway.detail}, {"endpoints", json::value_from(gateway.endpoints)}, {"health_key", gateway.health_key}, {"model_count", *counts.get(std::string(provider::presentation::GATEWAY_PROVIDER_ID))}, {"status", ready ? "available" : "unavailable"}, {"configured", ready}, {"subscriptions", json::array{}}});
   json::array tiers; for (const auto& tier : provider::presentation::PROVIDER_TIERS) tiers.push_back(json::object{{"id", std::string(tier.id)}, {"label", std::string(tier.label)}});
   co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"providers", providers}, {"tiers", tiers}, {"selection", json::object{{"provider_ids", selection ? json::value_from(selection->provider_ids) : json::value(json::array{})}, {"updated_at_ms", selection ? selection->updated_at_ms : 0}}}, {"stale_selection_ids", json::value_from(staleSelectionIds)}, {"filter_active", sel::providerSelectionIsActive(selection)}}}}, rt::Headers{{"Cache-Control", "no-store"}});
