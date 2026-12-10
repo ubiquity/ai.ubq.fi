@@ -145,7 +145,7 @@ namespace {
       const auto runtime = uos::runtime_config::buildRuntimeConfig(snapshot);
       co_await put(uos::runtime_config::RUNTIME_CONFIG_V2_KEY, uos::runtime_config::toJson(runtime));
       json::array slugs;
-      for (const auto& slug : catalog_models) slugs.push_back(slug);
+      for (const auto& slug : catalog_models) slugs.push_back(json::value(slug));
       co_await put(availability::CODEX_ACCOUNT_MODELS_KV_KEY,
                    json::object{{"accounts", json::object{{"orchestrator-account",
                                                            json::object{{"client_version", "0.170.0"}, {"slugs", slugs}, {"updated_at_ms", now}}}}},

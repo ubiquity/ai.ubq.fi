@@ -649,7 +649,7 @@ std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_m
     if (!model || !failure || !until || !rt::Number::isFinite(*until) || *until <= now_ms) continue;
     if (!candidate(*model) || !isCooldownFailureClass(*failure)) continue;
     std::optional<std::string> generation;
-    if (const auto value = rt::getString(row, "generation"); value && value->size() <= 512) generation = std::string(*value);
+    if (const auto generation_value = rt::getString(row, "generation"); generation_value && generation_value->size() <= 512) generation = std::string(*generation_value);
     result.push_back(ModelCooldown{std::string(*model), std::string(*failure), *until, std::move(generation)});
     if (result.size() >= MAX_COOLDOWNS) break;
   }
