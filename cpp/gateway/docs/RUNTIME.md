@@ -224,6 +224,10 @@ The adapter posts a native Gemini request to `https://daily-cloudcode-pa.googlea
 
 Admin Analytics shows the measured subscription buckets from `v1internal:retrieveUserQuotaSummary` and exposes an explicit refresh. Quota also refreshes after each served turn.
 
+### Signing in when the credential is missing
+
+The gateway never runs the CLI, so a missing or rejected credential is repaired from a trusted host with `ops/gemini-antigravity-auth.sh`. It performs a real CLI sign-in, imports the session from the login keychain, posts it through the authenticated admin upsert, activates the account, forces a refresh and sends one live `gemini-4-neon` turn. Phases, configuration, the human callback step and each failure mode are documented in [ops/README.md](../../../ops/README.md). Two facts it encodes: this CLI build stores the session in the login keychain rather than the JSON token file, and the subscription offers Gemini 4 Neon/Carbon/Hydrogen only, so `gemini-3.8-flash` returns `Requested entity was not found`.
+
 ## Cutover requirements
 
 Verify the target host, release identity and a consistent stopped database copy. Rehearse a rollback that opens

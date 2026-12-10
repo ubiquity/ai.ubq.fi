@@ -1,5 +1,11 @@
 # Gateway decisions
 
+## 2026-12-10 — Antigravity sign-in is a host script, not a gateway child process
+
+The gateway keeps calling the Gemini Cloud Code endpoint directly with no child process, and still owns refresh from the durable roster. Because there is no portable session export, obtaining a refresh token needs one real CLI sign-in on a trusted host, so that lives in `ops/gemini-antigravity-auth.sh` with `ops/agy-login-pty.py`. It signs in, imports the session, posts it through the existing authenticated admin upsert and proves a live turn.
+
+Two discovery details are load-bearing. This CLI build stores the session in the login keychain (service `gemini`, account `antigravity`) as base64 JSON and often never writes the JSON token file, so the script imports from the keychain and only writes the file for the gateway-shaped payload. And the subscription advertises Gemini 4 Neon/Carbon/Hydrogen only; `gemini-3.8-flash` returns `Requested entity was not found`, so neon is the model to use. Usage, phases, configuration and failure modes are in `ops/README.md`.
+
 ## 2026-12-10 — Model discovery precedes inference credentials
 The admin model catalog may retrieve and display a provider's public model list before that provider has an inference credential. A source with discovered models and no credential remains selectable, reports `configured: false`, and keeps inference disabled until the launcher provides the key. `POST /admin/models/refresh` force-refreshes every populated provider source, including direct Venice discovery, and the admin derives credential warnings from source state instead of hard-coding a provider name.
 
