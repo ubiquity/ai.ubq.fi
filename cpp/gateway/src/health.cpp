@@ -48,6 +48,7 @@
 #include "uos/config.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/http.hpp"
 #include "uos/kv.hpp"
 #include "uos/metered_quota.hpp"
@@ -184,7 +185,7 @@ namespace uos::health {
       return {{"available", true}, {"cache_state", snapshot->cache_state}, {"balance_credits", numberOrNull(snapshot->balance_credits)}, {"baseline_credits", numberOrNull(snapshot->baseline_credits)}, {"remaining_percent", numberOrNull(snapshot->remaining_percent)}, {"used_percent", numberOrNull(snapshot->used_percent)}, {"observed_at_ms", rt::makeNumber(snapshot->state.observed_at_ms)}, {"confidence", tokenUsage ? json::value(nullptr) : json::value(snapshot->state.confidence)}, {"cycle_started_at_ms", tokenUsage ? json::value(nullptr) : rt::makeNumber(snapshot->state.cycle_started_at_ms)}, {"last_credit_at_ms", tokenUsage ? json::value(nullptr) : numberOrNull(snapshot->state.last_credit_at_ms)}, {"unlimited_quota", snapshot->unlimited_quota}, {"total_available", numberOrNull(snapshot->total_available)}, {"total_granted", numberOrNull(snapshot->total_granted)}, {"total_used", numberOrNull(snapshot->total_used)}};
     }
     json::object gatewayProviderHealthSubtree() {
-      const bool configured = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt);
+      const bool configured = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt) || synthetic::orchestrator::catalogConfigured();
       auto view = json::value_from(unknownProviderHealth()).as_object();
       rt::objectSet(view, "state", configured ? "healthy" : "unknown"); rt::objectSet(view, "stale", false);
       return {{"configured", configured}, {"health", view}};
