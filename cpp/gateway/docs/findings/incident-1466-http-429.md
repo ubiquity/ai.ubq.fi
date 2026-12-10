@@ -9,8 +9,13 @@ Reproduce without network access, credentials, a running gateway or a state DB:
 ```sh
 python3 -B cpp/gateway/tools/sentinel-fingerprint.py \
   0bec554848db42e5a37bbfa351b296fa57869ff56bf134ac8b9c5eb5b8172ea8
-python3 -B cpp/gateway/tools/test_sentinel_fingerprint.py
 ```
+
+The regression in `cpp/gateway/tools/test_sentinel_fingerprint.py` must run under
+the supported Linux network, mount and PID namespace isolation described in
+[CI.md](../CI.md), with an empty home, fresh temporary directory, credential-free
+environment and loopback-only networking. A direct host run is not qualified
+regression evidence; unsupported confinement must fail closed.
 
 The inspector enumerates only the finite, public v1 classification domain defined
 by `sentinelIncidentClassification` in
