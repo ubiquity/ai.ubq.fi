@@ -38,6 +38,8 @@
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/models/codex_models_availability.hpp"
+#include "uos/models/codex_models_fetch.hpp"
+#include "uos/request_policy.hpp"
 #include "uos/kv.hpp"
 #include "uos/codex/auth.hpp"
 
@@ -727,10 +729,38 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
     if (accountIds.empty()) {
       erase("codex");
     } else {
+      // The ordinary tail validates a Codex model against this same full
+      // snapshot before it opens any upstream request. Match that rule here so
+      // an id the catalog no longer publishes is skipped instead of spending a
+      // dispatch on a local 404 and persisting a 24h model_not_found cooldown.
+      std::optional<models::codex_models::CodexModelsSnapshot> catalog;
+      try {
+        catalog = co_await models::codex_models_fetch::loadCodexModelsSnapshot();
+      } catch (...) {
+      }
+      std::unordered_set<std::string> catalogIds;
+      bool catalogHasModels = false;
+      if (catalog) {
+        if (const auto* rows = rt::getArray(*catalog, "models"); rows && !rows->empty()) {
+          catalogHasModels = true;
+          for (const auto& row : *rows) {
+            if (!row.is_object()) continue;
+            if (const auto id = request_policy::modelIdFromSnapshotRecord(row.get_object())) catalogIds.insert(*id);
+          }
+        }
+      }
+      const auto listedInCatalog = [&](std::string_view id) {
+        if (!catalog || !catalogHasModels) return true;
+        return catalogIds.contains(std::string(id));
+      };
       (void)co_await models::codex_models_availability::loadCodexAccountModels();
       for (auto it = plan.begin(); it != plan.end();) {
         const auto* value = *it;
         if (value->provider == "codex") {
+          if (!listedInCatalog(value->id) && !request_policy::isAdditionalTrustedCodexModel(std::string(value->id))) {
+            it = plan.erase(it);
+            continue;
+          }
           const auto unavailable = models::codex_models_availability::codexModelUnavailableAccounts(std::string(value->id), accountIds);
           if (unavailable.size() >= accountIds.size()) {
             it = plan.erase(it);
@@ -1054,14 +1084,22 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     if (suppressed) continue;
 
     const auto model = std::string(candidate_value->id);
-    const bool strip = !first_attempt || (pinned.has_value() && *pinned != model);
+    // Without a pin we cannot prove the stored response and reasoning items
+    // belong to this candidate, so strip provider-owned state rather than risk
+    // replaying another provider's response id after a restart or a skipped
+    // preferred candidate.
+    const bool strip = !first_attempt || !pinned || *pinned != model;
     auto record = strip ? withoutProviderState(rawRecord) : rawRecord;
     record = withCandidateEffort(std::move(record), effortForCandidate(*candidate_value, requested_effort));
     auto attempt = co_await attemptCandidate(options, req, *candidate_value, record, usageContext);
-    const auto token = model + ":" + failureClassName(attempt.failure_class);
-    attempts.push_back(token);
-    openai_telemetry::recordAttemptedProvider(usageContext, token);
     final_response = std::move(attempt.response);
+
+    std::string token;
+    if (attempt.disposition != AttemptDisposition::delivered) {
+      token = model + ":" + failureClassName(attempt.failure_class);
+      attempts.push_back(token);
+      openai_telemetry::recordAttemptedProvider(usageContext, token);
+    }
 
     if (attempt.disposition == AttemptDisposition::delivered) {
       const auto served_token = model + ":served";

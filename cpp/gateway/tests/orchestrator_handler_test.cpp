@@ -23,7 +23,6 @@
 #include "uos/rt/test_async.hpp"
 
 #include <algorithm>
-#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -93,7 +92,9 @@ namespace {
     rt::env::ScopedOverride environment{{
       {"HOME", "/nonexistent/orchestrator-handler"}, {"CODEX_HOME", std::nullopt}, {"CODEX_AUTH_JSON_B64", std::nullopt},
       {"CLAUDE_API_KEY", std::nullopt}, {"CLAUDE_CODE_OAUTH_TOKEN", std::nullopt}, {"CLAUDE_CODE_WORKSPACE_ID", std::nullopt},
-      {"METERED_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", std::nullopt}, {"OPENLUX_API_KEY", std::nullopt},
+      // Keep metered unset: Codex capacity sampling would call its quota endpoint. The
+      // Surplus key still makes the paid fallback eligible if the orchestrator enables it.
+      {"METERED_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", "orchestrator-surplus-test"}, {"OPENLUX_API_KEY", std::nullopt},
       {"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", std::nullopt}}};
     std::shared_ptr<rt::MemoryKv> store = std::make_shared<rt::MemoryKv>([] { return rt::dateNow(); });
     std::string savedAuth = uos::config::config.codexAuthJsonB64;
@@ -127,7 +128,7 @@ namespace {
     rt::Task<void> seed(const std::vector<std::string>& catalog_models, bool cooling = false) {
       const double now = rt::dateNow();
       co_await put(selection::PROVIDER_SELECTION_KV_KEY,
-                   json::object{{"provider_ids", json::array{"ubiquity", "codex"}}, {"updated_at_ms", now}});
+                   json::object{{"provider_ids", json::array{"ubiquity", "codex", "surplus", "openlux"}}, {"updated_at_ms", now}});
       co_await put(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY,
                    json::object{{"accounts", json::array{json::object{{"access_token", "access-orchestrator"},
                                                                    {"refresh_token", "refresh-orchestrator"},
@@ -163,6 +164,7 @@ namespace {
 
   struct FakeUpstream {
     std::vector<std::string> models;
+    std::vector<json::object> bodies;
     std::vector<std::string> paid;
     std::function<rt::Response(const std::string&, const json::object&)> handler;
     rt::Fetch fetch;
@@ -176,6 +178,7 @@ namespace {
               const auto body = text ? rt::jsonParse(*text) : json::value(json::object{});
               const std::string model = std::string(rt::getString(body, "model").value_or(""));
               models.push_back(model);
+              bodies.push_back(body.as_object());
               return handler(model, body.as_object());
             }
             if (rt::startsWith(url, "https://api.openlux.ai") || rt::startsWith(url, "https://api.surplusintelligence.ai")) {
@@ -220,14 +223,10 @@ ASYNC_TEST("orchestrator handler: 429 falls through and the second turn keeps th
   const auto first = co_await std::move(first_task);
   auto first_text_task = first.text();
   const auto first_text = co_await std::move(first_text_task);
-  std::fprintf(stderr, "ORCH_DEBUG status=%d upstream=%s attempts=%s body=%.600s\n", static_cast<int>(first.status()),
-               first.headers().get("x-uos-upstream").value_or("").c_str(), first.headers().get("x-uos-orchestrator-attempts").value_or("").c_str(),
-               first_text.c_str());
   EXPECT_EQ(first.status(), 200);
   EXPECT_EQ(first.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
   const auto attempts = first.headers().get("x-uos-orchestrator-attempts").value_or("");
-  EXPECT(attempts.find(std::string(ASTRA) + ":rate_limit") != std::string::npos);
-  EXPECT(attempts.find(std::string(SOL) + ":served") != std::string::npos);
+  EXPECT_EQ(attempts, std::string(ASTRA) + ":rate_limit," + std::string(SOL) + ":served");
   EXPECT(attempts.find(std::string(PROMPT_SENTINEL)) == std::string::npos);
   EXPECT(first_text.find("SOL_SERVED") != std::string::npos);
   EXPECT(!upstream.models.empty());
@@ -295,12 +294,26 @@ ASYNC_TEST("orchestrator handler: a model absent from the current account catalo
   });
   const rt::GlobalFetchOverride fetch(upstream.fetch);
 
+  const json::object body{{"model", "ubiquity/orchestrator"}, {"stream", true}, {"prompt_cache_key", "orchestrator-missing"},
+                          {"previous_response_id", "resp_from_removed_candidate"}, {"reasoning", json::object{{"effort", "high"}}},
+                          {"input", json::array{json::object{{"type", "reasoning"}, {"encrypted_content", "opaque"}},
+                                                json::object{{"type", "message"}, {"role", "user"},
+                                                             {"content", json::array{json::object{{"type", "input_text"}, {"text", std::string(PROMPT_SENTINEL)}}}}}}}};
+  const rt::Request provider_state_request("https://ai.ubq.fi/v1/responses",
+                                           {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
   auto context = paid_context("orchestrator-missing");
-  auto task = uos::responses_handler::handleResponses(request("orchestrator-missing", "high"), &context);
+  auto task = uos::responses_handler::handleResponses(provider_state_request, &context);
   const auto response = co_await std::move(task);
   EXPECT_EQ(response.status(), 200);
   EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
   EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(SOL)}));
+  EXPECT(upstream.paid.empty());
+  ASSERT_EQ(upstream.bodies.size(), std::size_t{1});
+  EXPECT(!rt::get(upstream.bodies.front(), "previous_response_id"));
+  const auto* forwarded_input = rt::getArray(upstream.bodies.front(), "input");
+  ASSERT(forwarded_input);
+  EXPECT(std::none_of(forwarded_input->begin(), forwarded_input->end(),
+                      [](const json::value& item) { return rt::getString(item, "type") == std::optional<std::string_view>("reasoning"); }));
   auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
   const auto entry = co_await std::move(reading);
   if (!entry.value.isNull()) {
@@ -314,6 +327,8 @@ ASYNC_TEST("orchestrator handler: a model absent from the current account catalo
 ASYNC_TEST("orchestrator handler: every cooling candidate returns 503 before upstream") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA), std::string(SOL)}, true);
+  const auto seeded_cooldowns = co_await orchestrator::loadCooldowns();
+  EXPECT_EQ(seeded_cooldowns.size(), std::size_t{2});
   FakeUpstream upstream([](const std::string&, const json::object&) {
     return rt::Response("must not dispatch", {.status = 500});
   });
