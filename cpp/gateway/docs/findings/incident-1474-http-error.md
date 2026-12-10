@@ -1,4 +1,4 @@
-# Incidents #1474 and #1539: chat-completions HTTP 503 investigation
+# Incidents #1474, #1539 and #1542: chat-completions HTTP 503 investigation
 
 Investigated on 2026-12-08 against checkout
 `be0ac6d3c8bc81a4b1dae58885804c02d539390d` and the locally available failing
@@ -21,6 +21,22 @@ not the cause of the 503 or service recovery. No new request or response evidenc
 is available to select among the historical paths below, so no runtime change
 is justified; the evidence requirements and recovery-verification boundary in
 this finding still apply.
+
+## Issue #1542 follow-up (2026-12-10)
+
+Revalidated at base revision `da6d1a691a9a2d1042128f4b772b037432e502c3`.
+Issue #1542 repeats the same incident ID, fingerprint, two observation timestamps,
+count and failing revision as #1474 and #1539; both evidence-reference fields are
+still null. It adds no evidence of a recurrence after October 15, 2026.
+
+The offline reproduction below again checked all 9,600 classifications and
+found exactly one match: the non-streaming POST HTTP 503 classification shown
+below. The canonical field order and fingerprint construction agree with both
+the reported failing TypeScript revision and the current native implementation.
+This does not identify which historical 503 path ran, the request's stream
+setting, or whether the service recovered. No runtime change is justified from
+this duplicate record; the required evidence and separately authorized recovery
+verification remain as specified below.
 
 ## Verified observation
 
