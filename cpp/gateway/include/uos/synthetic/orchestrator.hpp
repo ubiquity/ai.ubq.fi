@@ -384,7 +384,7 @@ namespace uos::synthetic::orchestrator {
   rt::Task<void> storeCooldown(const ModelCooldown& cooldown);
   rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate);
 
-  using OrchestratorDispatch = std::function<rt::Task<rt::Response>(rt::Request, const CandidateDefinition&, const std::string&,
+  using OrchestratorDispatch = std::function<rt::Task<rt::Response>(rt::Request, const CandidateDefinition&, std::string,
                                                                      json::object, const openai_telemetry::UsageContext*)>;
   struct OrchestratorOptions {
     OrchestratorDispatch dispatch{};

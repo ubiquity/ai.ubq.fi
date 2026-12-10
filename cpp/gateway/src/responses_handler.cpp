@@ -917,7 +917,7 @@ namespace {
     co_return Gated{true, replayPreparedResponses(std::move(response), *prepared)};
   }
 
-  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition& candidate_value, const std::string& model,
+  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition& candidate_value, std::string model,
                                          json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
     rawRecord["model"] = model;
     if (candidate_value.provider == "gemini") {
