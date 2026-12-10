@@ -60,6 +60,9 @@ namespace uos::provider::metered_access {
   rt::Task<bool> deletePolicy(std::string_view keyId, std::shared_ptr<rt::Kv> kv);
   rt::Task<std::vector<Policy>> listPolicies(std::shared_ptr<rt::Kv> kv);
 
+  /** Test-only override; std::nullopt falls back to the test-runner environment. */
+  void setAllowMeteredForTest(std::optional<bool> value);
+
   void invalidatePolicyCache();
   void invalidatePolicyCache(std::string_view keyId);
   void resetPolicyCacheForTest();

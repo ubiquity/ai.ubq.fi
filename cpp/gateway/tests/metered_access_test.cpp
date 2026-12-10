@@ -4,7 +4,6 @@
 #include "uos/kv.hpp"
 #include "uos/provider/metered_access.hpp"
 #include "uos/rt/clock.hpp"
-#include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/test_async.hpp"
 
@@ -35,7 +34,7 @@ namespace {
 }
 
 ASYNC_TEST("metered access denies every provider by default and accepts subscription providers") {
-  rt::env::ScopedOverride environment({{"UOS_GATEWAY_TEST_ALLOW_METERED", std::nullopt}});
+  metered::setAllowMeteredForTest(false);
   const auto store = std::make_shared<rt::MemoryKv>([] { return NOW; });
   uos::kv::setKvForTest(store);
   metered::resetPolicyCacheForTest();
@@ -57,7 +56,7 @@ ASYNC_TEST("metered access denies every provider by default and accepts subscrip
 }
 
 ASYNC_TEST("metered access requires the exact provider and model") {
-  rt::env::ScopedOverride environment({{"UOS_GATEWAY_TEST_ALLOW_METERED", std::nullopt}});
+  metered::setAllowMeteredForTest(false);
   const auto store = std::make_shared<rt::MemoryKv>([] { return NOW; });
   uos::kv::setKvForTest(store);
   metered::resetPolicyCacheForTest();
@@ -75,7 +74,7 @@ ASYNC_TEST("metered access requires the exact provider and model") {
 }
 
 ASYNC_TEST("metered access normalizes openlux to the metered provider") {
-  rt::env::ScopedOverride environment({{"UOS_GATEWAY_TEST_ALLOW_METERED", std::nullopt}});
+  metered::setAllowMeteredForTest(false);
   const auto store = std::make_shared<rt::MemoryKv>([] { return NOW; });
   uos::kv::setKvForTest(store);
   metered::resetPolicyCacheForTest();
@@ -89,7 +88,7 @@ ASYNC_TEST("metered access normalizes openlux to the metered provider") {
 }
 
 ASYNC_TEST("metered access cap uses the key's settled paid-fallback spend") {
-  rt::env::ScopedOverride environment({{"UOS_GATEWAY_TEST_ALLOW_METERED", std::nullopt}});
+  metered::setAllowMeteredForTest(false);
   const auto store = std::make_shared<rt::MemoryKv>([] { return NOW; });
   uos::kv::setKvForTest(store);
   metered::resetPolicyCacheForTest();

@@ -3,7 +3,6 @@
 #include "uos/api_keys.hpp"
 #include "uos/kv.hpp"
 #include "uos/rt/clock.hpp"
-#include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/kv_js.hpp"
 #include "uos/rt/number.hpp"
@@ -12,6 +11,7 @@
 #include "uos/utils.hpp"
 
 #include <algorithm>
+#include <cstdlib>
 #include <iterator>
 #include <unordered_map>
 #include <utility>
@@ -37,7 +37,16 @@ namespace uos::provider::metered_access {
 
     rt::KvGetOptions strongRead() { return rt::KvGetOptions{.consistency = rt::KvConsistencyLevel::strong}; }
 
-    bool allowMeteredForTest() { return rt::env::get("UOS_GATEWAY_TEST_ALLOW_METERED").value_or("") == "1"; }
+    std::optional<bool>& allowMeteredOverrideForTest() {
+      static std::optional<bool> value;
+      return value;
+    }
+
+    bool allowMeteredForTest() {
+      if (const auto overrideValue = allowMeteredOverrideForTest()) return *overrideValue;
+      const char* value = std::getenv("UOS_GATEWAY_TEST_ALLOW_METERED");
+      return value != nullptr && std::string_view(value) == "1";
+    }
 
     rt::Response errorResponse(double status, const std::string& message, const std::string& code) {
       return rt::Response::json(json::object{{"error", json::object{{"message", message}, {"type", "invalid_request_error"}, {"code", code}}}},
@@ -189,6 +198,8 @@ namespace uos::provider::metered_access {
     }
     co_return policies;
   }
+
+  void setAllowMeteredForTest(std::optional<bool> value) { allowMeteredOverrideForTest() = value; }
 
   void invalidatePolicyCache() { policyCache().clear(); }
 
