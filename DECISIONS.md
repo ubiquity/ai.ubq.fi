@@ -1,5 +1,8 @@
 # Gateway decisions
 
+## 2026-12-10 — Model discovery precedes inference credentials
+The admin model catalog may retrieve and display a provider's public model list before that provider has an inference credential. A source with discovered models and no credential remains selectable, reports `configured: false`, and keeps inference disabled until the launcher provides the key. `POST /admin/models/refresh` force-refreshes every populated provider source, including direct Venice discovery, and the admin derives credential warnings from source state instead of hard-coding a provider name.
+
 ## 2026-12-07 — Gemini subscription is normal gateway behaviour
 
 The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.

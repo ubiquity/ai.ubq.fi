@@ -125,10 +125,9 @@ namespace uos::provider::venice {
 
   bool isVeniceModel(std::string_view model) { return model.starts_with(MODEL_PREFIX); }
 
-  rt::Task<std::shared_ptr<const ModelsSnapshot>> fetchTextModels() {
-    if (!configured()) co_return nullptr;
+  rt::Task<std::shared_ptr<const ModelsSnapshot>> fetchTextModels(FetchTextModelsOptions options) {
     const double now = rt::dateNow();
-    if ((snapshot && now < snapshot->updatedAtMs + MODELS_TTL_MS) || now < retryAfterMs) co_return snapshot;
+    if (!options.force && ((snapshot && now < snapshot->updatedAtMs + MODELS_TTL_MS) || now < retryAfterMs)) co_return snapshot;
     if (inFlight) {
       const auto pending = *inFlight;
       co_return co_await pending.wait();
@@ -139,5 +138,11 @@ namespace uos::provider::venice {
     co_return co_await pending.wait();
   }
 
-  std::shared_ptr<const ModelsSnapshot> cachedTextModels() { return configured() ? snapshot : nullptr; }
+  std::shared_ptr<const ModelsSnapshot> cachedTextModels() { return snapshot; }
+
+  void resetTextModelsCacheForTest() {
+    snapshot.reset();
+    inFlight.reset();
+    retryAfterMs = 0;
+  }
 }
