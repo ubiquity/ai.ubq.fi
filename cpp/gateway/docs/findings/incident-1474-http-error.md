@@ -1,9 +1,26 @@
-# Incident #1474: chat-completions HTTP 503 investigation
+# Incidents #1474 and #1539: chat-completions HTTP 503 investigation
 
 Investigated on 2026-12-08 against checkout
 `be0ac6d3c8bc81a4b1dae58885804c02d539390d` and the locally available failing
 revision `ecdceb22af02c19e80808a2c7c3a56b485e44e37`. No production requests,
 credential mutations, provider spend or deployment changes were performed.
+
+## Issue #1539 follow-up (2026-12-10)
+
+Revalidated at base revision `2d22af5cbd8f8c1e14c9c1c2bc259ce614cacab5`.
+Issue #1539 supplies the same incident ID, fingerprint, first/last observation
+timestamps, count of two and failing revision as the #1474 record below. Both
+evidence-reference fields remain null. This is a duplicate report of the
+October 15 incident, not evidence of another occurrence or a December outage.
+
+The offline check below was rerun across all 9,600 classifications and yielded
+one match: HTTP 503. The field order and SHA-256 construction were checked
+against `src/sentinel/incident-outbox.ts` at the reported failing revision as
+well as the current native implementation. This confirms the classification,
+not the cause of the 503 or service recovery. No new request or response evidence
+is available to select among the historical paths below, so no runtime change
+is justified; the evidence requirements and recovery-verification boundary in
+this finding still apply.
 
 ## Verified observation
 
