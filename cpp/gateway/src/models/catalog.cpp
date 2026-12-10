@@ -51,7 +51,7 @@ namespace {
     auto result = co_await cc::fetchClaudeCodeModels(); co_return result;
   }
   rt::Task<Venice> enabledVeniceCatalog(bool enabled) {
-    if (!enabled || !venice::configured()) co_return nullptr;
+    if (!enabled) co_return nullptr;
     co_return co_await venice::fetchTextModels();
   }
   const PublicModelProvider veniceProvider{"venice", "venice", {"/v1/chat/completions", "/v1/responses"}};
@@ -329,12 +329,12 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
   if (counts.gemini > 0) result.sources.set("gemini", credentialGatedCatalogSource(true, counts.gemini));
   result.sources.set("deepseek", credentialGatedCatalogSource(deepseek::index::readDeepSeekApiKey().has_value(), counts.deepseek)); result.sources.set("cerebras", credentialGatedCatalogSource(provider::cerebras::readCerebrasApiKey().has_value(), counts.cerebras)); result.sources.set("lithos", credentialGatedCatalogSource(provider::lithos::readLithosApiKey().has_value(), counts.lithos));
   auto orSource = credentialGatedCatalogSource(provider::openrouter::readOpenRouterApiKey().has_value(), openrouter); auto orSnapshot = openrouter_models::openRouterModelsSnapshot(); orSource.updated_at_ms = orSnapshot ? std::optional(orSnapshot->updated_at_ms) : std::nullopt; result.sources.set("openrouter", orSource);
-  if (includeVenice && venice::configured()) {
+  if (includeVenice) {
     result.sources.set(std::string(venice::PROVIDER_ID), {
       .status = catalogAvailabilityStatus(static_cast<bool>(discovered)),
       .count = discovered ? static_cast<double>(discovered->models.size()) : 0,
       .updated_at_ms = discovered ? std::optional(discovered->updatedAtMs) : std::nullopt,
-      .configured = true,
+      .configured = venice::configured(),
     });
   }
   co_return result;

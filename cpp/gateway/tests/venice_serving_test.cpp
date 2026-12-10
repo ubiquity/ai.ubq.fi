@@ -7,6 +7,7 @@
 #include "uos/kv.hpp"
 #include "uos/provider/capacity_events.hpp"
 #include "uos/provider/selection.hpp"
+#include "uos/provider/venice.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/json.hpp"
@@ -108,6 +109,7 @@ namespace {
     bool failInference = false;
 
     Fixture() {
+      uos::provider::venice::resetTextModelsCacheForTest();
       uos::tests::helpers::responses_conformance_client::stageGatewayAssets();
       uos::config::config.isDeploy = true;
       uos::config::config.authTokens = {clientToken};
@@ -122,6 +124,7 @@ namespace {
       uos::provider::capacity_events::setProviderCapacitySampleTriggerForTest({});
       selection::resetProviderSelectionCacheForTest();
       uos::kv::setKvForTest(nullptr);
+      uos::provider::venice::resetTextModelsCacheForTest();
       uos::config::config = std::move(saved);
     }
 
@@ -313,6 +316,15 @@ namespace {
     const auto unconfigured = co_await fixture.request("/v1/chat/completions", inferenceBody(true, false));
     co_await expectCode(unconfigured, 503, "venice_api_key_missing");
     EXPECT_EQ(fixture.inferenceCalls(), 5U);
+    const auto forceCallsBefore = fixture.calls.size();
+    auto forceTask = uos::provider::venice::fetchTextModels({.force = true});
+    const auto forced = co_await std::move(forceTask);
+    ASSERT(forced);
+    ASSERT_EQ(forced->models.size(), 1u);
+    EXPECT_EQ(fixture.calls.size(), forceCallsBefore + 1);
+    EXPECT_EQ(fixture.calls.back().method, "GET");
+    EXPECT_EQ(fixture.calls.back().target, modelsPath);
+    EXPECT(!fixture.calls.back().headers.has("authorization"));
     EXPECT_EQ(fixture.destinations.size(), fixture.calls.size());
   }
 }

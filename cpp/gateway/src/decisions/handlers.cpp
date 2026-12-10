@@ -221,6 +221,15 @@ namespace uos::decisions::handlers {
         {"exception", upstream_wire::formatErrorSnippet(failure)}}));
     }
 
+    rt::Task<std::optional<api_key_policy::ApiKeyProviderDispatch>> beforeDecisionsDispatch(
+        std::shared_ptr<telemetry::UsageContext> context, bool& admissionCommitted) {
+      if (!context->beforeProviderDispatch) co_return std::nullopt;
+      rt::Promise<std::optional<api_key_policy::ApiKeyProviderDispatch>> admission(context->beforeProviderDispatch("openrouter"));
+      auto dispatch = co_await admission.wait();
+      if (dispatch) admissionCommitted = true;
+      co_return dispatch;
+    }
+
     bool isTransientPreDispatchFailure(const rt::Reason& failure) {
       try { std::rethrow_exception(failure); }
       catch (const router::OpenRouterError& error) {
@@ -280,6 +289,7 @@ namespace uos::decisions::handlers {
       rt::Reason failure;
       const auto signal = openai::inferenceSignal(req, usageContext ? &*usageContext : nullptr);
       bool dispatched = false;
+      bool admissionCommitted = false;
       for (int attempt = 0; attempt < 2; ++attempt) {
         failure = {};
         try {
@@ -289,10 +299,7 @@ namespace uos::decisions::handlers {
           if (deps.fetcher) input.fetcher = deps.fetcher;
           input.signal = signal;
           router::OpenRouterDispatchHooks hooks;
-          hooks.beforeDispatch = [context] {
-            if (context->beforeProviderDispatch) return context->beforeProviderDispatch("openrouter");
-            return rt::fulfilledTask(std::optional<api_key_policy::ApiKeyProviderDispatch>{});
-          };
+          hooks.beforeDispatch = [context, &admissionCommitted] { return beforeDecisionsDispatch(context, admissionCommitted); };
           hooks.onDispatch = [context, &dispatched] { dispatched = true; telemetry::recordAttemptedProvider(context.get(), "openrouter"); telemetry::recordFirstProviderDispatch(context.get()); };
           hooks.onHeaders = [context] { telemetry::recordFirstProviderHeaders(context.get()); };
           hooks.sentinelUpstreamRecorder = context->sentinelUpstreamRecorder;
@@ -300,9 +307,10 @@ namespace uos::decisions::handlers {
           rt::Promise<json::object> fetching(router::fetchOpenRouterDecisions(input));
           payload = co_await fetching.wait();
         } catch (...) { failure = std::current_exception(); }
-        if (!failure || attempt != 0 || dispatched || signal.aborted() || !isTransientPreDispatchFailure(failure)) break;
+        if (!failure || attempt != 0 || dispatched || admissionCommitted || signal.aborted() || !isTransientPreDispatchFailure(failure)) break;
         // Only retry a classified transient failure that provably never started
-        // transport. Cancellation, admission rejection and upstream errors do not retry.
+        // transport or committed admission: pre-transport cancellation releases the
+        // quota reservation, so the same request id cannot be admitted again.
         logDecisionsDispatchFailure(failure, *context, "openrouter_upstream_unreachable", false, true);
       }
       if (failure) co_return decisionsDispatchFailure(failure, *context, dispatched);
