@@ -651,7 +651,10 @@ namespace {
       const auto response = co_await std::move(sending); const auto payload = co_await response.json();
       outcome = json::object{{"status", response.status()}, {"body", payload}, {"attached", telemetry::getResponseTelemetry(response).has_value()}};
     } catch (...) { failure = std::current_exception(); }
-    if (failure) outcome = json::object{{"thrown", true}, {"identityMatches", failure == sentinel}};
+    if (failure) {
+      outcome = json::object{{"thrown", true}, {"identityMatches", failure == sentinel}};
+      rt::console::error("source-dispatch-failure", rt::jsonStringify(json::object{{"name", name}, {"reason", rt::reasonToString(failure)}}));
+    }
     co_await rt::sleep(1); const auto view = co_await health::getOpenRouterProviderHealth(); const auto& expected = row.at("expected");
     if (!rt::deepEqual(outcome, expected.at("outcome"))) rt::console::error("source-dispatch-diff", rt::jsonStringify(json::object{{"name", name}, {"field", "outcome"}, {"actual", outcome}, {"expected", expected.at("outcome")}}));
     EXPECT(rt::deepEqual(outcome, expected.at("outcome")));
