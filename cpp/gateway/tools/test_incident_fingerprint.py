@@ -35,6 +35,17 @@ CANONICAL_1456 = (
     '"completed":false,"framing_valid":true,"terminal":"response_failed"}'
 )
 
+INCIDENT_1459 = "feaa702a90e74f863885b3fbd42794e0c2749ec60e942171eab11e6d07aaecb1"
+CLASSIFICATION_1459 = {
+    "endpoint": "/v1/responses",
+    "method": "POST",
+    "status": 402,
+    "stream": False,
+    "completed": False,
+    "framing_valid": True,
+    "terminal": "error",
+}
+
 INCIDENT_1464 = "2a0bdf60a2e88f7730c03d05ee1fdfc795e7c2e04f677ef530ed4d094f0e1676"
 CANONICAL_1464 = (
     '{"endpoint":"/v1/responses","method":"POST","status":503,"stream":false,'
@@ -64,6 +75,13 @@ class IncidentFingerprintTests(unittest.TestCase):
         self.assertEqual(result, 0)
         self.assertEqual(output.getvalue(), CANONICAL_1456 + "\n")
 
+    def test_incident_1459_with_and_without_constraints(self):
+        self.assertEqual(DIAGNOSTIC.find_classifications(INCIDENT_1459), [CLASSIFICATION_1459])
+        self.assertEqual(
+            DIAGNOSTIC.find_classifications(INCIDENT_1459, "/v1/responses", "POST", "error"),
+            [CLASSIFICATION_1459],
+        )
+
     def test_incident_1464_matches_the_frozen_canonical_bytes(self):
         self.assertEqual(hashlib.sha256(CANONICAL_1464.encode("ascii")).hexdigest(), INCIDENT_1464)
         self.assertEqual(DIAGNOSTIC.decode(INCIDENT_1464), json.loads(CANONICAL_1464))
@@ -81,13 +99,29 @@ class IncidentFingerprintTests(unittest.TestCase):
                     json.dumps(classification, separators=(",", ":")), vector["classification"]
                 )
 
-    def test_terminal_allowlist_tracks_native_contract(self):
+    def test_domains_and_field_order_track_native_contract(self):
         header = (GATEWAY / "include/uos/sentinel/incident_outbox.hpp").read_text()
         match = re.search(r"SENTINEL_INCIDENT_TERMINAL_CATEGORIES\{([^}]+)\}", header)
         self.assertIsNotNone(match)
         self.assertEqual(
             tuple(re.findall(r'"([a-z_]+)"', match.group(1))),
             ("stream_framing",) + DIAGNOSTIC.TERMINALS,
+        )
+
+        self.assertEqual(
+            DIAGNOSTIC.TERMINAL_CATEGORIES, ("stream_framing",) + DIAGNOSTIC.TERMINALS
+        )
+        source = (GATEWAY / "src/sentinel/incident_outbox.cpp").read_text()
+        endpoints = re.search(r"INDEX_ENDPOINTS\{([^}]+)\}", source)
+        self.assertIsNotNone(endpoints)
+        self.assertEqual(
+            tuple(re.findall(r'"([^"]+)"', endpoints.group(1))) + ("other",),
+            DIAGNOSTIC.ENDPOINTS,
+        )
+        function = source.split("std::string sentinelIncidentClassification(", 1)[1]
+        function = function.split("return ", 1)[0]
+        self.assertEqual(
+            re.findall(r'classification\["([^"]+)"\]', function), list(CLASSIFICATION_1459)
         )
 
     def test_enumeration_preserves_normalization_and_framing_precedence(self):
@@ -135,6 +169,55 @@ class IncidentFingerprintTests(unittest.TestCase):
             result = DIAGNOSTIC.main(["--compact", INCIDENT_1464])
         self.assertEqual(result, 0)
         self.assertEqual(output.getvalue(), CANONICAL_1464 + "\n")
+
+    def test_cli_constraints_emit_match_report(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = DIAGNOSTIC.main(
+                [INCIDENT_1459, "--endpoint", "/v1/responses", "--terminal", "error"]
+            )
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {"fingerprint": INCIDENT_1459, "matches": [CLASSIFICATION_1459]},
+        )
+
+    def test_cli_matches_mode_can_search_the_full_domain(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = DIAGNOSTIC.main([INCIDENT_1459, "--matches"])
+        self.assertEqual(result, 0)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {"fingerprint": INCIDENT_1459, "matches": [CLASSIFICATION_1459]},
+        )
+
+    def test_cli_compact_mode_keeps_constrained_matches(self):
+        output = io.StringIO()
+        with contextlib.redirect_stdout(output):
+            result = DIAGNOSTIC.main([INCIDENT_1459, "--method", "POST", "--compact"])
+        self.assertEqual(result, 0)
+        expected = {"fingerprint": INCIDENT_1459, "matches": [CLASSIFICATION_1459]}
+        self.assertEqual(output.getvalue(), json.dumps(expected, separators=(",", ":")) + "\n")
+
+    def test_cli_mismatched_constraint_reports_no_matches(self):
+        output, errors = io.StringIO(), io.StringIO()
+        with contextlib.redirect_stdout(output), contextlib.redirect_stderr(errors):
+            result = DIAGNOSTIC.main([INCIDENT_1459, "--terminal", "http_error"])
+        self.assertEqual(result, 1)
+        self.assertEqual(json.loads(output.getvalue())["matches"], [])
+        self.assertIn("No v1 classification matches", errors.getvalue())
+
+    def test_cli_rejects_unbounded_constraints(self):
+        for flag, value in (
+            ("--endpoint", "https://ai.ubq.fi"),
+            ("--method", "GET"),
+            ("--terminal", "not-a-terminal"),
+        ):
+            with self.subTest(flag=flag), contextlib.redirect_stderr(io.StringIO()):
+                with self.assertRaises(SystemExit) as failure:
+                    DIAGNOSTIC.main([INCIDENT_1459, flag, value])
+                self.assertEqual(failure.exception.code, 2)
 
     def test_cli_rejects_malformed_fingerprints_without_output(self):
         output, errors = io.StringIO(), io.StringIO()

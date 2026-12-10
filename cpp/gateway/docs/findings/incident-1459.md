@@ -60,10 +60,11 @@ python3 -B cpp/gateway/tools/incident-fingerprint.py \
   --endpoint /v1/responses --method POST --terminal error
 ```
 
-Regression command: `python3 -B cpp/gateway/tools/incident_fingerprint_test.py`.
+Regression command: `python3 -B cpp/gateway/tools/test_incident_fingerprint.py`.
 Run tooling checks with a credential-free environment and the supported OS
 isolation. The tests cover the supplied fingerprint, domain/field-order parity
-with native source, status boundaries, framing precedence, and CLI failures.
+with native source, status boundaries, framing precedence, constrained and
+`--matches` reports, and CLI failures.
 
 ## Checkout validation (2026-12-08)
 
