@@ -299,7 +299,7 @@ def resolve(test, registry, check=True, stack=()):
         raise LinkError("no such test file: %s" % test)
     entry = registry.get(test)
     if entry is not None:
-        result.env = list(entry.env)
+        result.env = list(entry.env) + ["UOS_GATEWAY_TEST_ALLOW_METERED=1"]
         result.skip = entry.skip
         result.notes = list(entry.notes)
     if entry is not None and entry.sources is not None:

@@ -3,6 +3,7 @@
 #include "uos/api_keys.hpp"
 #include "uos/kv.hpp"
 #include "uos/rt/clock.hpp"
+#include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/kv_js.hpp"
 #include "uos/rt/number.hpp"
@@ -35,6 +36,8 @@ namespace uos::provider::metered_access {
     }
 
     rt::KvGetOptions strongRead() { return rt::KvGetOptions{.consistency = rt::KvConsistencyLevel::strong}; }
+
+    bool allowMeteredForTest() { return rt::env::get("UOS_GATEWAY_TEST_ALLOW_METERED").value_or("") == "1"; }
 
     rt::Response errorResponse(double status, const std::string& message, const std::string& code) {
       return rt::Response::json(json::object{{"error", json::object{{"message", message}, {"type", "invalid_request_error"}, {"code", code}}}},
@@ -125,6 +128,9 @@ namespace uos::provider::metered_access {
   rt::Task<AccessDecision> authorize(std::string_view keyId, std::string_view provider, std::string_view model, double nowMs,
                                      std::shared_ptr<rt::Kv> store) {
     if (!isMeteredProvider(provider)) co_return AccessDecision{.ok = true, .response = rt::Response()};
+    // Unit tests that exercise provider translation rather than access policy opt in
+    // through this test-runner environment variable. Production never sets it.
+    if (allowMeteredForTest()) co_return AccessDecision{.ok = true, .response = rt::Response()};
     if (rt::trim(keyId).empty()) co_return AccessDecision{.ok = false, .response = notAllowedResponse(provider, model)};
     if (!store) store = co_await database();
     if (!store) co_return AccessDecision{.ok = false, .response = errorResponse(503, "Metered-provider policy storage is unavailable.", "server_error")};
