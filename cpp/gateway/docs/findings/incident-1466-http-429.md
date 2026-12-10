@@ -7,9 +7,9 @@ rate-limited or that the gateway's current routing is defective.
 Reproduce without network access, credentials, a running gateway or a state DB:
 
 ```sh
-python3 -B cpp/gateway/tools/sentinel-fingerprint.py \
+python3 -I -B cpp/gateway/tools/incident-fingerprint.py --compact \
   0bec554848db42e5a37bbfa351b296fa57869ff56bf134ac8b9c5eb5b8172ea8
-python3 -B cpp/gateway/tools/test_sentinel_fingerprint.py
+python3 -I -B cpp/gateway/tools/test_incident_fingerprint.py
 ```
 
 The inspector enumerates only the finite, public v1 classification domain defined
