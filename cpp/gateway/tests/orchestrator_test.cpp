@@ -1,6 +1,7 @@
 // Links: (none)
 #include "uos/synthetic/orchestrator.hpp"
 
+#include "uos/rt/date.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/test.hpp"
 
@@ -15,6 +16,13 @@ TEST("orchestrator: static order and exact aliases are bounded") {
   EXPECT(!orchestrator::aliasGatewayId("gpt-6.2-astra"));
   EXPECT(!orchestrator::candidate("codex-auto-review"));
   EXPECT(!orchestrator::candidate("gpt-reserve"));
+  const auto* claude = orchestrator::candidate("claude-fable-5-2");
+  const auto* gemini = orchestrator::candidate("gemini-4-neon");
+  const auto* gpt = orchestrator::candidate("gpt-6.2-astra");
+  ASSERT(claude); ASSERT(gemini); ASSERT(gpt);
+  EXPECT_EQ(claude->max_reasoning_level, "max");
+  EXPECT_EQ(gemini->max_reasoning_level, "xhigh");
+  EXPECT_EQ(gpt->max_reasoning_level, "max");
 }
 
 TEST("orchestrator: AA ranking sorts known candidates and ignores unknown slugs") {
@@ -33,6 +41,9 @@ TEST("orchestrator: cooldowns skip without dispatch and auth clears on generatio
   EXPECT(!orchestrator::cooldownSuppressed(auth, 1000, std::string("generation-b")));
   const rt::Headers headers{{"retry-after", "110572"}};
   EXPECT_EQ(orchestrator::retryAfterMs(headers, 1000), std::optional<double>(110572000));
+  const double now = rt::Date::parse("2026-12-10T12:00:00Z");
+  const rt::Headers dateHeaders{{"retry-after", rt::Date(now + 60000).toUTCString()}};
+  EXPECT_EQ(orchestrator::retryAfterMs(dateHeaders, now), std::optional<double>(60000));
 }
 
 TEST("orchestrator: fallback classification stops at commitment and passes client errors") {
@@ -42,6 +53,7 @@ TEST("orchestrator: fallback classification stops at commitment and passes clien
   EXPECT(orchestrator::attemptDisposition(503, "", false) == D::retry);
   EXPECT(orchestrator::attemptDisposition(404, "", false) == D::retry);
   EXPECT(orchestrator::attemptDisposition(400, "claude_code_request_invalid", false) == D::retry);
+  EXPECT(orchestrator::attemptDisposition(400, "gemini_unsupported_content", false) == D::retry);
   EXPECT(orchestrator::attemptDisposition(400, "invalid_request_error", false) == D::client_error);
   EXPECT(orchestrator::attemptDisposition(500, "", true) == D::committed_failure);
   EXPECT(orchestrator::attemptDisposition(200, "", true) == D::delivered);
@@ -54,6 +66,10 @@ TEST("orchestrator: conversation pins are bounded, expire and switch") {
   orchestrator::recordConversationPin("thread", "gemini-4-neon", 1002);
   EXPECT_EQ(orchestrator::conversationPin("thread", 1003), std::optional<std::string>("gemini-4-neon"));
   EXPECT(!orchestrator::conversationPin("thread", 1000 + static_cast<double>(orchestrator::PIN_TTL_MS) + 10));
+  orchestrator::resetPinsForTest();
+  for (std::size_t index = 0; index < orchestrator::MAX_PINS + 8; ++index)
+    orchestrator::recordConversationPin("thread-" + std::to_string(index), "gpt-6.2-astra", 1000);
+  EXPECT_EQ(orchestrator::pinCountForTest(), orchestrator::MAX_PINS);
   orchestrator::resetPinsForTest();
 }
 
@@ -74,12 +90,33 @@ TEST("orchestrator: conversation key prefers the Codex cache key and thread meta
   EXPECT_EQ(orchestrator::conversationKey(request, json::object{}), "thread-1");
 }
 
-TEST("orchestrator: catalog intersection uses the minimum window and common levels") {
+TEST("orchestrator: every normal Codex effort is accepted and clamped per candidate") {
+  const auto* claude = orchestrator::candidate("claude-fable-5-2");
+  const auto* gemini = orchestrator::candidate("gemini-4-neon");
+  const auto* gpt = orchestrator::candidate("gpt-6.2-astra");
+  ASSERT(claude); ASSERT(gemini); ASSERT(gpt);
+  EXPECT_EQ(orchestrator::effortForCandidate(*claude, "max"), "max");
+  EXPECT_EQ(orchestrator::effortForCandidate(*claude, "xhigh"), "xhigh");
+  EXPECT_EQ(orchestrator::effortForCandidate(*gemini, "max"), "xhigh");
+  EXPECT_EQ(orchestrator::effortForCandidate(*gemini, "ultra"), "xhigh");
+  EXPECT_EQ(orchestrator::effortForCandidate(*gpt, "ultra"), "max");
+  EXPECT_EQ(orchestrator::effortForCandidate(*gpt, "xhigh"), "xhigh");
+  EXPECT_EQ(orchestrator::effortForCandidate(*gpt, "minimal"), "low");
+  EXPECT_EQ(orchestrator::effortForCandidate(*gpt, "none"), "low");
+  for (const auto level : {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}) EXPECT(orchestrator::isSupportedEffort(level));
+  EXPECT(!orchestrator::isSupportedEffort("banana"));
+  const auto record = orchestrator::withCandidateEffort(json::object{{"reasoning", json::object{{"effort", "ultra"}, {"summary", "auto"}}}}, "max");
+  EXPECT_EQ(rt::getString(*rt::getObject(record, "reasoning"), "effort"), std::optional<std::string_view>("max"));
+  EXPECT_EQ(rt::getString(*rt::getObject(record, "reasoning"), "summary"), std::optional<std::string_view>("auto"));
+}
+
+TEST("orchestrator: catalog advertises the normal Codex levels and minimum window") {
   const auto contract = orchestrator::catalogContract();
   EXPECT_EQ(contract.context_window, 200000);
-  EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"low", "medium", "high"}));
+  EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "ultra"}));
   EXPECT_EQ(contract.default_reasoning_level, "medium");
   EXPECT(orchestrator::isAdvertisedEffort("medium"));
-  EXPECT(!orchestrator::isAdvertisedEffort("max"));
+  EXPECT(orchestrator::isAdvertisedEffort("max"));
+  EXPECT(orchestrator::isAdvertisedEffort("ultra"));
   EXPECT_EQ(orchestrator::normalizeEffort("ultra"), "max");
 }

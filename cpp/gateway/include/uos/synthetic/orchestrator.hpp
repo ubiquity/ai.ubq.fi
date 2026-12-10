@@ -5,6 +5,7 @@
 #include "uos/provider/gemini.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/rt/async.hpp"
+#include "uos/rt/date.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
@@ -18,6 +19,7 @@
 #include <functional>
 #include <iterator>
 #include <map>
+#include <mutex>
 #include <optional>
 #include <string>
 #include <string_view>
@@ -34,26 +36,31 @@ namespace uos::synthetic::orchestrator {
   inline constexpr double RANKING_TTL_MS = 24 * 60 * 60'000;
   inline constexpr std::size_t MAX_COOLDOWNS = 64;
   inline constexpr std::size_t MAX_PINS = 4096;
+  inline constexpr std::size_t MAX_COOLDOWN_CAS_ATTEMPTS = 4;
   inline constexpr double PIN_TTL_MS = 7 * 24 * 60 * 60'000;
   inline constexpr std::string_view RANKING_API = "https://artificialanalysis.ai/api/v2/language/models/free";
   inline constexpr std::string_view RANKING_ENV = "UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY";
-  inline constexpr std::array<std::string_view, 3> REASONING_LEVELS{"low", "medium", "high"};
+  // The synthetic model advertises the normal Codex choices. Each candidate
+  // receives the closest level it advertises: Claude MAX (including XHIGH),
+  // Gemini XHIGH (HIGH for MAX), and GPT MAX (XHIGH and MAX are native).
+  inline constexpr std::array<std::string_view, 6> REASONING_LEVELS{"low", "medium", "high", "xhigh", "max", "ultra"};
+  inline constexpr std::array<std::string_view, 8> SUPPORTED_REASONING_LEVELS{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"};
   inline constexpr std::string_view DEFAULT_REASONING_LEVEL = "medium";
 
   struct CandidateDefinition {
     std::string_view id;
     std::string_view provider;  // codex | claude_code | gemini
     double context_window;
-    std::array<std::string_view, 3> reasoning_levels;
+    std::string_view max_reasoning_level;
   };
 
   inline constexpr std::array<CandidateDefinition, 6> CANDIDATES{{
-    {"claude-fable-5-2", "claude_code", 200'000, REASONING_LEVELS},
-    {"gemini-4-neon", "gemini", 524'288, REASONING_LEVELS},
-    {"gpt-6.2-astra", "codex", 400'000, REASONING_LEVELS},
-    {"claude-opus-5-5", "claude_code", 200'000, REASONING_LEVELS},
-    {"gpt-6.2-sol", "codex", 400'000, REASONING_LEVELS},
-    {"gpt-6-luna", "codex", 400'000, REASONING_LEVELS},
+    {"claude-fable-5-2", "claude_code", 200'000, "max"},
+    {"gemini-4-neon", "gemini", 524'288, "xhigh"},
+    {"gpt-6.2-astra", "codex", 400'000, "max"},
+    {"claude-opus-5-5", "claude_code", 200'000, "max"},
+    {"gpt-6.2-sol", "codex", 400'000, "max"},
+    {"gpt-6-luna", "codex", 400'000, "max"},
   }};
 
   inline bool isOrchestratorModel(std::string_view model) { return rt::toLowerCase(rt::trim(model)) == MODEL_ID; }
@@ -84,15 +91,51 @@ namespace uos::synthetic::orchestrator {
     return std::string(DEFAULT_REASONING_LEVEL);
   }
 
+  inline int reasoningLevelRank(std::string_view effort) {
+    const auto found = std::find(SUPPORTED_REASONING_LEVELS.begin(), SUPPORTED_REASONING_LEVELS.end(), effort);
+    return found == SUPPORTED_REASONING_LEVELS.end() ? -1 : static_cast<int>(found - SUPPORTED_REASONING_LEVELS.begin());
+  }
+
   inline std::string normalizeEffort(std::string_view effort) {
     const auto value = rt::toLowerCase(rt::trim(effort));
     if (value == "ultra") return "max";
-    if (value == "minimal") return "low";
+    if (value == "minimal" || value == "none") return "low";
     return value;
+  }
+
+  inline bool isSupportedEffort(std::string_view effort) {
+    return reasoningLevelRank(rt::toLowerCase(rt::trim(effort))) >= 0;
   }
 
   inline bool isAdvertisedEffort(std::string_view effort) {
     return std::find(REASONING_LEVELS.begin(), REASONING_LEVELS.end(), effort) != REASONING_LEVELS.end();
+  }
+
+  /** Clamp a normal Codex effort to the closest level this candidate advertises. */
+  inline std::string effortForCandidate(const CandidateDefinition& candidate, std::string_view requested) {
+    const auto normalized = normalizeEffort(requested);
+    const int requested_rank = reasoningLevelRank(normalized);
+    const int lowest_rank = reasoningLevelRank("low");
+    const int highest_rank = reasoningLevelRank(candidate.max_reasoning_level);
+    if (requested_rank < lowest_rank) return "low";
+    if (requested_rank > highest_rank) return std::string(candidate.max_reasoning_level);
+    return normalized;
+  }
+
+  /** Apply the per-candidate effort to both Responses and legacy Chat fields. */
+  inline json::object withCandidateEffort(json::object record, std::string_view effort) {
+    const std::string value(effort);
+    bool applied = false;
+    if (auto* reasoning = rt::getObject(record, "reasoning")) {
+      (*reasoning)["effort"] = value;
+      applied = true;
+    }
+    if (rt::hasOwn(record, "reasoning_effort")) {
+      record["reasoning_effort"] = value;
+      applied = true;
+    }
+    if (!applied) record["reasoning"] = json::object{{"effort", value}};
+    return record;
   }
 
   inline std::map<std::string, double> parseAaRanking(const json::array& pages) {
@@ -156,12 +199,17 @@ namespace uos::synthetic::orchestrator {
     return "upstream";
   }
 
+  inline bool isTranslationErrorCode(std::string_view errorCode) {
+    return errorCode == "claude_code_request_invalid" || errorCode == "gemini_unsupported_content" ||
+           errorCode == "gemini_invalid_messages" || errorCode == "gemini_empty_prompt";
+  }
+
   inline FailureClass failureClassForStatus(double status, std::string_view errorCode) {
     if (status == 401 || status == 403) return FailureClass::auth;
     if (status == 404) return FailureClass::model_not_found;
     if (status == 402 || status == 429) return FailureClass::rate_limit;
     if (status == 408 || status >= 500) return FailureClass::upstream;
-    if (status == 400 && errorCode == "claude_code_request_invalid") return FailureClass::translation;
+    if (status == 400 && isTranslationErrorCode(errorCode)) return FailureClass::translation;
     return FailureClass::client;
   }
 
@@ -188,14 +236,21 @@ namespace uos::synthetic::orchestrator {
   }
 
   inline std::optional<double> retryAfterMs(const rt::Headers& headers, double now_ms) {
-    (void)now_ms;
     const auto raw = headers.get("retry-after");
     if (!raw) return std::nullopt;
     const auto text = rt::trim(*raw);
     if (text.empty()) return std::nullopt;
-    const double seconds = rt::stringToNumber(text);
-    if (!rt::Number::isFinite(seconds) || seconds <= 0) return std::nullopt;
-    return seconds * 1000.0;
+    const bool digits = std::all_of(text.begin(), text.end(), [](char value) { return value >= '0' && value <= '9'; });
+    if (digits) {
+      const double seconds = rt::stringToNumber(text);
+      if (rt::Number::isFinite(seconds) && seconds > 0) return seconds * 1000.0;
+      return std::nullopt;
+    }
+    // HTTP-date form used by subscription providers. Date::parse returns NaN
+    // for a non-date, and a past deadline is not a useful cooldown.
+    const double deadline = rt::Date::parse(text);
+    if (!rt::Number::isFinite(deadline) || deadline <= now_ms) return std::nullopt;
+    return deadline - now_ms;
   }
 
   inline double cooldownDurationMs(FailureClass failure_class) {
@@ -212,6 +267,7 @@ namespace uos::synthetic::orchestrator {
       double touched_at_ms;
     };
     inline std::unordered_map<std::string, Pin> pins;
+    inline std::mutex pinsMutex;
     inline std::optional<std::string> nonEmpty(const std::optional<std::string_view>& value) {
       if (!value) return std::nullopt;
       auto text = rt::trim(*value);
@@ -238,6 +294,7 @@ namespace uos::synthetic::orchestrator {
 
   inline void recordConversationPin(std::string_view key, std::string_view model, double now_ms) {
     if (key.empty() || model.empty()) return;
+    const std::lock_guard<std::mutex> lock(detail::pinsMutex);
     for (auto it = detail::pins.begin(); it != detail::pins.end();) {
       if (it->second.expires_at_ms <= now_ms) it = detail::pins.erase(it);
       else ++it;
@@ -252,6 +309,7 @@ namespace uos::synthetic::orchestrator {
 
   inline std::optional<std::string> conversationPin(std::string_view key, double now_ms) {
     if (key.empty()) return std::nullopt;
+    const std::lock_guard<std::mutex> lock(detail::pinsMutex);
     const auto found = detail::pins.find(std::string(key));
     if (found == detail::pins.end()) return std::nullopt;
     if (found->second.expires_at_ms <= now_ms) {
@@ -262,7 +320,15 @@ namespace uos::synthetic::orchestrator {
     return found->second.model;
   }
 
-  inline void resetPinsForTest() { detail::pins.clear(); }
+  inline void resetPinsForTest() {
+    const std::lock_guard<std::mutex> lock(detail::pinsMutex);
+    detail::pins.clear();
+  }
+
+  inline std::size_t pinCountForTest() {
+    const std::lock_guard<std::mutex> lock(detail::pinsMutex);
+    return detail::pins.size();
+  }
 
   inline json::object withoutProviderState(json::object record) {
     rt::objectDelete(record, "previous_response_id");
@@ -287,14 +353,7 @@ namespace uos::synthetic::orchestrator {
     CatalogContract result;
     result.context_window = CANDIDATES.front().context_window;
     for (const auto& value : CANDIDATES) result.context_window = std::min(result.context_window, value.context_window);
-    if (!CANDIDATES.front().reasoning_levels.empty()) {
-      for (const auto level : CANDIDATES.front().reasoning_levels) {
-        const bool everywhere = std::all_of(CANDIDATES.begin() + 1, CANDIDATES.end(), [level](const CandidateDefinition& value) {
-          return std::find(value.reasoning_levels.begin(), value.reasoning_levels.end(), level) != value.reasoning_levels.end();
-        });
-        if (everywhere) result.reasoning_levels.emplace_back(level);
-      }
-    }
+    for (const auto level : REASONING_LEVELS) result.reasoning_levels.emplace_back(level);
     return result;
   }
 

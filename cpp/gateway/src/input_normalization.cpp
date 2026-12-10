@@ -298,7 +298,7 @@ namespace uos::input_normalization {
         {"supported_endpoints", json::array{"/v1/responses", "/v1/chat/completions"}},
         {"supported_reasoning_levels", strings(contract.reasoning_levels)},
         {"default_reasoning_effort", contract.default_reasoning_level},
-        {"reasoning_effort_wire_map", json::object{}},
+        {"reasoning_effort_wire_map", json::object{{"ultra", "max"}}},
         {"context_window_tokens", rt::makeNumber(contract.context_window)},
         {"max_context_window_tokens", rt::makeNumber(contract.context_window)},
         {"auto_compact_token_limit_tokens", rt::makeNumber(recent_model_context::deriveAutoCompactTokenLimit(contract.context_window))},

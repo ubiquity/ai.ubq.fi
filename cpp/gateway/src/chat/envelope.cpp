@@ -97,7 +97,8 @@ namespace {
       json::array levels;
       for (const auto& level : contract.reasoning_levels) levels.push_back(json::object{{"effort", level}, {"description", level}});
       metadata.record = json::object{{"slug", synthetic::orchestrator::MODEL_ID}, {"supported_reasoning_levels", std::move(levels)},
-                                     {"default_reasoning_level", contract.default_reasoning_level}};
+                                     {"default_reasoning_level", contract.default_reasoning_level},
+                                     {"reasoning_effort_wire_map", json::object{{"ultra", "max"}}}};
       metadata.reasoning = policy::getCodexModelReasoning(metadata.record);
       metadata.supportedEndpoints = std::vector<std::string>{"openai", "openai-response"};
     } else {
@@ -182,6 +183,10 @@ namespace {
   }
   rt::Task<Step<Dispatched>> dispatchAndPreflightChatCompletions(json::object body, rt::Request req, Model model, Options options, std::optional<std::string> clientVersion, std::string reasoning, std::vector<std::string> warnings, const tel::UsageContext* context, rt::AbortSignal downstream) {
     if (synthetic::orchestrator::isOrchestratorModel(model.model)) {
+      // The Chat adapter consumes one Responses SSE stream, then buffers or
+      // translates it for the client. Force the candidate request to stream even
+      // when the Chat client asked for a buffered completion.
+      body["stream"] = true;
       auto response = co_await synthetic::orchestrator::handleOrchestratorResponses(req, body, context);
       const auto provider = response.headers().get("x-uos-upstream").value_or("ubiquity");
       const auto providerWarnings = policy::responseWarnings(response);

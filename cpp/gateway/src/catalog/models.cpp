@@ -259,6 +259,7 @@ json::object buildOrchestratorCodexRecord() {
     {"supported_endpoint_types", json::array{"openai-response", "openai-chat"}},
     {"supported_reasoning_levels", std::move(levels)},
     {"default_reasoning_level", contract.default_reasoning_level},
+    {"reasoning_effort_wire_map", json::object{{"ultra", "max"}}},
     {"context_window", contract.context_window},
     {"max_context_window", contract.context_window},
     {"auto_compact_token_limit", recent_model_context::deriveAutoCompactTokenLimit(contract.context_window)},

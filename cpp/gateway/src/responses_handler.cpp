@@ -36,8 +36,14 @@
 #include "uos/subscription/gemini.hpp"
 #include "uos/provider/claude_code_quota.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
+#include "uos/provider/claude_code_models.hpp"
+#include "uos/models/codex_models_availability.hpp"
 #include "uos/kv.hpp"
 #include "uos/codex/auth.hpp"
+
+#include <array>
+#include <unordered_set>
+
 namespace uos::responses_handler {
 namespace {
   namespace tel = openai_telemetry;
@@ -624,52 +630,139 @@ rt::Task<Ranking> loadRanking() {
   co_return *rankingMemo;
 }
 
-rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
-  auto kvPromise = kv::getKv();
-  std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
-  if (!kv) co_return std::vector<ModelCooldown>{};
-  const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
-  auto reading = kv->get(HEALTH_KV_KEY, options);
-  const auto entry = co_await std::move(reading);
-  const auto raw = rt::storedJsonView(entry.value);
+bool isCooldownFailureClass(std::string_view value) {
+  static constexpr std::array<std::string_view, 7> classes{
+    "rate_limit", "auth", "model_not_found", "upstream", "translation", "transport", "stream"};
+  return std::find(classes.begin(), classes.end(), value) != classes.end();
+}
+
+std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_ms) {
   std::vector<ModelCooldown> result;
+  const auto raw = rt::storedJsonView(value);
+  if (!raw.is_object()) return result;
   const auto* rows = rt::getArray(raw, "rows");
-  if (!rows) co_return result;
-  const double now_ms = rt::dateNow();
+  if (!rows) return result;
   for (const auto& row : *rows) {
     const auto model = rt::getString(row, "model");
     const auto failure = rt::getString(row, "failure_class");
     const auto until = rt::getNumber(row, "until_ms");
-    if (!model || !failure || !until || *until <= now_ms) continue;
-    if (!candidate(*model)) continue;
+    if (!model || !failure || !until || !rt::Number::isFinite(*until) || *until <= now_ms) continue;
+    if (!candidate(*model) || !isCooldownFailureClass(*failure)) continue;
     std::optional<std::string> generation;
-    if (const auto value = rt::getString(row, "generation")) generation = std::string(*value);
+    if (const auto value = rt::getString(row, "generation"); value && value->size() <= 512) generation = std::string(*value);
     result.push_back(ModelCooldown{std::string(*model), std::string(*failure), *until, std::move(generation)});
     if (result.size() >= MAX_COOLDOWNS) break;
   }
-  co_return result;
+  return result;
+}
+
+rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
+  try {
+    auto kvPromise = kv::getKv();
+    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+    if (!kv) co_return std::vector<ModelCooldown>{};
+    const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+    auto reading = kv->get(HEALTH_KV_KEY, options);
+    const auto entry = co_await std::move(reading);
+    co_return parseCooldowns(entry.value, rt::dateNow());
+  } catch (...) {
+    // Availability evidence is a hint; a KV failure must not cancel inference.
+    co_return std::vector<ModelCooldown>{};
+  }
 }
 
 rt::Task<void> storeCooldown(const ModelCooldown& cooldown) {
   if (!candidate(cooldown.model) || cooldown.until_ms <= 0) co_return;
-  auto kvPromise = kv::getKv();
-  std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
-  if (!kv) co_return;
-  auto existing = co_await loadCooldowns();
-  const double now_ms = rt::dateNow();
-  std::vector<ModelCooldown> next;
-  for (auto& row : existing) if (row.model != cooldown.model && row.until_ms > now_ms) next.push_back(std::move(row));
-  if (cooldown.until_ms > now_ms) next.push_back(cooldown);
-  std::stable_sort(next.begin(), next.end(), [](const auto& left, const auto& right) { return left.until_ms < right.until_ms; });
-  if (next.size() > MAX_COOLDOWNS) next.erase(next.begin(), next.end() - static_cast<std::ptrdiff_t>(MAX_COOLDOWNS));
-  json::array rows;
-  for (const auto& row : next) {
-    json::object value{{"model", row.model}, {"failure_class", row.failure_class}, {"until_ms", row.until_ms}};
-    if (row.generation) value["generation"] = *row.generation;
-    rows.push_back(std::move(value));
+  try {
+    auto kvPromise = kv::getKv();
+    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+    if (!kv) co_return;
+    const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+    for (std::size_t attempt = 0; attempt < MAX_COOLDOWN_CAS_ATTEMPTS; ++attempt) {
+      auto reading = kv->get(HEALTH_KV_KEY, options);
+      const auto entry = co_await std::move(reading);
+      const double now_ms = rt::dateNow();
+      auto next = parseCooldowns(entry.value, now_ms);
+      next.erase(std::remove_if(next.begin(), next.end(), [&](const auto& row) { return row.model == cooldown.model; }), next.end());
+      if (cooldown.until_ms > now_ms) next.push_back(cooldown);
+      std::stable_sort(next.begin(), next.end(), [](const auto& left, const auto& right) { return left.until_ms < right.until_ms; });
+      if (next.size() > MAX_COOLDOWNS) next.resize(MAX_COOLDOWNS);
+      json::array rows;
+      for (const auto& row : next) {
+        json::object value{{"model", row.model}, {"failure_class", row.failure_class}, {"until_ms", row.until_ms}};
+        if (row.generation) value["generation"] = *row.generation;
+        rows.push_back(std::move(value));
+      }
+      const rt::KvValue value(json::object{{"rows", std::move(rows)}});
+      auto operation = kv->atomic();
+      operation->check(entry).set(HEALTH_KV_KEY, value);
+      auto committing = operation->commit();
+      const auto committed = co_await std::move(committing);
+      if (committed.ok) co_return;
+    }
+  } catch (...) {
+    // A cooldown is advisory; losing it must not fail the request or a fallback.
   }
-  const rt::KvValue value(json::object{{"rows", std::move(rows)}});
-  (void)co_await kv->set(HEALTH_KV_KEY, value);
+}
+
+rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready) {
+  const auto has = [&plan](std::string_view provider) {
+    return std::any_of(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; });
+  };
+  const auto erase = [&plan](std::string_view provider) {
+    plan.erase(std::remove_if(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; }), plan.end());
+  };
+
+  if (has("codex")) {
+    std::vector<std::string> accountIds;
+    try {
+      auto entry = co_await codex::auth::getAuthPoolEntry();
+      std::unordered_set<std::string> seen;
+      for (const auto& account : entry.pool.accounts) {
+        if (account.disabled.value_or(false) || account.account_id.empty()) continue;
+        if (seen.insert(account.account_id).second) accountIds.push_back(account.account_id);
+      }
+    } catch (...) {
+    }
+    if (accountIds.empty()) {
+      erase("codex");
+    } else {
+      (void)co_await models::codex_models_availability::loadCodexAccountModels();
+      for (auto it = plan.begin(); it != plan.end();) {
+        const auto* value = *it;
+        if (value->provider == "codex") {
+          const auto unavailable = models::codex_models_availability::codexModelUnavailableAccounts(std::string(value->id), accountIds);
+          if (unavailable.size() >= accountIds.size()) {
+            it = plan.erase(it);
+            continue;
+          }
+        }
+        ++it;
+      }
+    }
+  }
+
+  if (has("claude_code")) {
+    std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> catalog;
+    try {
+      catalog = co_await provider::claude_code_models::fetchClaudeCodeModels();
+    } catch (...) {
+    }
+    if (catalog && !catalog->stale.value_or(false)) {
+      const auto contains = [&catalog](std::string_view id) {
+        return std::any_of(catalog->models.begin(), catalog->models.end(), [id](const auto& model) { return model.id == id; });
+      };
+      for (auto it = plan.begin(); it != plan.end();) {
+        if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
+          it = plan.erase(it);
+          continue;
+        }
+        ++it;
+      }
+    }
+  }
+
+  if (has("gemini") && !gemini_ready) erase("gemini");
 }
 
 rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate_value) {
@@ -812,6 +905,7 @@ namespace {
       error = std::current_exception();
     }
     if (error) {
+      try { co_await iterator.return_(); } catch (...) {}
       if (signal.aborted()) std::rethrow_exception(error);
       co_return Gated{false, std::move(response)};
     }
@@ -830,12 +924,12 @@ namespace {
     if (candidate_value.provider == "gemini") {
       co_return co_await provider::gemini::handleGeminiResponses(req, record, model, usageContext);
     }
-    std::optional<openai_telemetry::UsageContext> context;
-    if (usageContext) {
-      context = *usageContext;
-      context->paidFallbackEnabled = false;
-    }
-    co_return co_await responses_handler::runOrdinaryResponsesTail(req, record, record, context ? &*context : nullptr);
+    openai_telemetry::UsageContext context;
+    if (usageContext) context = *usageContext;
+    // Even a direct handler call with no telemetry context must disable the
+    // ordinary paid fallback; an unset context is otherwise admitted.
+    context.paidFallbackEnabled = false;
+    co_return co_await responses_handler::runOrdinaryResponsesTail(req, record, record, &context);
   }
 
   struct Attempt {
@@ -891,12 +985,13 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
                                                    const openai_telemetry::UsageContext* usageContext,
                                                    OrchestratorOptions options) {
   if (!isOrchestratorModel(rt::getString(rawRecord, "model").value_or(""))) co_return unavailableResponse("The requested model is not the orchestrator.");
-  const auto requested_effort = normalizeEffort(requestedEffort(rawRecord));
+  const auto raw_effort = requestedEffort(rawRecord);
+  if (!isSupportedEffort(raw_effort)) co_return unsupportedEffortResponse(raw_effort);
+  const auto requested_effort = normalizeEffort(raw_effort);
   if (usageContext && usageContext->responseTelemetry) {
     usageContext->responseTelemetry->model = std::string(MODEL_ID);
     usageContext->responseTelemetry->reasoning = requested_effort;
   }
-  if (!isAdvertisedEffort(requested_effort)) co_return unsupportedEffortResponse(requested_effort);
 
   auto selectionPromise = provider::selection::loadProviderSelectionCached();
   const auto selection = co_await std::move(selectionPromise);
@@ -914,6 +1009,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     if (value->provider == "gemini" && !gemini_ready) continue;
     plan.push_back(value);
   }
+  co_await filterUnavailableCandidates(plan, gemini_ready);
   if (plan.empty()) co_return unavailableResponse();
 
   const auto key = conversationKey(req, rawRecord);
@@ -961,6 +1057,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     const auto model = std::string(candidate_value->id);
     const bool strip = !first_attempt || (pinned.has_value() && *pinned != model);
     auto record = strip ? withoutProviderState(rawRecord) : rawRecord;
+    record = withCandidateEffort(std::move(record), effortForCandidate(*candidate_value, requested_effort));
     auto attempt = co_await attemptCandidate(options, req, *candidate_value, record, usageContext);
     const auto token = model + ":" + failureClassName(attempt.failure_class);
     attempts.push_back(token);
