@@ -21,7 +21,7 @@
 namespace uos::provider::liquid {
   namespace {
     std::optional<std::string> nonEmptyKey(std::optional<std::string> value) {
-      if (!value) return std::nullopt;
+      if (!value || value->empty()) return std::nullopt;
       const std::string trimmed = rt::trim(*value);
       return trimmed.empty() ? std::nullopt : std::optional<std::string>(trimmed);
     }

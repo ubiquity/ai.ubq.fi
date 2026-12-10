@@ -84,7 +84,7 @@ namespace uos::decisions::handlers {
       const auto model = rt::trim(*value);
       // The direct Liquid upstream id has no vendor slash; it is still a
       // decisions-only id and every non-Liquid path rejects it.
-      const bool exactLiquidId = model == std::string(liquid::LIQUID_D1_ULTRA_MODEL);
+      const bool exactLiquidId = model.compare(liquid::LIQUID_D1_ULTRA_MODEL) == 0;
       if (model.empty() || static_cast<std::size_t>(rt::length(model)) > rt::limits::kModelIdCodeUnits ||
           (!DECISIONS_MODEL_PATTERN.test(model) && !exactLiquidId))
         return invalid("model must be an OpenRouter decision model id", "model");
