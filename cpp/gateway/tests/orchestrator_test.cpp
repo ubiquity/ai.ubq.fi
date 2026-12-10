@@ -4,6 +4,7 @@
 #include "uos/rt/json.hpp"
 #include "uos/rt/test.hpp"
 
+using namespace uos;
 using namespace uos::synthetic;
 
 TEST("orchestrator: static order and exact aliases are bounded") {
