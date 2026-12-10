@@ -157,7 +157,9 @@ namespace {
     co_await tel::recordErrorUsage(context).wait(); co_return upstream_wire::toPreHeaderErrorResponse(error, type, context && context->responseTelemetry ? context->responseTelemetry->provider : std::nullopt);
   }
   rt::Task<rt::Response> respondChatCompletionsUpstreamHttpFailure(rt::Response upstream, std::string provider, rt::AbortSignal signal, const tel::UsageContext* context, tel::MeteredTransportLifecycle lifecycle, std::function<void()> clear) {
-    lifecycle.terminal("response.failed", std::nullopt); tel::recordStreamTerminalType(context, "response.failed"); co_await tel::recordErrorUsage(context).wait();
+    // Settlement still needs a failed lifecycle terminal, but no Responses SSE
+    // terminal was observed: expose the actual HTTP failure to telemetry/Sentinel.
+    lifecycle.terminal("response.failed", std::nullopt); tel::recordStreamTerminalType(context, "http.error"); co_await tel::recordErrorUsage(context).wait();
     auto cleanup = rt::scopeExit(clear); rt::Promise<rt::Response> pending(upstream_wire::toOpenAiUpstreamErrorResponse(upstream, provider, signal)); const auto normalized = co_await pending.wait();
     co_return tel::attachResponseTelemetry(normalized, context && context->responseTelemetry ? context->responseTelemetry : tel::createResponseTelemetryState());
   }
