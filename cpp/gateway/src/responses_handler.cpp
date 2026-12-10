@@ -918,18 +918,17 @@ namespace {
   }
 
   rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition& candidate_value, const std::string& model,
-                                         const json::object& rawRecord, const openai_telemetry::UsageContext* usageContext) {
-    auto record = rawRecord;
-    record["model"] = model;
+                                         json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
+    rawRecord["model"] = model;
     if (candidate_value.provider == "gemini") {
-      co_return co_await provider::gemini::handleGeminiResponses(req, record, model, usageContext);
+      co_return co_await provider::gemini::handleGeminiResponses(req, rawRecord, model, usageContext);
     }
     openai_telemetry::UsageContext context;
     if (usageContext) context = *usageContext;
     // Even a direct handler call with no telemetry context must disable the
     // ordinary paid fallback; an unset context is otherwise admitted.
     context.paidFallbackEnabled = false;
-    co_return co_await responses_handler::runOrdinaryResponsesTail(req, record, record, &context);
+    co_return co_await responses_handler::runOrdinaryResponsesTail(req, rawRecord, rawRecord, &context);
   }
 
   struct Attempt {
@@ -939,12 +938,12 @@ namespace {
   };
 
   rt::Task<Attempt> attemptCandidate(const OrchestratorOptions& options, rt::Request req, const CandidateDefinition& candidate_value,
-                                     const json::object& rawRecord, const openai_telemetry::UsageContext* usageContext) {
+                                     json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
     const auto dispatch = options.dispatch ? options.dispatch : OrchestratorDispatch(defaultDispatch);
     std::optional<rt::Response> response;
     rt::Reason error;
     try {
-      auto task = dispatch(req, candidate_value, std::string(candidate_value.id), rawRecord, usageContext);
+      auto task = dispatch(req, candidate_value, std::string(candidate_value.id), std::move(rawRecord), usageContext);
       response = co_await std::move(task);
     } catch (...) {
       error = std::current_exception();

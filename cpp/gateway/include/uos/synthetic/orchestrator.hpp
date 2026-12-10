@@ -385,7 +385,7 @@ namespace uos::synthetic::orchestrator {
   rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate);
 
   using OrchestratorDispatch = std::function<rt::Task<rt::Response>(rt::Request, const CandidateDefinition&, const std::string&,
-                                                                     const json::object&, const openai_telemetry::UsageContext*)>;
+                                                                     json::object, const openai_telemetry::UsageContext*)>;
   struct OrchestratorOptions {
     OrchestratorDispatch dispatch{};
   };
