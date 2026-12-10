@@ -164,7 +164,7 @@ namespace uos::provider::liquid {
         request.headers = rt::Headers{{"accept", "application/json"}, {"authorization", "Bearer " + *apiKey}, {"content-type", "application/json"}};
         request.body = rt::jsonStringify(input.body);
         request.signal = signal;
-        rt::RequestInfo destination(std::string(LIQUID_DECISIONS_URL));
+        rt::RequestInfo destination{std::string(LIQUID_DECISIONS_URL)};
         rt::Promise<rt::Response> transport(fetcher(destination, request));
         response = co_await transport.wait();
       } catch (...) {
