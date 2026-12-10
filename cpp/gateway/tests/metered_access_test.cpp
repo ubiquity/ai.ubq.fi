@@ -50,6 +50,8 @@ ASYNC_TEST("metered access denies every provider by default and accepts subscrip
 
   AWAIT(subscription, metered::authorize("key-1", "codex", "gpt-6.1-sol", NOW, store));
   EXPECT(subscription.ok);
+  AWAIT(claude, metered::authorize("key-1", "claude_code", "claude-fable-5-2", NOW, store));
+  EXPECT(claude.ok);
   AWAIT(gemini, metered::authorize("key-1", "gemini", "gemini-4-neon", NOW, store));
   EXPECT(gemini.ok);
   uos::kv::setKvForTest(nullptr);

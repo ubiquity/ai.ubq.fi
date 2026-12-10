@@ -1,5 +1,6 @@
 // Port of src/responses-handler.ts.
 #include "uos/responses_handler.hpp"
+#include "uos/http.hpp"
 #include "uos/responses_native_headers.hpp"
 #include "uos/responses_buffered.hpp"
 #include "uos/provider/lithos_handlers.hpp"
@@ -12,9 +13,11 @@
 #include "uos/provider/venice.hpp"
 #include "uos/provider/venice_handlers.hpp"
 #include "uos/provider/metered_access.hpp"
+#include "uos/deepseek/context_admission_failure.hpp"
 #include "uos/deepseek/handlers.hpp"
 #include "uos/deepseek/waterfall_handler.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/codex/index.hpp"
 #include "uos/paid_fallback/removed_provider.hpp"
@@ -27,6 +30,23 @@
 #include "uos/rt/clock.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/kv_js.hpp"
+#include "uos/rt/text_codec.hpp"
+#include "uos/rt/fetch.hpp"
+#include "uos/rt/env.hpp"
+#include "uos/subscription/gemini.hpp"
+#include "uos/provider/claude_code_quota.hpp"
+#include "uos/provider/claude_code_accounts.hpp"
+#include "uos/provider/claude_code_models.hpp"
+#include "uos/models/codex_models_availability.hpp"
+#include "uos/models/codex_models_fetch.hpp"
+#include "uos/request_policy.hpp"
+#include "uos/kv.hpp"
+#include "uos/codex/auth.hpp"
+
+#include <array>
+#include <unordered_set>
+
 namespace uos::responses_handler {
 namespace {
   namespace tel = openai_telemetry;
@@ -424,6 +444,10 @@ namespace {
     const auto invalid = reqs::validateResponsesRequestFields(rawRecord, rawRecord, extensions ? &*extensions : nullptr); if (invalid) co_return *invalid;
     const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
     const auto requested = rt::trim(rt::getString(rawRecord, "model").value_or(""));
+    if (synthetic::orchestrator::isOrchestratorModel(requested)) {
+      auto task = synthetic::orchestrator::handleOrchestratorResponses(req, std::move(rawRecord), dispatch);
+      co_return co_await std::move(task);
+    }
     if (provider::venice::isVeniceModel(requested)) {
       auto selecting = provider::selection::loadProviderSelectionCached();
       const auto selection = co_await std::move(selecting);
@@ -500,4 +524,616 @@ rt::Task<rt::Response> runResponsesHandler(rt::Request req, const tel::UsageCont
   auto task = tel::runWithResponseTelemetry(source, run); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult16 = co_await pending.wait(); co_return awaitedResult16;
 }
 rt::Task<rt::Response> handleResponses(rt::Request req, const tel::UsageContext* context) { auto task = runResponsesHandler(req, context); auto awaitedResult17 = co_await std::move(task); co_return awaitedResult17; }
+}
+
+// Synthetic orchestrator implementation. It lives in this translation unit so every
+// existing Responses/Chat test closure already links the route it exercises.
+namespace uos::synthetic::orchestrator {
+namespace {
+  constexpr std::string_view RANKING_API_KEY_HEADER = "x-api-key";
+  constexpr std::size_t MAX_AA_PAGES = 3;
+  constexpr double AA_PAGE_TIMEOUT_MS = 4'000;
+  inline const rt::KvKey RANKING_KV_KEY{"uos_ai", "orchestrator_ranking", "v1"};
+  inline const rt::KvKey HEALTH_KV_KEY{"uos_ai", "orchestrator_model_health", "v1"};
+
+  std::optional<Ranking> rankingMemo;
+
+  Ranking parseStoredRanking(const rt::KvValue& value) {
+    Ranking result;
+    const auto raw = rt::storedJsonView(value);
+    if (!raw.is_object()) return result;
+    result.generated_at_ms = rt::getNumber(raw, "generated_at_ms").value_or(0);
+    if (const auto* rows = rt::getArray(raw, "rows")) {
+      for (const auto& row : *rows) {
+        const auto slug = rt::getString(row, "slug");
+        const auto score = rt::getNumber(row, "score");
+        if (!slug || !score || !rt::Number::isFinite(*score)) continue;
+        if (const auto mapped = aliasGatewayId(rt::trim(*slug))) result.scores[*mapped] = *score;
+      }
+    }
+    return result;
+  }
+
+  rt::Task<Ranking> readStoredRanking(std::shared_ptr<rt::Kv> kv) {
+    if (!kv) co_return Ranking{};
+    const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+    auto reading = kv->get(RANKING_KV_KEY, options);
+    const auto entry = co_await std::move(reading);
+    co_return parseStoredRanking(entry.value);
+  }
+
+  rt::Task<void> storeRanking(std::shared_ptr<rt::Kv> kv, const std::map<std::string, double>& scores, double generated_at_ms) {
+    if (!kv) co_return;
+    json::array rows;
+    for (const auto& [gateway, score] : scores) {
+      std::string slug;
+      for (const auto& candidate : CANDIDATES) {
+        if (candidate.id != gateway) continue;
+        if (candidate.id == "gpt-6.2-astra") slug = "gpt-6-2-astra";
+        else if (candidate.id == "gpt-6.2-sol") slug = "gpt-6-2-sol";
+        else slug = std::string(candidate.id);
+        break;
+      }
+      if (!slug.empty()) rows.push_back(json::object{{"slug", slug}, {"score", score}});
+    }
+    const rt::KvValue value(json::object{{"generated_at_ms", generated_at_ms}, {"rows", std::move(rows)}});
+    (void)co_await kv->set(RANKING_KV_KEY, value);
+  }
+
+  rt::Task<std::optional<json::value>> fetchAaPage(const std::string& key, int page) {
+    rt::RequestInit init;
+    init.method = "GET";
+    init.headers = rt::Headers{{"accept", "application/json"}, {std::string(RANKING_API_KEY_HEADER), key}};
+    init.signal = rt::AbortSignal::timeout(AA_PAGE_TIMEOUT_MS);
+    rt::RequestInfo input(std::string(RANKING_API) + "?page=" + rt::numberToString(page));
+    rt::Response response = co_await rt::fetch(std::move(input), std::move(init));
+    if (!response.ok()) co_return std::nullopt;
+    auto text = co_await response.text();
+    try {
+      co_return rt::jsonParse(text);
+    } catch (...) {
+      co_return std::nullopt;
+    }
+  }
+
+  rt::Task<Ranking> refreshRanking(std::shared_ptr<rt::Kv> kv, const std::string& key, const Ranking& previous) {
+    json::array pages;
+    for (int page = 1; page <= static_cast<int>(MAX_AA_PAGES); ++page) {
+      auto value = co_await fetchAaPage(key, page);
+      if (!value) break;
+      pages.push_back(*value);
+      const auto* pagination = rt::getObject(*value, "pagination");
+      if (pagination) {
+        if (const auto hasMore = rt::getBool(*pagination, "has_more"); hasMore && !*hasMore) break;
+        if (const auto totalPages = rt::getNumber(*pagination, "total_pages"); totalPages && page >= *totalPages) break;
+      }
+      const auto* data = rt::getArray(*value, "data");
+      if (!data || data->empty()) break;
+      if (parseAaRanking(pages).size() >= CANDIDATES.size()) break;
+    }
+    if (pages.empty()) co_return previous;
+    auto scores = parseAaRanking(pages);
+    if (scores.empty()) co_return previous;
+    const double generated_at_ms = rt::dateNow();
+    co_await storeRanking(kv, scores, generated_at_ms);
+    co_return Ranking{generated_at_ms, std::move(scores)};
+  }
+}
+
+rt::Task<Ranking> loadRanking() {
+  auto kvPromise = kv::getKv();
+  std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+  if (!rankingMemo) rankingMemo = co_await readStoredRanking(kv);
+  const double now_ms = rt::dateNow();
+  if (rankingMemo->generated_at_ms > 0 && now_ms - rankingMemo->generated_at_ms < RANKING_TTL_MS) co_return *rankingMemo;
+  const auto key = rt::env::get(std::string(RANKING_ENV));
+  if (!key || key->empty()) co_return *rankingMemo;
+  try {
+    Ranking refreshed = co_await refreshRanking(kv, *key, *rankingMemo);
+    if (!refreshed.scores.empty()) rankingMemo = std::move(refreshed);
+  } catch (...) {
+    // The last good ranking or the static order remains authoritative.
+  }
+  // Throttle the next attempt even when the fetch failed; the last good scores,
+  // if any, remain in use without turning every request into an AA fetch.
+  rankingMemo->generated_at_ms = now_ms;
+  co_return *rankingMemo;
+}
+
+bool isCooldownFailureClass(std::string_view value) {
+  static constexpr std::array<std::string_view, 7> classes{
+    "rate_limit", "auth", "model_not_found", "upstream", "translation", "transport", "stream"};
+  return std::find(classes.begin(), classes.end(), value) != classes.end();
+}
+
+std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_ms) {
+  std::vector<ModelCooldown> result;
+  const auto raw = rt::storedJsonView(value);
+  if (!raw.is_object()) return result;
+  const auto* rows = rt::getArray(raw, "rows");
+  if (!rows) return result;
+  for (const auto& row : *rows) {
+    const auto model = rt::getString(row, "model");
+    const auto failure = rt::getString(row, "failure_class");
+    const auto until = rt::getNumber(row, "until_ms");
+    if (!model || !failure || !until || !rt::Number::isFinite(*until) || *until <= now_ms) continue;
+    if (!candidate(*model) || !isCooldownFailureClass(*failure)) continue;
+    std::optional<std::string> generation;
+    if (const auto generation_value = rt::getString(row, "generation"); generation_value && generation_value->size() <= 512) generation = std::string(*generation_value);
+    result.push_back(ModelCooldown{std::string(*model), std::string(*failure), *until, std::move(generation)});
+    if (result.size() >= MAX_COOLDOWNS) break;
+  }
+  return result;
+}
+
+rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
+  try {
+    auto kvPromise = kv::getKv();
+    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+    if (!kv) co_return std::vector<ModelCooldown>{};
+    const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+    auto reading = kv->get(HEALTH_KV_KEY, options);
+    const auto entry = co_await std::move(reading);
+    co_return parseCooldowns(entry.value, rt::dateNow());
+  } catch (...) {
+    // Availability evidence is a hint; a KV failure must not cancel inference.
+    co_return std::vector<ModelCooldown>{};
+  }
+}
+
+rt::Task<void> storeCooldown(const ModelCooldown& cooldown) {
+  if (!candidate(cooldown.model) || cooldown.until_ms <= 0) co_return;
+  try {
+    auto kvPromise = kv::getKv();
+    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+    if (!kv) co_return;
+    const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+    for (std::size_t attempt = 0; attempt < MAX_COOLDOWN_CAS_ATTEMPTS; ++attempt) {
+      auto reading = kv->get(HEALTH_KV_KEY, options);
+      const auto entry = co_await std::move(reading);
+      const double now_ms = rt::dateNow();
+      auto next = parseCooldowns(entry.value, now_ms);
+      next.erase(std::remove_if(next.begin(), next.end(), [&](const auto& row) { return row.model == cooldown.model; }), next.end());
+      if (cooldown.until_ms > now_ms) next.push_back(cooldown);
+      std::stable_sort(next.begin(), next.end(), [](const auto& left, const auto& right) { return left.until_ms < right.until_ms; });
+      if (next.size() > MAX_COOLDOWNS) next.resize(MAX_COOLDOWNS);
+      json::array rows;
+      for (const auto& row : next) {
+        json::object value{{"model", row.model}, {"failure_class", row.failure_class}, {"until_ms", row.until_ms}};
+        if (row.generation) value["generation"] = *row.generation;
+        rows.push_back(std::move(value));
+      }
+      const rt::KvValue value(json::object{{"rows", std::move(rows)}});
+      auto operation = kv->atomic();
+      operation->check(entry).set(HEALTH_KV_KEY, value);
+      auto committing = operation->commit();
+      const auto committed = co_await std::move(committing);
+      if (committed.ok) co_return;
+    }
+  } catch (...) {
+    // A cooldown is advisory; losing it must not fail the request or a fallback.
+  }
+}
+
+rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready) {
+  const auto has = [&plan](std::string_view provider) {
+    return std::any_of(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; });
+  };
+  const auto erase = [&plan](std::string_view provider) {
+    plan.erase(std::remove_if(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; }), plan.end());
+  };
+
+  if (has("codex")) {
+    std::vector<std::string> accountIds;
+    try {
+      auto entry = co_await codex::auth::getAuthPoolEntry();
+      std::unordered_set<std::string> seen;
+      for (const auto& account : entry.pool.accounts) {
+        if (account.disabled.value_or(false) || account.account_id.empty()) continue;
+        if (seen.insert(account.account_id).second) accountIds.push_back(account.account_id);
+      }
+    } catch (...) {
+    }
+    if (accountIds.empty()) {
+      erase("codex");
+    } else {
+      // The ordinary tail validates a Codex model against this same full
+      // snapshot before it opens any upstream request. Match that rule here so
+      // an id the catalog no longer publishes is skipped instead of spending a
+      // dispatch on a local 404 and persisting a 24h model_not_found cooldown.
+      std::optional<models::codex_models::CodexModelsSnapshot> catalog;
+      try {
+        catalog = co_await models::codex_models_fetch::loadCodexModelsSnapshot();
+      } catch (...) {
+      }
+      std::unordered_set<std::string> catalogIds;
+      bool catalogHasModels = false;
+      if (catalog) {
+        if (const auto* rows = rt::getArray(*catalog, "models"); rows && !rows->empty()) {
+          catalogHasModels = true;
+          for (const auto& row : *rows) {
+            if (!row.is_object()) continue;
+            if (const auto id = request_policy::modelIdFromSnapshotRecord(row.get_object())) catalogIds.insert(*id);
+          }
+        }
+      }
+      const auto listedInCatalog = [&](std::string_view id) {
+        if (!catalog || !catalogHasModels) return true;
+        return catalogIds.contains(std::string(id));
+      };
+      (void)co_await models::codex_models_availability::loadCodexAccountModels();
+      for (auto it = plan.begin(); it != plan.end();) {
+        const auto* value = *it;
+        if (value->provider == "codex") {
+          if (!listedInCatalog(value->id) && !request_policy::isAdditionalTrustedCodexModel(std::string(value->id))) {
+            it = plan.erase(it);
+            continue;
+          }
+          const auto unavailable = models::codex_models_availability::codexModelUnavailableAccounts(std::string(value->id), accountIds);
+          if (unavailable.size() >= accountIds.size()) {
+            it = plan.erase(it);
+            continue;
+          }
+        }
+        ++it;
+      }
+    }
+  }
+
+  if (has("claude_code")) {
+    std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> catalog;
+    try {
+      catalog = co_await provider::claude_code_models::fetchClaudeCodeModels();
+    } catch (...) {
+    }
+    if (catalog && !catalog->stale.value_or(false)) {
+      const auto contains = [&catalog](std::string_view id) {
+        return std::any_of(catalog->models.begin(), catalog->models.end(), [id](const auto& model) { return model.id == id; });
+      };
+      for (auto it = plan.begin(); it != plan.end();) {
+        if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
+          it = plan.erase(it);
+          continue;
+        }
+        ++it;
+      }
+    }
+  }
+
+  if (has("gemini") && !gemini_ready) erase("gemini");
+}
+
+rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate_value) {
+  try {
+    if (candidate_value.provider == "codex") {
+      auto entry = co_await codex::auth::getAuthPoolEntry();
+      if (entry.entry && entry.entry->versionstamp) co_return std::string("codex:") + *entry.entry->versionstamp;
+      co_return std::nullopt;
+    }
+    auto kvPromise = kv::getKv();
+    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+    if (!kv) co_return std::nullopt;
+    if (candidate_value.provider == "claude_code") {
+      auto reading = provider::claude_code_accounts::readClaudeCodeAccountStore(kv);
+      const auto store = co_await std::move(reading);
+      if (!store) co_return std::nullopt;
+      std::string active;
+      if (store->active_account_id) active = *store->active_account_id;
+      for (const auto& account : store->accounts) {
+        if (!active.empty() && account.account_id != active) continue;
+        co_return std::string("claude:") + account.evidence_generation + ":" + rt::numberToString(store->updated_at_ms);
+      }
+      co_return std::string("claude:") + rt::numberToString(store->updated_at_ms);
+    }
+    if (candidate_value.provider == "gemini") {
+      auto reading = kv->get(uos::subscription::gemini::geminiSubscriptionRosterKey());
+      const auto entry = co_await std::move(reading);
+      if (entry.versionstamp) co_return std::string("gemini:") + *entry.versionstamp;
+    }
+  } catch (...) {
+  }
+  co_return std::nullopt;
+}
+
+}
+
+namespace uos::synthetic::orchestrator {
+namespace {
+  namespace rs = responses_stream;
+  namespace fs = responses_failover_stream;
+
+  std::string providerRoute(std::string_view provider) {
+    if (provider == "codex") return "chatgpt_codex";
+    if (provider == "claude_code") return "claude_code";
+    if (provider == "gemini") return "gemini";
+    return std::string(provider);
+  }
+
+  rt::Response unsupportedEffortResponse(const std::string& effort) {
+    std::vector<std::string> levels;
+    for (const auto level : REASONING_LEVELS) levels.emplace_back(level);
+    return http::openaiError(400, "The model '" + std::string(MODEL_ID) + "' supports reasoning efforts " + rt::join(levels, ", ") +
+                                      "; '" + effort + "' is not supported.", "unsupported_reasoning_effort",
+                             {.param = std::optional<std::string>("reasoning.effort")});
+  }
+
+  rt::Response unavailableResponse(const std::string& message = "No orchestrator subscription candidate is enabled and configured.") {
+    return http::openaiError(503, message, "orchestrator_unavailable", {.type = "server_error"});
+  }
+
+  rt::Response coolingDownResponse(double retry_at_ms) {
+    rt::Headers headers;
+    const double seconds = std::max(1.0, std::ceil((retry_at_ms - rt::dateNow()) / 1000.0));
+    headers.set("Retry-After", rt::numberToString(seconds));
+    return http::openaiError(503, "Every orchestrator candidate is cooling down after an availability failure.", "orchestrator_cooling_down",
+                             {.type = "server_error", .headers = std::move(headers)});
+  }
+
+  rt::Response decorate(rt::Response response, std::string_view requested, std::string_view served,
+                        const std::vector<std::string>& attempts, std::string_view provider) {
+    const std::string attempted = rt::join(attempts, ",");
+    if (deepseek::context_admission_failure::isLocalContextAdmissionFailure(response)) {
+      response.headers().set("x-uos-orchestrator-requested", std::string(requested));
+      response.headers().set("x-uos-orchestrator-attempts", attempted);
+      if (!served.empty()) response.headers().set("x-uos-orchestrator-served", std::string(served));
+      return response;
+    }
+    auto headers = response.headers();
+    headers.set("x-uos-orchestrator-requested", std::string(requested));
+    headers.set("x-uos-orchestrator-attempts", attempted);
+    if (!served.empty()) headers.set("x-uos-orchestrator-served", std::string(served));
+    if (!provider.empty() && !headers.get("x-uos-upstream")) headers.set("x-uos-upstream", std::string(provider));
+    return rt::Response(rt::bodyInit(response.body()), {.status = response.status(), .statusText = response.statusText(), .headers = std::move(headers)});
+  }
+
+  rt::Task<std::string> responseErrorCode(const rt::Response& response) {
+    if (response.status() != 400) co_return std::string{};
+    try {
+      auto clone = response.clone();
+      const auto text = co_await clone.text();
+      const auto payload = rt::jsonParse(text);
+      if (const auto* error = rt::getObject(payload, "error")) {
+        if (const auto code = rt::getString(*error, "code")) co_return std::string(*code);
+      }
+    } catch (...) {
+    }
+    co_return std::string{};
+  }
+
+  rt::Task<void> pumpPrepared(rs::ResponsesStreamIterator iterator, rt::ReadableStreamDefaultController<rt::Bytes> controller) {
+    try {
+      for (;;) {
+        auto next = co_await iterator.next();
+        if (next.done) break;
+        controller.enqueue(rt::TextEncoder().encode(next.value->raw));
+      }
+      controller.close();
+    } catch (...) {
+      controller.error(std::current_exception());
+    }
+  }
+
+  rt::Response replayPreparedResponses(rt::Response response, fs::PreparedResponsesStream prepared) {
+    rt::UnderlyingSource<rt::Bytes> source;
+    source.start = [prepared](rt::ReadableStreamDefaultController<rt::Bytes> controller) {
+      for (const auto& event : prepared.buffered) controller.enqueue(rt::TextEncoder().encode(event.raw));
+      rt::spawn(pumpPrepared(prepared.iterator, controller));
+    };
+    source.cancel = [iterator = prepared.iterator](rt::Reason) { rt::spawn(iterator.return_(), rt::ignoreRejection); };
+    rt::ByteStream stream(source);
+    return rt::Response(stream, {.status = response.status(), .statusText = response.statusText(), .headers = response.headers()});
+  }
+
+  struct Gated {
+    bool committed = false;
+    rt::Response response;
+  };
+
+  rt::Task<Gated> gateStreamingHop(rt::Response response, rt::AbortSignal signal) {
+    if (!response.ok() || !response.body() || !rt::includes(response.headers().get("content-type").value_or(""), "text/event-stream")) {
+      co_return Gated{true, std::move(response)};
+    }
+    auto iterator = rs::readResponsesStream(*response.body(), signal);
+    std::optional<fs::PreparedResponsesStream> prepared;
+    rt::Reason error;
+    try {
+      auto task = fs::prepareResponsesStreamForCommit(iterator);
+      prepared = co_await std::move(task);
+    } catch (...) {
+      error = std::current_exception();
+    }
+    if (error) {
+      try { co_await iterator.return_(); } catch (...) {}
+      if (signal.aborted()) std::rethrow_exception(error);
+      co_return Gated{false, std::move(response)};
+    }
+    if (!prepared->semantic && prepared->terminal && (prepared->terminal->type == "response.failed" || prepared->terminal->type == "error")) {
+      try { co_await iterator.return_(); } catch (...) {}
+      co_await rt::microtask();
+      co_return Gated{false, std::move(response)};
+    }
+    co_return Gated{true, replayPreparedResponses(std::move(response), *prepared)};
+  }
+
+  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition& candidate_value, std::string model,
+                                         json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
+    rawRecord["model"] = model;
+    if (candidate_value.provider == "gemini") {
+      co_return co_await provider::gemini::handleGeminiResponses(req, rawRecord, model, usageContext);
+    }
+    openai_telemetry::UsageContext context;
+    if (usageContext) context = *usageContext;
+    // Even a direct handler call with no telemetry context must disable the
+    // ordinary paid fallback; an unset context is otherwise admitted.
+    context.paidFallbackEnabled = false;
+    co_return co_await responses_handler::runOrdinaryResponsesTail(req, rawRecord, rawRecord, &context);
+  }
+
+  struct Attempt {
+    AttemptDisposition disposition = AttemptDisposition::retry;
+    FailureClass failure_class = FailureClass::upstream;
+    rt::Response response;
+  };
+
+  rt::Task<Attempt> attemptCandidate(const OrchestratorOptions& options, rt::Request req, const CandidateDefinition& candidate_value,
+                                     json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
+    const auto dispatch = options.dispatch ? options.dispatch : OrchestratorDispatch(defaultDispatch);
+    std::optional<rt::Response> response;
+    rt::Reason error;
+    try {
+      auto task = dispatch(req, candidate_value, std::string(candidate_value.id), std::move(rawRecord), usageContext);
+      response = co_await std::move(task);
+    } catch (...) {
+      error = std::current_exception();
+    }
+    if (error) {
+      if (req.signal().aborted()) std::rethrow_exception(error);
+      co_return Attempt{AttemptDisposition::retry, FailureClass::transport, unavailableResponse("The orchestrator candidate failed before responding.")};
+    }
+    if (deepseek::context_admission_failure::isLocalContextAdmissionFailure(*response)) {
+      co_return Attempt{AttemptDisposition::delivered, FailureClass::client, std::move(*response)};
+    }
+    const auto code = co_await responseErrorCode(*response);
+    const auto disposition = attemptDisposition(response->status(), code, false);
+    if (disposition != AttemptDisposition::delivered) {
+      co_return Attempt{disposition, failureClassForStatus(response->status(), code), std::move(*response)};
+    }
+    auto gated = co_await gateStreamingHop(std::move(*response), req.signal());
+    if (!gated.committed) {
+      co_return Attempt{AttemptDisposition::retry, FailureClass::stream, unavailableResponse("The orchestrator candidate ended its stream before producing output.")};
+    }
+    co_return Attempt{AttemptDisposition::delivered, FailureClass::upstream, std::move(gated.response)};
+  }
+
+  rt::Task<void> suppressCandidate(const CandidateDefinition& candidate_value, FailureClass failure_class, const rt::Headers& headers,
+                                   double now_ms, std::optional<std::string> generation) {
+    double until_ms = now_ms + cooldownDurationMs(failure_class);
+    if (failure_class == FailureClass::rate_limit) {
+      if (const auto retry = retryAfterMs(headers, now_ms)) until_ms = now_ms + *retry;
+    } else if (failure_class == FailureClass::auth) {
+      until_ms = now_ms + (generation ? 30 * 24 * 60 * 60'000.0 : 12 * 60 * 60'000.0);
+    }
+    if (until_ms <= now_ms) co_return;
+    co_await storeCooldown(ModelCooldown{std::string(candidate_value.id), failureClassName(failure_class), until_ms, std::move(generation)});
+  }
+}
+
+rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object rawRecord,
+                                                   const openai_telemetry::UsageContext* usageContext,
+                                                   OrchestratorOptions options) {
+  if (!isOrchestratorModel(rt::getString(rawRecord, "model").value_or(""))) co_return unavailableResponse("The requested model is not the orchestrator.");
+  const auto raw_effort = requestedEffort(rawRecord);
+  if (!isSupportedEffort(raw_effort)) co_return unsupportedEffortResponse(raw_effort);
+  const auto requested_effort = normalizeEffort(raw_effort);
+  if (usageContext && usageContext->responseTelemetry) {
+    usageContext->responseTelemetry->model = std::string(MODEL_ID);
+    usageContext->responseTelemetry->reasoning = requested_effort;
+  }
+
+  auto selectionPromise = provider::selection::loadProviderSelectionCached();
+  const auto selection = co_await std::move(selectionPromise);
+  if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return unavailableResponse("The ubiquity gateway identity is disabled.");
+  bool gemini_ready = false;
+  if (provider::selection::isProviderEnabled("gemini", selection)) gemini_ready = co_await provider::gemini::geminiSubscriptionReady();
+
+  auto ranking = co_await loadRanking();
+  auto order = candidateOrder(ranking.scores);
+  std::vector<const CandidateDefinition*> plan;
+  for (const auto& id : order) {
+    const auto* value = candidate(id);
+    if (!value) continue;
+    if (!provider::selection::isProviderEnabled(value->provider, selection)) continue;
+    if (value->provider == "gemini" && !gemini_ready) continue;
+    plan.push_back(value);
+  }
+  co_await filterUnavailableCandidates(plan, gemini_ready);
+  if (plan.empty()) co_return unavailableResponse();
+
+  const auto key = conversationKey(req, rawRecord);
+  const auto pinned = conversationPin(key, rt::dateNow());
+  if (pinned) {
+    const auto found = std::find_if(plan.begin(), plan.end(), [&](const auto* value) { return value->id == std::string_view(*pinned); });
+    if (found != plan.end()) std::rotate(plan.begin(), found, found + 1);
+  }
+
+  auto cooldowns = co_await loadCooldowns();
+  std::optional<provider::claude_code_quota::ClaudeCodeQuotaState> claude_quota;
+  if (provider::selection::isProviderEnabled("claude_code", selection)) {
+    auto kvPromise = kv::getKv();
+    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+    if (kv) claude_quota = co_await provider::claude_code_quota::loadClaudeCodeQuotaState(kv);
+  }
+
+  std::vector<std::string> attempts;
+  std::optional<std::string> fallback_reason;
+  std::optional<rt::Response> final_response;
+  double earliest_retry_ms = 0;
+  bool first_attempt = true;
+
+  for (const auto* candidate_value : plan) {
+    if (req.signal().aborted()) break;
+    if (candidate_value->provider == "claude_code" && claude_quota &&
+        (provider::claude_code_quota::claudeCodeQuotaBlocked(claude_quota) || provider::claude_code_quota::claudeCodeQuotaCoolingDown(claude_quota))) {
+      const double until = std::max(claude_quota->blocked_until_ms.value_or(0), claude_quota->cooldown_until_ms.value_or(0));
+      if (until > earliest_retry_ms) earliest_retry_ms = until;
+      continue;
+    }
+    bool suppressed = false;
+    std::optional<std::string> active_generation;
+    for (const auto& cooldown : cooldowns) {
+      if (cooldown.model != std::string(candidate_value->id)) continue;
+      if (cooldown.failure_class == "auth" && !active_generation) active_generation = co_await providerGeneration(*candidate_value);
+      if (cooldownSuppressed(cooldown, rt::dateNow(), active_generation)) {
+        suppressed = true;
+        if (cooldown.until_ms > earliest_retry_ms) earliest_retry_ms = cooldown.until_ms;
+      }
+      break;
+    }
+    if (suppressed) continue;
+
+    const auto model = std::string(candidate_value->id);
+    // Without a pin we cannot prove the stored response and reasoning items
+    // belong to this candidate, so strip provider-owned state rather than risk
+    // replaying another provider's response id after a restart or a skipped
+    // preferred candidate.
+    const bool strip = !first_attempt || !pinned || *pinned != model;
+    auto record = strip ? withoutProviderState(rawRecord) : rawRecord;
+    record = withCandidateEffort(std::move(record), effortForCandidate(*candidate_value, requested_effort));
+    auto attempt = co_await attemptCandidate(options, req, *candidate_value, record, usageContext);
+    final_response = std::move(attempt.response);
+
+    std::string token;
+    if (attempt.disposition != AttemptDisposition::delivered) {
+      token = model + ":" + failureClassName(attempt.failure_class);
+      attempts.push_back(token);
+      openai_telemetry::recordAttemptedProvider(usageContext, token);
+    }
+
+    if (attempt.disposition == AttemptDisposition::delivered) {
+      const auto served_token = model + ":served";
+      attempts.push_back(served_token);
+      openai_telemetry::recordAttemptedProvider(usageContext, served_token);
+      recordConversationPin(key, model, rt::dateNow());
+      if (usageContext && usageContext->responseTelemetry) {
+        usageContext->responseTelemetry->provider = providerRoute(candidate_value->provider);
+        if (fallback_reason) usageContext->responseTelemetry->fallbackReason = fallback_reason;
+      }
+      co_return decorate(std::move(*final_response), MODEL_ID, model, attempts, providerRoute(candidate_value->provider));
+    }
+    if (attempt.disposition == AttemptDisposition::client_error) {
+      co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, providerRoute(candidate_value->provider));
+    }
+    if (!fallback_reason) fallback_reason = "orchestrator:" + token;
+    const auto headers = final_response ? final_response->headers() : rt::Headers{};
+    std::optional<std::string> generation;
+    if (attempt.failure_class == FailureClass::auth) generation = co_await providerGeneration(*candidate_value);
+    co_await suppressCandidate(*candidate_value, attempt.failure_class, headers, rt::dateNow(), std::move(generation));
+    first_attempt = false;
+  }
+
+  if (fallback_reason && usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->fallbackReason = fallback_reason;
+  if (final_response) co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, "");
+  if (earliest_retry_ms > rt::dateNow()) co_return coolingDownResponse(earliest_retry_ms);
+  co_return decorate(unavailableResponse(), MODEL_ID, "", attempts, "");
+}
 }

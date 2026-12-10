@@ -2,7 +2,9 @@
 #include "uos/catalog/models.hpp"
 #include "uos/catalog/store.hpp"
 #include "uos/catalog/types.hpp"
+#include "uos/codex/auth.hpp"
 #include "uos/deepseek/waterfall.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/http.hpp"
 #include "uos/kv.hpp"
 #include "uos/models/codex_models_fetch.hpp"
@@ -85,6 +87,7 @@ namespace {
     ::uos::models::openrouter_models::warmOpenRouterModels();
     rt::Headers headers{{"Content-Type", catalog->metadata.content_type}, {"Cache-Control", "private, max-age=300, stale-while-revalidate=86400"}, {"x-uos-upstream", "chatgpt_codex"}, {"x-uos-cache", cacheState}};
     auto selected = co_await selection::loadProviderSelectionCached();
+    try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
     bool gemini = false;
     if (selection::isProviderEnabled("gemini", selected)) {
       auto ready = provider::gemini::geminiSubscriptionReady();
@@ -92,7 +95,8 @@ namespace {
     }
     const bool codex = selection::isProviderEnabled("codex", selected),
       deepseek = selection::isProviderEnabled("deepseek", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), lithos = selection::isProviderEnabled("lithos", selected),
-      cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected) && provider::openrouter::readOpenRouterApiKey().has_value();
+      cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected) && provider::openrouter::readOpenRouterApiKey().has_value(),
+      orchestrator = synthetic::orchestrator::catalogEnabled(selected);
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();
     auto wl = co_await whitelist::loadCodexModelsWhitelist(database);
     rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected));
@@ -104,7 +108,7 @@ namespace {
     if (const auto& m = std::get<0>(paid); m && now - m->updated_at_ms >= provider::metered::METERED_MODELS_CACHE_TTL_MS) rt::spawn(provider::metered::fetchMeteredModels(), rt::ignoreRejection);
     if (const auto& s = std::get<1>(paid); s && now - s->updated_at_ms >= provider::surplus::SURPLUS_MODELS_CACHE_TTL_MS) rt::spawn(provider::surplus::fetchSurplusModels(), rt::ignoreRejection);
     auto paidRows = paidModels(paid);
-    if ((!wl || wl->model_ids.empty()) && paidRows.empty() && (!claude || claude->models.empty()) && !gemini && !deepseek && !waterfall && !lithos && !cerebras && !openrouter &&
+    if ((!wl || wl->model_ids.empty()) && paidRows.empty() && (!claude || claude->models.empty()) && !gemini && !deepseek && !waterfall && !orchestrator && !lithos && !cerebras && !openrouter &&
         codex && (!discovered || discovered->models.empty())) {
       const auto& storedRows = catalog->parsed.at("models").as_array();
       const bool reserved = std::any_of(storedRows.begin(), storedRows.end(), [](const auto& row) {
@@ -130,6 +134,7 @@ namespace {
     if (gemini) rows = models::withGeminiModels(std::move(rows));
     if (deepseek) rows = models::withDeepSeekOfficialModels(std::move(rows));
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
+    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows));
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
@@ -141,6 +146,7 @@ namespace {
   }
   rt::Task<std::optional<rt::Response>> meteredCatalogResponse(Selection selected) {
     ::uos::models::openrouter_models::warmOpenRouterModels();
+    try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
     rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected, true)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected));
     rt::Promise<Venice> veniceTask(enabledVeniceCatalog(selection::isProviderEnabled(venice::PROVIDER_ID, selected)));
     auto catalogs = co_await rt::all(paidTask, claudeTask, veniceTask).wait();
@@ -152,10 +158,12 @@ namespace {
       gemini = co_await std::move(ready);
     }
     const bool deepseek = selection::isProviderEnabled("deepseek", selected),
-      lithos = selection::isProviderEnabled("lithos", selected), cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected);
+      lithos = selection::isProviderEnabled("lithos", selected), cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected),
+      waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), orchestrator = synthetic::orchestrator::catalogEnabled(selected);
     const std::vector<provider::claude_code_models::ClaudeCodeModel> empty;
     auto configured = models::claudeCodeCodexModels(claude ? claude->models : empty);
     if (waterfall) configured = models::withDeepSeekWaterfallModel(std::move(configured));
+    if (orchestrator) configured = models::withOrchestratorModel(std::move(configured));
     if (gemini) configured = models::withGeminiModels(std::move(configured));
     auto append = [&](const json::array& more) { for (const auto& row : more) configured.push_back(row); };
     if (deepseek) append(models::deepSeekOfficialCodexModels());
@@ -168,6 +176,7 @@ namespace {
     for (const auto& model : paid) rows.push_back(models::meteredCodexModelRecord(model.as_object(), records.get(rt::getString(model, "id").value_or(""))));
     if (deepseek) rows = models::withDeepSeekOfficialModels(std::move(rows));
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
+    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows));
     if (gemini) rows = models::withGeminiModels(std::move(rows));
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
