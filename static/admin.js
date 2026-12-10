@@ -10353,6 +10353,13 @@ const invalidateAdminModels = (message) => {
 };
 
 const modelsCatalogWarning = () => {
+  const unconfigured = providerRoster
+    .map((entry) => entry.id)
+    .filter((id) => {
+      const source = modelsCatalogSources?.[id];
+      return source?.configured === false && toNumber(source.count) > 0;
+    })
+    .map((id) => providerLabelFor(id));
   const unavailable = providerRoster
     .map((entry) => entry.id)
     .filter((id) => {
@@ -10363,10 +10370,18 @@ const modelsCatalogWarning = () => {
       return source.configured !== false;
     })
     .map((id) => providerLabelFor(id));
-  if (!unavailable.length) return "";
-  return `${unavailable.join(
-    ", "
-  )} could not be read, so those models are missing from this list. Reload before saving a selection.`;
+  const warnings = [];
+  if (unconfigured.length) {
+    warnings.push(
+      `Inference is disabled for ${unconfigured.join(", ")} until provider credentials are configured. The discovered models remain listed.`
+    );
+  }
+  if (unavailable.length) {
+    warnings.push(
+      `${unavailable.join(", ")} could not be read, so those models are missing from this list. Reload before saving a selection.`
+    );
+  }
+  return warnings.join(" ");
 };
 
 const modelsMissingWarning = () => {
@@ -10393,13 +10408,30 @@ const modelsDefaultModelWarning = () => {
  */
 const modelsMetadataStatus = () => {
   const enrichment = modelsCatalogSources?.openrouter;
-  if (!enrichment || enrichment.configured === false) return "";
-  const rows = formatNumber(enrichment.count ?? 0);
-  const updatedAt = toNumber(enrichment.updated_at_ms);
-  if (!updatedAt) return `Model metadata: ${rows} rows enriched, not fetched yet.`;
-  const minutes = Math.max(0, Math.round((Date.now() - updatedAt) / 60_000));
-  const ago = minutes === 0 ? "just now" : minutes === 1 ? "1 minute ago" : `${formatNumber(minutes)} minutes ago`;
-  return `Model metadata: ${rows} rows enriched, updated ${ago}.`;
+  const statuses = [];
+  if (enrichment && enrichment.configured !== false) {
+    const rows = formatNumber(enrichment.count ?? 0);
+    const updatedAt = toNumber(enrichment.updated_at_ms);
+    if (!updatedAt) statuses.push(`Model metadata: ${rows} rows enriched, not fetched yet.`);
+    else {
+      const minutes = Math.max(0, Math.round((Date.now() - updatedAt) / 60_000));
+      const ago = minutes === 0 ? "just now" : minutes === 1 ? "1 minute ago" : `${formatNumber(minutes)} minutes ago`;
+      statuses.push(`Model metadata: ${rows} rows enriched, updated ${ago}.`);
+    }
+  }
+  for (const entry of providerRoster) {
+    const source = modelsCatalogSources?.[entry.id];
+    if (source?.configured !== false || toNumber(source.count) <= 0) continue;
+    const rows = formatNumber(source.count);
+    const updatedAt = toNumber(source.updated_at_ms);
+    if (!updatedAt) statuses.push(`${entry.label}: ${rows} models discovered, not fetched yet.`);
+    else {
+      const minutes = Math.max(0, Math.round((Date.now() - updatedAt) / 60_000));
+      const ago = minutes === 0 ? "just now" : minutes === 1 ? "1 minute ago" : `${formatNumber(minutes)} minutes ago`;
+      statuses.push(`${entry.label}: ${rows} models discovered, updated ${ago}.`);
+    }
+  }
+  return statuses.join(" ");
 };
 
 /** Force an upstream metadata fetch, then reload the picker from the result. */
@@ -10422,13 +10454,27 @@ const refreshModelsMetadata = async () => {
     }
     if (modelsHasUnsavedChanges() && !globalThis.confirm("Discard the unsaved model selection and reload?")) return;
     await loadModelsWhitelist({ force: true });
-    const upstream = payload?.data?.openrouter?.upstream_models;
-    if (payload?.data?.openrouter?.refreshed === false) {
-      toast.error("Metadata refresh failed", { description: "OpenRouter metadata was not refreshed" });
+    const openrouter = payload?.data?.openrouter;
+    const venice = payload?.data?.venice;
+    const failedSources = [];
+    if (openrouter?.refreshed === false) failedSources.push("OpenRouter");
+    if (venice?.refreshed === false) failedSources.push("Venice");
+    if (failedSources.length) {
+      toast.error("Metadata refresh failed", { description: `${failedSources.join(" and ")} metadata was not refreshed` });
       return;
     }
+    const counts = [];
+    if (typeof openrouter?.upstream_models === "number") counts.push(`${formatNumber(openrouter.upstream_models)} OpenRouter models`);
+    if (typeof venice?.models === "number") counts.push(`${formatNumber(venice.models)} Venice models`);
+    const needsCredentials = Object.values(payload?.data ?? {}).some((entry) => entry?.configured === false);
+    const description = [
+      counts.join(" and "),
+      needsCredentials ? "Some discovered models need provider credentials before inference is available." : "",
+    ]
+      .filter(Boolean)
+      .join(" ");
     toast.success("Model metadata refreshed", {
-      description: typeof upstream === "number" ? `${formatNumber(upstream)} upstream models` : undefined,
+      description: description || undefined,
     });
   } catch {
     toast.error("Metadata refresh failed", { description: "Offline" });
