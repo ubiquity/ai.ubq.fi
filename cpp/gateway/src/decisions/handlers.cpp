@@ -245,7 +245,7 @@ namespace uos::decisions::handlers {
     }
 
     rt::Task<std::optional<api_key_policy::ApiKeyProviderDispatch>> beforeDecisionsDispatch(
-        std::shared_ptr<telemetry::UsageContext> context, bool& admissionCommitted, const std::string& provider) {
+        std::shared_ptr<telemetry::UsageContext> context, bool& admissionCommitted, std::string provider) {
       if (!context->beforeProviderDispatch) co_return std::nullopt;
       rt::Promise<std::optional<api_key_policy::ApiKeyProviderDispatch>> admission(context->beforeProviderDispatch(provider));
       auto dispatch = co_await admission.wait();
@@ -404,9 +404,7 @@ namespace uos::decisions::handlers {
         try {
           router::OpenRouterDecisionInput input;
           input.body = forwardBody(request, *upstreamModel);
-          rt::console::error("decisions-stage", "before-api-key");
           if (deps.apiKey) input.apiKey = rt::orNull(deps.apiKey());
-          rt::console::error("decisions-stage", "after-api-key");
           if (deps.fetcher) input.fetcher = deps.fetcher;
           input.signal = signal;
           router::OpenRouterDispatchHooks hooks;
