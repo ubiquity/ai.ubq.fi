@@ -428,7 +428,6 @@ namespace uos::decisions::handlers {
         co_return http::openaiError(502, "Decisions upstream invalid response", "openrouter_upstream_invalid_response");
       }
       recordDecisionsResponseHealth(200);
-      logDecisionsProvider(*context, "openrouter", request.model);
       const auto normalized = normalizedUsage(rt::get(payload, "usage"));
       const json::value usageValue = normalized ? json::value(*normalized) : json::value(nullptr);
       const auto usage = telemetry::extractUsageTokens(usageValue);
