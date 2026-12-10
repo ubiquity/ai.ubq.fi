@@ -23,6 +23,7 @@
 #include "uos/rt/test_async.hpp"
 
 #include <algorithm>
+#include <cstdio>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -217,14 +218,17 @@ ASYNC_TEST("orchestrator handler: 429 falls through and the second turn keeps th
   auto context = paid_context("orchestrator-first");
   auto first_task = uos::responses_handler::handleResponses(request("orchestrator-conversation", "max"), &context);
   const auto first = co_await std::move(first_task);
+  auto first_text_task = first.text();
+  const auto first_text = co_await std::move(first_text_task);
+  std::fprintf(stderr, "ORCH_DEBUG status=%d upstream=%s attempts=%s body=%.600s\n", static_cast<int>(first.status()),
+               first.headers().get("x-uos-upstream").value_or("").c_str(), first.headers().get("x-uos-orchestrator-attempts").value_or("").c_str(),
+               first_text.c_str());
   EXPECT_EQ(first.status(), 200);
   EXPECT_EQ(first.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
   const auto attempts = first.headers().get("x-uos-orchestrator-attempts").value_or("");
   EXPECT(attempts.find(std::string(ASTRA) + ":rate_limit") != std::string::npos);
   EXPECT(attempts.find(std::string(SOL) + ":served") != std::string::npos);
   EXPECT(attempts.find(std::string(PROMPT_SENTINEL)) == std::string::npos);
-  auto first_text_task = first.text();
-  const auto first_text = co_await std::move(first_text_task);
   EXPECT(first_text.find("SOL_SERVED") != std::string::npos);
   EXPECT(!upstream.models.empty());
   EXPECT_EQ(upstream.models.front(), std::string(ASTRA));
