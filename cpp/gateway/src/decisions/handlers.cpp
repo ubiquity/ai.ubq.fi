@@ -404,7 +404,9 @@ namespace uos::decisions::handlers {
         try {
           router::OpenRouterDecisionInput input;
           input.body = forwardBody(request, *upstreamModel);
+          rt::console::error("decisions-stage", "before-api-key");
           if (deps.apiKey) input.apiKey = rt::orNull(deps.apiKey());
+          rt::console::error("decisions-stage", "after-api-key");
           if (deps.fetcher) input.fetcher = deps.fetcher;
           input.signal = signal;
           router::OpenRouterDispatchHooks hooks;
