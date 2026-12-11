@@ -59,3 +59,34 @@ change was attempted or established.
   blocked before compilation/execution because Ninja is unavailable. No
   dependencies were installed or tests run outside the supported confinement.
 - `git diff --check`: passed. This change is documentation-only.
+
+## Issue #1576 follow-up
+
+Rechecked offline on December 11, 2026, at base
+`6c6ccfd437f58d109df915d175408ef72eafd815`. Issue #1576 repeats the exact
+incident ID, fingerprint, failing revision, count and September 20 observation
+window above; both evidence-reference fields are still null. It supplies no new
+capture or post-fix observation. Treat it as another report of this historical
+incident, not evidence that the current gateway emitted a failed SSE terminal.
+
+The fingerprint lookup and an independent standard-library SHA-256 calculation
+again matched the canonical HTTP 400 classification above. Inspection of
+`src/openai.ts` at the failing revision confirmed that
+`respondChatCompletionsUpstreamHttpFailure` recorded `response.failed` before
+normalizing the HTTP error. The current native handler and the existing HTTP/SSE
+regression cases retain the #1522 correction. No additional runtime change is
+justified; the original refusal still requires the private evidence described
+above.
+
+Follow-up checks:
+
+- `python3 -I -B cpp/gateway/tools/incident-fingerprint.py --compact
+  4997bf62c2bf94ff4b5592dc053cea95303895f322df8fd880df2733f7bfc553`: matched.
+  Independent SHA-256 and UTC timestamp checks also passed.
+- `python3 -B cpp/gateway/tools/links.py --check`: passed.
+- `CC=clang-21 CXX=clang++-21 UOS_CI_JOBS=2
+  UOS_CI_BUILD_DIR="$TMPDIR/response-failed-build"
+  bash cpp/gateway/tools/ci-build.sh --config debug chat_completions`: blocked
+  before compilation/execution because the required SQLite 3.54.0 installation
+  is unavailable. No dependencies were installed or confinement bypassed.
+- `git diff --check`: passed. This follow-up changes documentation only.
