@@ -12,6 +12,7 @@ CUSTOM_MODULE_KEYS = {
     "cpp/gateway/src/admin/subscriptions.cpp",
     "cpp/gateway/src/codex/auth_import.cpp",
     "cpp/gateway/src/provider/gemini.cpp",
+    "cpp/gateway/src/provider/liquid.cpp",
     "cpp/gateway/src/provider/metered_access.cpp",
     "cpp/gateway/src/provider/venice.cpp",
     "cpp/gateway/src/provider/venice_handlers.cpp",

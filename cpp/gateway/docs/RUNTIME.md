@@ -158,6 +158,7 @@ the process flags and the environment read by the native build and test tooling.
 | `UOS_GATEWAY_UPSTREAM_AUTH_LEADER_STATE` | Unset | Canonical absolute path to a separate same-host leader state root. Requires `UOS_GATEWAY_UPSTREAM_AUTH_FOLLOWER=1`. The follower can adopt validated Codex logins from the live leader database. [Read access and health fields](#live-codex-login-for-followers) |
 | `UOS_GATEWAY_ENABLE_ANTIGRAVITY` | Retired | No effect. Gemini availability follows the KV subscription pool; this former opt-in is ignored. |
 | `UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY` | Unset | Optional key for the gateway-owned `ubiquity/orchestrator` ranking. It is sent only to `artificialanalysis.ai`; the gateway caches the last good ranking in KV and falls back to a built-in candidate order when unset or unavailable. |
+| `UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP` | `2` | Hard monthly cap in USD for the pinned Liquid Decisions model. `0` disables Liquid dispatch; invalid or absent values use `2`. |
 | `UOS_GATEWAY_ACTIVE_BUILD` | Set by `build.py` (compiler wrapper falls back to its working directory) | Locates the active profile owner and generated test registry. |
 | `UOS_GATEWAY_BUILD_DIR` | Set by the native build owner | Selects the CMake presets' build directory. |
 | `UOS_GATEWAY_BUILD_EVIDENCE` | Required and set by the build owner | Locates native build receipts and instruction snapshots. CMake refuses direct configuration without it. |
@@ -175,7 +176,7 @@ the process flags and the environment read by the native build and test tooling.
 | -------------------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------------- |
 | Runtime and identity             | `DENO_DEPLOY`, `DENO_DEPLOYMENT_ID`, `DENO_REGION`, `DENO_TIMELINE`, `DENO_DEPLOY_BUILD_ID`, `DENO_DEPLOY_APP_SLUG`, `DENO_DEPLOY_ORG_SLUG`                                                                                                                           |
 | Gateway and native authority     | `UOS_AI_TOKEN`, `DENO_DEPLOY_TOKEN`, `CODEX_AUTH_JSON_B64`, `CODEX_HOME`, `HOME`, `UOS_AI_KERNEL_PUBLIC_KEY`                                                                                                                                                          |
-| Provider credentials and scope   | `DEEPSEEK_API_KEY`, `SURPLUS_API_KEY`, `METERED_API_KEY`, `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`, `LITHOSAI_API_KEY`, `VOYAGEAI_API_KEY`, `CLAUDE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_WORKSPACE_ID`, `CLAUDE_CODE_ALLOWED_KEY_IDS`, `UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY` |
+| Provider credentials and scope   | `DEEPSEEK_API_KEY`, `SURPLUS_API_KEY`, `METERED_API_KEY`, `OPENLUX_API_KEY`, `OPENROUTER_API_KEY`, `CEREBRAS_API_KEY`, `LITHOSAI_API_KEY`, `VOYAGEAI_API_KEY`, `CLAUDE_API_KEY`, `CLAUDE_CODE_OAUTH_TOKEN`, `CLAUDE_CODE_WORKSPACE_ID`, `CLAUDE_CODE_ALLOWED_KEY_IDS`, `UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY`, `UOS_GATEWAY_LIQUID_API_KEY` |
 | Capture, TLS and process helpers | `SENTINEL_REPLAY_KEY`, `SSL_CERT_FILE`, `NODE_EXTRA_CA_CERTS`, `NODE_TLS_REJECT_UNAUTHORIZED`, `PATH`, `TMPDIR`, `TMP`, `TEMP`; startup supplies the existing SQLite-library variable `SQLITE_TMPDIR`                                                                 |
 
 OpenSSL also reads its standard trust-store environment. The native TLS adapter retains its existing environment
@@ -212,6 +213,14 @@ curl -X DELETE -H "Authorization: Bearer $DENO_DEPLOY_TOKEN" \
 `allowlist` accepts only exact `(provider, model)` pairs. It is stored at `uos_ai/metered_access/v1/<key_id>` and is cached for five seconds. The optional `monthly_limit_usd` is a non-negative number or `null`; before dispatch the gateway compares it with the key's settled `paid_fallback_spent_microcredits + paid_fallback_reserved_microcredits` and returns HTTP 403 `metered_monthly_cap_exceeded` when exhausted. That accounting covers gateway-settled metered and Surplus charges; the allowlist remains the primary control for direct providers that do not report a settled cost.
 
 The Codex, Claude Code and Gemini subscription providers are unaffected. The Codex model picker whitelist is a catalog filter only and is not an access control. There is no default allowlist: existing keys must be granted explicitly. The Liquid decisions route is a separate owner-approved exception owned by its own branch.
+
+### Liquid Decisions
+
+When `UOS_GATEWAY_LIQUID_API_KEY` is set, `POST /v1/decisions` serves the pinned `~liquid/d1-ultra-latest` alias directly from Liquid's native TypeSafe System One endpoint at `https://api.liquid.ai/decisions/v1/systemone`. The gateway maps `~liquid/d1-ultra-latest`, `liquid/d1.3-ultra`, `liquid/d1.3-ultra-20261130` and `d1.3-ultra` to Liquid's exact `d1.3-ultra` model. No other decision model, route, provider selection id or synthetic waterfall can read the key. With the key absent the existing OpenRouter Decisions behavior is unchanged; with it present the pinned model never falls back to OpenRouter.
+
+The native Liquid request drops OpenRouter-only metadata (`provider`, `session_id`, `trace`, `user`) and forwards only `model`, `state` and `questions`. State-contained image parts remain valid. The adapter has a 20-second total deadline, retries one 5xx response, and returns the upstream `answers` and `usage.cost` unchanged under `x-uos-upstream: liquid`.
+
+`UOS_GATEWAY_LIQUID_MONTHLY_USD_CAP` is checked before dispatch against the gateway's monthly `provider_liquid` micro-USD KV accounting. A successful response's `usage.cost` is settled after completion. A reached cap returns 402 `liquid_monthly_cap_reached`; unavailable or malformed accounting fails closed with 503 `liquid_usage_unavailable`. Successful decisions emit the non-prompt journal event `decisions_provider` with `provider=liquid`.
 
 ### Gemini subscription
 
