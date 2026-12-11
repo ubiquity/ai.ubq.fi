@@ -21,7 +21,7 @@ browser URL, or an agent transcript.
 - [Developer portal](https://ai.ubq.fi/developers) — quickstart, API behavior, and integration guidance.
 - [OpenAPI contract](https://ai.ubq.fi/openapi.json) — machine-readable endpoint and function-tool schemas.
 - [Agent instructions](https://ai.ubq.fi/llms.txt) and [full guide](https://ai.ubq.fi/llms-full.txt).
-- `GET https://ai.ubq.fi/v1/models` — public model discovery; no bearer token is required.
+- `GET https://ai.ubq.fi/v1/models` — authenticated model discovery.
 - `POST https://ai.ubq.fi/v1/responses` or `POST https://ai.ubq.fi/v1/chat/completions` — text inference.
 - `POST https://ai.ubq.fi/v1/decisions` — typed OpenRouter decision models.
 

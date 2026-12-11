@@ -149,8 +149,7 @@ decision models to Chat Completions or Responses, and do not send text models to
 
 `GET /v1/models` returns a strict OpenAI-style model list (`object: "list"`, `data: [...]`) from the stored live Codex
 model catalog. Each model object contains only the OpenAI model fields: `id`, `object`, `created`, and `owned_by`. When
-no snapshot has been initialized, it returns an empty list. Both `/v1/models` forms are public catalog metadata and do
-not require a bearer token; every inference and admin route remains authenticated.
+no snapshot has been initialized, it returns an empty list.
 
 `GET /v1/models?client_version=X.Y.Z` is a separate Codex-native compatibility contract. It accepts exactly one
 three-part numeric version and returns the untouched rich upstream `{ "models": [...] }` JSON for that exact Codex
