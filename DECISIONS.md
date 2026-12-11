@@ -74,4 +74,4 @@ A Sentinel upstream trace retains up to 16,384 chunks within the existing 4 MiB 
 
 ## 2026-12-11 — Orchestrator context window
 
-`ubiquity/orchestrator` advertises a 1,000,000-token Codex context window at 100 percent effectiveness, with the normal proportional 900,000-token auto-compaction trigger. The alias contract stays independent of per-candidate route windows, and the named candidate order, fallback chain, provider selection and cheap worker routes remain unchanged.
+`ubiquity/orchestrator` advertises a 1,000,000-token Codex context window at 100 percent effectiveness, with the normal proportional 900,000-token auto-compaction trigger. The alias contract stays independent of per-candidate route windows; candidate declarations track the serving route catalogs, and the named candidate order, fallback chain, provider selection and cheap worker routes remain unchanged.

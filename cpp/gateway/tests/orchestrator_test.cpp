@@ -114,6 +114,13 @@ TEST("orchestrator: catalog advertises the normal Codex levels and 1M alias wind
   const auto contract = orchestrator::catalogContract();
   EXPECT_EQ(contract.context_window, 1000000);
   EXPECT_EQ(orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT, 100);
+  const auto* claude = orchestrator::candidate("claude-fable-5-2");
+  const auto* gemini = orchestrator::candidate("gemini-4-neon");
+  const auto* gpt = orchestrator::candidate("gpt-6.2-astra");
+  ASSERT(claude); ASSERT(gemini); ASSERT(gpt);
+  EXPECT_EQ(claude->context_window, 1000000);
+  EXPECT_EQ(gemini->context_window, 524288);
+  EXPECT_EQ(gpt->context_window, 1050000);
   EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "ultra"}));
   EXPECT_EQ(contract.default_reasoning_level, "medium");
   EXPECT(orchestrator::isAdvertisedEffort("medium"));
