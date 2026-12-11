@@ -394,7 +394,7 @@ namespace uos::synthetic::orchestrator {
 
   rt::Task<Ranking> loadRanking();
   rt::Task<std::vector<ModelCooldown>> loadCooldowns();
-  rt::Task<void> storeCooldown(const ModelCooldown& cooldown);
+  rt::Task<void> storeCooldown(ModelCooldown cooldown);
   rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate);
 
   using OrchestratorDispatch = std::function<rt::Task<rt::Response>(rt::Request, const CandidateDefinition&, std::string,
