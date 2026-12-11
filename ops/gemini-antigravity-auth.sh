@@ -193,6 +193,7 @@ phase_login() {
   : > "$TOKEN_FILE.code"
   : > "$url_file"
   log "starting Antigravity CLI sign-in"
+  local started; started=$(python3 -c 'import time; print(time.time_ns())')
   python3 "$helper" "$agy" "$TOKEN_FILE" "$CLI_DIR/.login-raw.log" "$LOGIN_WAIT" >"$url_file" &
   local pid=$! i=0 url=""
   while [ "$i" -lt 30 ]; do
@@ -206,13 +207,15 @@ phase_login() {
   else
     log "no URL captured; run '$0 url' in another shell and open it by hand"
   fi
-  wait "$pid" 2>/dev/null || true
-  if import_from_keychain || [ -f "$TOKEN_FILE" ]; then
+  local helper_status=0
+  wait "$pid" 2>/dev/null || helper_status=$?
+  # Check freshness before a keychain import can update the file's timestamp.
+  if [ "$helper_status" -eq 0 ] ||
+     python3 -c 'import os, sys; sys.exit(not (os.path.isfile(sys.argv[1]) and os.stat(sys.argv[1]).st_mtime_ns > int(sys.argv[2])))' "$TOKEN_FILE" "$started" ||
+     { import_from_keychain && [ "$(token_valid_secs)" -gt 0 ]; }; then
     [ -f "$TOKEN_FILE" ] && chmod 600 "$TOKEN_FILE"
-    if [ "$(token_valid_secs)" -gt 0 ] || [ -f "$TOKEN_FILE" ]; then
-      log "session available"
-      return
-    fi
+    log "session available"
+    return
   fi
   die "sign-in did not complete; re-run '$0 login'"
 }
