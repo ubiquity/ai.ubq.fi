@@ -1,4 +1,4 @@
-# Incidents #1519 and #1544: Gemini Responses returned HTTP 401 after admission
+# Incidents #1519, #1544 and #1568: Gemini Responses returned HTTP 401 after admission
 
 Investigated offline on December 9, 2026, at base
 `f37b2bd0c1073e2d9977018f2bb92b41512ac789`.
@@ -44,3 +44,34 @@ Both requests passed gateway admission and reached Gemini dispatch on `POST /v1/
 At 22:27:02 UTC on December 10, the same gateway revision delivered a non-streaming request for the same Gemini model on the same route with HTTP 200, semantic output, and terminal `response.completed`. From immediately after the second failure through 13:19 UTC on December 11, 33 matching requests completed successfully (11 non-streaming and 22 streaming). These successes show the route and model could serve requests by 22:27:02 UTC. The investigation did not establish whether the later requests used the same account or credential, what caused the two failures, or whether that credential recovered.
 
 [Redacted verification on issue #1544](https://github.com/ubiquity/ai.ubq.fi/issues/1544#issuecomment-7621786956)
+
+## Issue #1568: duplicate aggregate report
+
+An offline follow-up on December 11, 2026, at base
+`a004bc6d5c26a7b0847ce8a8a87387a64882710b` matched #1568 to the same two
+observations above:
+
+- The incident ID, fingerprint and failing revision are unchanged.
+- `count: 2`, `first_seen_at_ms: 1796847484842` and
+  `last_seen_at_ms: 1796939103357` describe the #1519/#1544 observation window.
+- `evidence_ref.ref` is
+  `artifact://sentinel/provider-4979b1c6-347f-4443-bd68-dae0f4c34578/d81eb270-a2b1-4918-89cd-840823fca995`.
+  Its capture ID and digest match the #1544 row above; this is not a third capture.
+
+The fingerprint tool and an independent SHA-256 calculation of the canonical
+JSON above both reproduce the supplied fingerprint. The classification's field
+order and serialization were also checked against
+`sentinelIncidentClassification` in `cpp/gateway/src/sentinel/incident_outbox.cpp`
+at the failing revision. `stream: false` describes the observed response, not
+necessarily the client's requested streaming mode.
+
+Disposition: #1568 repeats #1519/#1544; it supplies no new failure observation or
+evidence of a failure at the current base. No fresh capture inspection or live
+request was performed for this follow-up; the Gemini attribution relies on the
+previously recorded on-host verification above. The local-adapter-versus-remote
+401 cause remains unresolved, and later route/model successes do not prove
+recovery of the failing credential. No runtime, credential or authentication
+policy change is justified by this duplicate report. Further diagnosis requires
+sanitized adapter/upstream error evidence bound to the failing request and
+revision; credential recovery requires separately authorized authenticated
+inference on `/v1/responses` with the same account/credential association.
