@@ -33,6 +33,8 @@
 //   tests/helpers/counting_kv.cpp tests/helpers/loopback_http.cpp src/runtime/http.cpp src/runtime/http_body.cpp src/runtime/http_upgrade.cpp
 #include "tests/helpers/terminal_log_harness.hpp"
 #include "tests/helpers/loopback_http.hpp"
+#include "runtime/paths.hpp"
+#include "uos/rt/fs.hpp"
 #include "uos/runtime/http.hpp"
 #include "uos/runtime/http_tasks.hpp"
 #include "uos/handler/index.hpp"
@@ -104,6 +106,7 @@ ASYNC_TEST("dropping a delivery handoff releases its request signal") {
 ASYNC_TEST("catalog reads are public while inference and admin authentication stay enforced") {
   fixture::Isolation isolation;
   ScopedLoopbackFetch network;
+  uos::runtime::paths::setResourceRoot(rt::path::resolve(rt::path::dirname(__FILE__), "../../.."));
   const auto savedConfig = config::config;
   const auto restore = rt::scopeExit([savedConfig] { config::config = savedConfig; });
   config::config.isDeploy = true;
