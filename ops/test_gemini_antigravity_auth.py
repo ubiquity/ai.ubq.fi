@@ -131,12 +131,17 @@ class ShellTest(unittest.TestCase):
         out = self.run_bash("phase_code 'https://antigravity.google/oauth-callback?state=x&code=4%2Fabc&scope=y'",
                             TOKEN_FILE=str(self.token))
         self.assertEqual(out.returncode, 0, out.stderr)
-        self.assertEqual((self.token.parent / "antigravity-oauth-token.code").read_text().strip(), "4%2Fabc")
+        self.assertEqual((self.token.parent / "antigravity-oauth-token.code").read_text().strip(), "4/abc")
 
     def test_code_argument_accepts_a_bare_code(self):
         out = self.run_bash("phase_code '4/0Abc'", TOKEN_FILE=str(self.token))
         self.assertEqual(out.returncode, 0, out.stderr)
         self.assertEqual((self.token.parent / "antigravity-oauth-token.code").read_text().strip(), "4/0Abc")
+
+    def test_code_argument_preserves_percent_escapes_in_a_bare_code(self):
+        out = self.run_bash("phase_code '4%2F0Abc'", TOKEN_FILE=str(self.token))
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertEqual((self.token.parent / "antigravity-oauth-token.code").read_text().strip(), "4%2F0Abc")
 
     def test_code_argument_without_code_fails(self):
         out = self.run_bash("phase_code 'https://x/y'", TOKEN_FILE=str(self.token))

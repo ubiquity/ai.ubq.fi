@@ -225,7 +225,10 @@ phase_code() {
   local value="${1:-}"
   [ -n "$value" ] || die "usage: $0 code <code or callback URL>"
   case "$value" in
-    *code=*) value="${value#*code=}"; value="${value%%&*}" ;;
+    *code=*)
+      value="${value#*code=}"; value="${value%%&*}"
+      value=$(python3 -c 'import sys; from urllib.parse import unquote; print(unquote(sys.argv[1]))' "$value")
+      ;;
     *://*) die "no code= parameter in that URL" ;;
   esac
   [ -n "$value" ] || die "no code given"
