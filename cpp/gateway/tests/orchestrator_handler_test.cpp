@@ -497,7 +497,8 @@ ASYNC_TEST("orchestrator handler: a dispatch 404 never becomes a model_not_found
   auto context = paid_context("orchestrator-dispatch-404");
   const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
   EXPECT_EQ(response.status(), 200);
-  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(std::string(ASTRA) + ":served"));
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+            std::optional<std::string>(std::string("claude-fable-5-2:upstream,") + std::string(ASTRA) + ":served"));
   ASSERT_EQ(dispatched.size(), std::size_t{2});
   EXPECT_EQ(dispatched[0], std::string("claude-fable-5-2"));
   EXPECT_EQ(dispatched[1], std::string(ASTRA));
@@ -553,7 +554,8 @@ ASYNC_TEST("orchestrator handler: a cold or failed Claude catalog does not erase
     const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
     EXPECT_EQ(response.status(), 200);
     EXPECT_EQ(dispatched.front(), std::string("claude-fable-5-2"));
-    EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(std::string(ASTRA) + ":served"));
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+              std::optional<std::string>(std::string("claude-fable-5-2:upstream,") + std::string(ASTRA) + ":served"));
 
     auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
     const auto entry = co_await std::move(reading);
@@ -625,7 +627,7 @@ ASYNC_TEST("orchestrator handler: a durable Claude 429 returns rate_limit with t
   });
   upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
   upstream.claude_handler = [](const json::object&) {
-    const auto reset = std::to_string(static_cast<long long>(rt::dateNow() / 1000.0) + 3600);
+    const auto reset = std::to_string(static_cast<long long>(rt::dateNow() / 1000.0) + 6 * 3600);
     rt::Headers headers{{"content-type", "application/json"},
                         {"anthropic-ratelimit-unified-7d-status", "allowed_warning"},
                         {"anthropic-ratelimit-unified-7d-utilization", "0.8"},
