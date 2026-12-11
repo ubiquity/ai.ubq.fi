@@ -44,3 +44,12 @@ Both requests passed gateway admission and reached Gemini dispatch on `POST /v1/
 At 22:27:02 UTC on December 10, the same gateway revision delivered a non-streaming request for the same Gemini model on the same route with HTTP 200, semantic output, and terminal `response.completed`. From immediately after the second failure through 13:19 UTC on December 11, 33 matching requests completed successfully (11 non-streaming and 22 streaming). These successes show the route and model could serve requests by 22:27:02 UTC. The investigation did not establish whether the later requests used the same account or credential, what caused the two failures, or whether that credential recovered.
 
 [Redacted verification on issue #1544](https://github.com/ubiquity/ai.ubq.fi/issues/1544#issuecomment-7621786956)
+
+## Credential-remediation reminder
+
+Before any future credential change, follow the repository's
+[credential policy](../../../../AGENTS.md#credentials-and-service-ownership).
+Confirm the exact account identity and ownership, access-token expiry, and which
+clients or sessions share the credentials, without printing secrets. Treat OAuth
+refresh or credential upload as a mutation and preserve unrelated accounts,
+synchronized auth files, and API keys.
