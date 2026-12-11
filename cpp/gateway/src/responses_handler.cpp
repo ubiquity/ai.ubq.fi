@@ -681,7 +681,7 @@ rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
   }
 }
 
-rt::Task<void> storeCooldown(const ModelCooldown& cooldown) {
+rt::Task<void> storeCooldown(ModelCooldown cooldown) {
   if (!candidate(cooldown.model) || cooldown.until_ms <= 0) co_return;
   try {
     auto kvPromise = kv::getKv();
