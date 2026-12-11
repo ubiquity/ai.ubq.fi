@@ -268,7 +268,7 @@ json::object buildOrchestratorCodexRecord() {
   shellDefaults(row, 0);
   row["supports_parallel_tool_calls"] = false;
   row["apply_patch_tool_type"] = nullptr;
-  row["web_search_tool_type"] = nullptr;
+  row["web_search_tool_type"] = "text";
   row["experimental_supported_tools"] = json::array{};
   return row;
 }

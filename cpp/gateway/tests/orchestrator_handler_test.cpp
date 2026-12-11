@@ -466,7 +466,7 @@ TEST("orchestrator catalog: tool and reasoning contract stays conservative") {
   const auto row = uos::catalog::models::buildOrchestratorCodexRecord();
   EXPECT_EQ(rt::getString(row, "shell_type"), std::optional<std::string_view>("shell_command"));
   EXPECT(rt::get(row, "apply_patch_tool_type") && rt::get(row, "apply_patch_tool_type")->is_null());
-  EXPECT(rt::get(row, "web_search_tool_type") && rt::get(row, "web_search_tool_type")->is_null());
+  EXPECT_EQ(rt::getString(row, "web_search_tool_type"), std::optional<std::string_view>("text"));
   EXPECT_EQ(rt::getBool(row, "supports_parallel_tool_calls"), std::optional<bool>(false));
   const auto* levels = rt::getArray(row, "supported_reasoning_levels");
   ASSERT(levels);
