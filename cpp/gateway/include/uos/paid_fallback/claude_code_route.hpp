@@ -17,6 +17,10 @@ namespace uos::paid_fallback::claude_code_route {
     provider::claude_code::ClaudeCodeEnvLookup env{};
     provider::claude_code::ClaudeCodeFetch fetcher{};
   };
-  /** One durable active subscription; only exact-current full-pool proof authorizes paid continuation. */
-  rt::Task<std::optional<openai_telemetry::RoutedResponsesUpstream>> attemptClaudeCodeSubscription(json::object body, SubscriptionOptions options);
+  struct SubscriptionAttempt {
+    openai_telemetry::RoutedResponsesUpstream routed;
+    bool mayContinueToPaid = false;
+  };
+  /** Retain the Claude outcome until the caller has admitted an exact-model paid continuation. */
+  rt::Task<std::optional<SubscriptionAttempt>> attemptClaudeCodeSubscription(json::object body, SubscriptionOptions options);
 }

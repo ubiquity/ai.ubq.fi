@@ -301,7 +301,7 @@ namespace uos::paid_fallback::health {
       billing = index::SurplusBillingPricing{*model->input_price_per_token, *model->output_price_per_token, model->cache_read_price_per_token, model->cache_write_price_per_token};
     const bool codexEnabled = selection::isProviderEnabled("codex", input.selection);
     const bool mCan = (selection::isProviderEnabled("openlux", input.selection) || hop == "openlux") && metered::readMeteredApiKey()
-      && (!input.meteredCatalog ? input.codexModelKnown : mSupports);
+      && (mSupports || (!input.meteredCatalog && input.codexModelKnown && !input.requireExactPaidModel));
     const bool sCan = (selection::isProviderEnabled("surplus", input.selection) || hop == "surplus")
       && (!input.requestUsesTools || (model && model->supports_tools == true)) && surplus::readSurplusApiKey() && sSupports && billing;
     std::vector<std::string> providers;
@@ -379,14 +379,16 @@ namespace uos::paid_fallback::health {
     auto cached = co_await pending.wait();
     auto meteredCatalog = std::get<0>(cached);
     auto surplusCatalog = std::get<1>(cached);
-    if (!codexModelKnown && (paidCatalogNeedsRefresh(meteredCatalog, metered::METERED_MODELS_CACHE_TTL_MS) || paidCatalogNeedsRefresh(surplusCatalog, surplus::SURPLUS_MODELS_CACHE_TTL_MS))) {
+    if ((!codexModelKnown || options.requireExactPaidModel) &&
+        (paidCatalogNeedsRefresh(meteredCatalog, metered::METERED_MODELS_CACHE_TTL_MS) || paidCatalogNeedsRefresh(surplusCatalog, surplus::SURPLUS_MODELS_CACHE_TTL_MS))) {
       rt::Promise<PaidCatalogs> refreshing(refreshPaidCatalogs(meteredCatalog, surplusCatalog, options.signal));
       const auto fresh = co_await refreshing.wait();
       meteredCatalog = fresh.first; surplusCatalog = fresh.second;
     }
-    auto resolveRouting = [&] { return resolvePaidRoutingState({meteredCatalog, surplusCatalog, codexModelKnown, endpointType, requestUsesTools, options.model, selected, options.allowedPaidProviders, options.deepSeekWaterfallPaidHop}); };
+    auto resolveRouting = [&] { return resolvePaidRoutingState({meteredCatalog, surplusCatalog, codexModelKnown, endpointType, requestUsesTools,
+      options.model, selected, options.allowedPaidProviders, options.deepSeekWaterfallPaidHop, options.requireExactPaidModel}); };
     auto routing = resolveRouting();
-    if (codexModelKnown && !codexEnabled && routing.paidProviders.empty()) {
+    if (codexModelKnown && !codexEnabled && !options.requireExactPaidModel && routing.paidProviders.empty()) {
       mOptions.cachedOnly.reset(); mOptions.signal = options.signal;
       sOptions.cachedOnly.reset(); sOptions.signal = options.signal;
       m = paidCatalogNeedsRefresh(meteredCatalog, metered::METERED_MODELS_CACHE_TTL_MS) && selection::isProviderEnabled("openlux", selected)
