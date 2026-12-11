@@ -39,8 +39,8 @@ On December 11, the on-host investigation matched each retained capture’s acco
 
 Both requests passed gateway admission and reached Gemini dispatch on `POST /v1/responses` before returning 401. Dispatch occurred after 8 ms for #1519 and 1 ms for #1544. This rules out the gateway’s initial API-key check as the source. Neither journal entry records provider response-header timing or an upstream failure event, so the available telemetry cannot distinguish a local adapter rejection from a remote authentication rejection.
 
-## Observed recovery
+## Subsequent successful requests
 
-At 22:27:02 UTC on December 10, the same gateway revision delivered a non-streaming request for the same Gemini model on the same route with HTTP 200, semantic output, and terminal `response.completed`. From immediately after the second failure through 13:19 UTC on December 11, 33 matching requests completed successfully (11 non-streaming and 22 streaming). This establishes recovery for the route and model by 22:27:02 UTC. The specific credential failure, its duration, and the event that restored service are unknown.
+At 22:27:02 UTC on December 10, the same gateway revision delivered a non-streaming request for the same Gemini model on the same route with HTTP 200, semantic output, and terminal `response.completed`. From immediately after the second failure through 13:19 UTC on December 11, 33 matching requests completed successfully (11 non-streaming and 22 streaming). These successes show the route and model could serve requests by 22:27:02 UTC. The investigation did not establish whether the later requests used the same account or credential, what caused the two failures, or whether that credential recovered.
 
 [Redacted verification on issue #1544](https://github.com/ubiquity/ai.ubq.fi/issues/1544#issuecomment-7621786956)
