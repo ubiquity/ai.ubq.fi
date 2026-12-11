@@ -6,13 +6,18 @@
 #include "uos/kv.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/openai_telemetry.hpp"
+#include "uos/provider/claude_code_access.hpp"
+#include "uos/provider/claude_code_accounts.hpp"
+#include "uos/provider/claude_code_credentials.hpp"
 #include "uos/provider/claude_code_models.hpp"
+#include "uos/provider/claude_code_quota.hpp"
 #include "uos/provider/health.hpp"
 #include "uos/provider/metered.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/provider/surplus.hpp"
 #include "uos/responses_handler.hpp"
 #include "uos/runtime_config.hpp"
+#include "uos/subscription/gemini.hpp"
 #include "uos/synthetic/orchestrator.hpp"
 
 #include "uos/rt/clock.hpp"
@@ -92,6 +97,7 @@ namespace {
     rt::env::ScopedOverride environment{{
       {"HOME", "/nonexistent/orchestrator-handler"}, {"CODEX_HOME", std::nullopt}, {"CODEX_AUTH_JSON_B64", std::nullopt},
       {"CLAUDE_API_KEY", std::nullopt}, {"CLAUDE_CODE_OAUTH_TOKEN", std::nullopt}, {"CLAUDE_CODE_WORKSPACE_ID", std::nullopt},
+      {"CLAUDE_CODE_ALLOWED_KEY_IDS", "orchestrator-handler-key"},
       // Keep metered unset: Codex capacity sampling would call its quota endpoint. The
       // Surplus key still makes the paid fallback eligible if the orchestrator enables it.
       {"METERED_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", "orchestrator-surplus-test"}, {"OPENLUX_API_KEY", std::nullopt},
@@ -116,6 +122,7 @@ namespace {
       uos::runtime_config::resetRuntimeConfigCacheForTest();
       availability::resetCodexAccountModelsCacheForTest();
       uos::provider::claude_code_models::resetClaudeCodeModelsCacheForTest();
+      uos::provider::claude_code_credentials::resetClaudeCodeCredentialCacheForTest();
       selection::resetProviderSelectionCacheForTest();
       uos::provider::health::resetProviderHealthThrottleForTest();
       uos::provider::metered::resetMeteredModelsCacheForTest();
@@ -125,10 +132,13 @@ namespace {
       auto writing = store->set(key, rt::KvValue(json::value(std::forward<T>(value))));
       co_await std::move(writing);
     }
-    rt::Task<void> seed(const std::vector<std::string>& catalog_models, bool cooling = false) {
+    rt::Task<void> seed(const std::vector<std::string>& catalog_models, bool cooling = false, bool claude = false, bool gemini = false) {
       const double now = rt::dateNow();
+      json::array provider_ids{"ubiquity", "codex", "surplus", "openlux"};
+      if (claude) provider_ids.push_back("claude_code");
+      if (gemini) provider_ids.push_back("gemini");
       co_await put(selection::PROVIDER_SELECTION_KV_KEY,
-                   json::object{{"provider_ids", json::array{"ubiquity", "codex", "surplus", "openlux"}}, {"updated_at_ms", now}});
+                   json::object{{"provider_ids", std::move(provider_ids)}, {"updated_at_ms", now}});
       co_await put(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY,
                    json::object{{"accounts", json::array{json::object{{"access_token", "access-orchestrator"},
                                                                    {"refresh_token", "refresh-orchestrator"},
@@ -152,6 +162,55 @@ namespace {
                    json::object{{"accounts", json::object{{"orchestrator-account",
                                                            json::object{{"client_version", "0.170.0"}, {"slugs", slugs}, {"updated_at_ms", now}}}}},
                                 {"unsupported", json::object{}}});
+      if (claude) {
+        co_await put(uos::provider::claude_code_accounts::CLAUDE_CODE_ACCOUNTS_KEY,
+                     json::object{{"v", 1},
+                                  {"accounts", json::array{json::object{
+                                    {"account_id", "claude-orchestrator-account"},
+                                    {"account_cohort_id", "claude-orchestrator-cohort"},
+                                    {"credential_fingerprint", "claude-orchestrator-fingerprint"},
+                                    {"evidence_generation", "claude-orchestrator-generation"},
+                                    {"credential", json::object{{"kind", "oauth"}, {"secret", "claude-orchestrator-token"},
+                                                                {"hint", "test"}, {"label", "test"}, {"source", "kv"},
+                                                                {"updated_at_ms", now}}},
+                                    {"workspace", json::object{{"id", "wrkspc_orchestrator"}, {"name", nullptr}, {"source", "kv"},
+                                                                {"discovered_at_ms", now}, {"verified_at_ms", now}, {"last_error", nullptr}}},
+                                  }}},
+                                  {"active_account_id", "claude-orchestrator-account"},
+                                  {"active_reason", "test"},
+                                  {"updated_at_ms", now},
+                                  {"active_generation", 1}});
+      }
+      if (gemini) {
+        const std::string hash(64, 'a');
+        co_await put(uos::subscription::gemini::geminiSubscriptionRosterKey(),
+                     json::object{{"v", 1.0},
+                                  {"generation", 1.0},
+                                  {"accounts", json::array{json::object{
+                                    {"account_id", "gemini-orchestrator"},
+                                    {"account_hash", hash},
+                                    {"label", "Gemini Orchestrator"},
+                                    {"credential_version", "gemini-v1"},
+                                    {"credential", json::object{{"access_token", "gemini-access"},
+                                                                {"refresh_token", "gemini-refresh"},
+                                                                {"expiry_ms", now + 3'600'000},
+                                                                {"oauth_client_id", "gemini-client-id"},
+                                                                {"oauth_client_secret", "gemini-client-secret"},
+                                                                {"email", ""},
+                                                                {"label", "Gemini Orchestrator"},
+                                                                {"source", "kv"},
+                                                                {"token_file_path", nullptr}}},
+                                    {"revision", 1.0},
+                                    {"disabled", false},
+                                    {"updated_at_ms", now},
+                                    {"source_transition_reason", "test"},
+                                    {"evidence", json::object{{"exhausted_until_ms", nullptr}, {"invalid_for_credential_version", nullptr}}},
+                                  }}},
+                                  {"active_account_hash", hash},
+                                  {"active_generation", 1.0},
+                                  {"active_transition_reason", "manual_activation"},
+                                  {"updated_at_ms", now}});
+      }
       if (cooling) {
         const double until = now + 60'000;
         co_await put(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"},
@@ -166,12 +225,39 @@ namespace {
     std::vector<std::string> models;
     std::vector<json::object> bodies;
     std::vector<std::string> paid;
+    std::vector<std::string> claude_models;
+    int claude_models_status = 200;
     std::function<rt::Response(const std::string&, const json::object&)> handler;
+    std::function<rt::Response(const json::object&)> claude_handler;
     rt::Fetch fetch;
 
     explicit FakeUpstream(std::function<rt::Response(const std::string&, const json::object&)> handler_)
         : handler(std::move(handler_)), fetch(rt::Fetch([this](rt::RequestInfo input, rt::RequestInit init) -> rt::Response {
             const std::string url = urlOf(input);
+            if (rt::startsWith(url, "https://api.anthropic.com/v1/models")) {
+              if (claude_models_status != 200) return rt::Response("catalog unavailable", {.status = claude_models_status});
+              json::array rows;
+              for (const auto& id : claude_models) {
+                rows.push_back(json::object{
+                  {"id", id}, {"display_name", id}, {"created_at", "2026-01-01T00:00:00Z"},
+                  {"max_input_tokens", 200'000}, {"max_tokens", 8'192},
+                  {"capabilities", json::object{{"effort", json::object{{"supported", true},
+                                                                      {"low", json::object{{"supported", true}}},
+                                                                      {"medium", json::object{{"supported", true}}},
+                                                                      {"high", json::object{{"supported", true}}},
+                                                                      {"xhigh", json::object{{"supported", true}}},
+                                                                      {"max", json::object{{"supported", true}}}}},
+                                               {"thinking", json::object{{"types", json::object{{"adaptive", json::object{{"supported", true}}}}}}}}},
+                });
+              }
+              return rt::Response::json(json::object{{"data", std::move(rows)}, {"has_more", false}}, rt::ResponseInit{.status = 200});
+            }
+            if (url == "https://api.anthropic.com/v1/messages") {
+              std::optional<std::string> text;
+              if (init.body) if (const auto* value = std::get_if<std::string>(&*init.body)) text = *value;
+              if (!claude_handler) return rt::Response("unexpected Claude request", {.status = 500});
+              return claude_handler(text ? rt::jsonParse(*text).as_object() : json::object{});
+            }
             if (url == CODEX_RESPONSES) {
               std::optional<std::string> text;
               if (init.body) if (const auto* value = std::get_if<std::string>(&*init.body)) text = *value;
@@ -285,7 +371,7 @@ ASYNC_TEST("orchestrator handler: a generic client error is returned once") {
   co_await rt::sleep(1);
 }
 
-ASYNC_TEST("orchestrator handler: a model absent from the current account catalog is skipped without cooldown") {
+ASYNC_TEST("orchestrator handler: a model absent from the full catalog is skipped with a model_not_found cooldown") {
   Fixture fixture;
   co_await fixture.seed({std::string(SOL)});
   FakeUpstream upstream([](const std::string& model, const json::object&) {
@@ -316,11 +402,20 @@ ASYNC_TEST("orchestrator handler: a model absent from the current account catalo
                       [](const json::value& item) { return rt::getString(item, "type") == std::optional<std::string_view>("reasoning"); }));
   auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
   const auto entry = co_await std::move(reading);
-  if (!entry.value.isNull()) {
-    const auto payload = entry.value.toJson();
-    const auto* rows = rt::getArray(payload, "rows");
-    if (rows) for (const auto& row : *rows) EXPECT(rt::getString(row, "model") != std::optional<std::string_view>(ASTRA));
+  ASSERT(!entry.value.isNull());
+  const auto payload = entry.value.toJson();
+  const auto* rows = rt::getArray(payload, "rows");
+  ASSERT(rows);
+  bool saw_astra = false;
+  for (const auto& row : *rows) {
+    if (rt::getString(row, "model") != std::optional<std::string_view>(ASTRA)) continue;
+    saw_astra = true;
+    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("model_not_found"));
+    const auto until = rt::getNumber(row, "until_ms");
+    ASSERT(until.has_value());
+    EXPECT(*until > rt::dateNow() + 23 * 60 * 60'000.0);
   }
+  EXPECT(saw_astra);
   co_await rt::sleep(1);
 }
 
@@ -380,4 +475,244 @@ TEST("orchestrator catalog: tool and reasoning contract stays conservative") {
   EXPECT_EQ(names, (std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "ultra"}));
   EXPECT(rt::deepEqual(row.at("apply_patch_tool_type"), json::value(nullptr)));
   EXPECT(rt::deepEqual(row.at("experimental_supported_tools"), json::array{}));
+}
+
+ASYNC_TEST("orchestrator handler: a dispatch 404 never becomes a model_not_found cooldown") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == ASTRA) return servedSse(model);
+    return rt::Response(R"({"error":{"message":"missing","code":"model_not_found","param":"model"}})",
+                        {.status = 404, .headers = rt::Headers{{"content-type", "application/json"}}});
+  });
+  upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  std::vector<std::string> dispatched;
+  orchestrator::OrchestratorOptions options;
+  options.dispatch = [&dispatched](rt::Request, const orchestrator::CandidateDefinition& candidate, std::string model, json::object,
+                                   const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+    dispatched.push_back(model);
+    if (candidate.provider == "claude_code")
+      co_return rt::Response(R"({"error":{"message":"missing","code":"model_not_found","param":"model"}})",
+                             {.status = 404, .headers = rt::Headers{{"content-type", "application/json"}}});
+    co_return servedSse(model);
+  };
+  const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                          {"prompt_cache_key", "orchestrator-dispatch-404"}, {"reasoning", json::object{{"effort", "high"}}}};
+  const rt::Request provider_request("https://ai.ubq.fi/v1/responses",
+                                     {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}},
+                                      .body = rt::jsonStringify(body)});
+  auto context = paid_context("orchestrator-dispatch-404");
+  const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(std::string(ASTRA) + ":served"));
+  ASSERT_EQ(dispatched.size(), std::size_t{2});
+  EXPECT_EQ(dispatched[0], std::string("claude-fable-5-2"));
+  EXPECT_EQ(dispatched[1], std::string(ASTRA));
+  EXPECT(upstream.models.empty());
+  EXPECT(upstream.paid.empty());
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
+  const auto entry = co_await std::move(reading);
+  ASSERT(!entry.value.isNull());
+  const auto payload = entry.value.toJson();
+  const auto* rows = rt::getArray(payload, "rows");
+  ASSERT(rows);
+  bool saw_fable = false;
+  for (const auto& row : *rows) {
+    if (rt::getString(row, "model") != std::optional<std::string_view>("claude-fable-5-2")) continue;
+    saw_fable = true;
+    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("upstream"));
+    const auto until = rt::getNumber(row, "until_ms");
+    ASSERT(until.has_value());
+    EXPECT(*until < rt::dateNow() + 5 * 60'000.0);
+  }
+  EXPECT(saw_fable);
+}
+
+ASYNC_TEST("orchestrator handler: a cold or failed Claude catalog does not erase a candidate") {
+  for (const int models_status : {500, 200}) {
+    Fixture fixture;
+    co_await fixture.seed({std::string(ASTRA)}, false, true);
+    FakeUpstream upstream([](const std::string& model, const json::object&) {
+      if (model == ASTRA) return servedSse(model);
+      return rt::Response(R"({"error":{"message":"missing","code":"model_not_found"}})",
+                          {.status = 404, .headers = rt::Headers{{"content-type", "application/json"}}});
+    });
+    upstream.claude_models_status = models_status;
+    const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+    std::vector<std::string> dispatched;
+    orchestrator::OrchestratorOptions options;
+    options.dispatch = [&dispatched](rt::Request, const orchestrator::CandidateDefinition& candidate, std::string model, json::object,
+                                     const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+      dispatched.push_back(model);
+      if (candidate.provider == "claude_code")
+        co_return rt::Response(R"({"error":{"message":"missing","code":"model_not_found"}})",
+                               {.status = 404, .headers = rt::Headers{{"content-type", "application/json"}}});
+      co_return servedSse(model);
+    };
+    const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                            {"prompt_cache_key", "orchestrator-cold-catalog"}, {"reasoning", json::object{{"effort", "medium"}}}};
+    const rt::Request provider_request("https://ai.ubq.fi/v1/responses",
+                                       {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}},
+                                        .body = rt::jsonStringify(body)});
+    auto context = paid_context("orchestrator-cold-catalog");
+    const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(dispatched.front(), std::string("claude-fable-5-2"));
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(std::string(ASTRA) + ":served"));
+
+    auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
+    const auto entry = co_await std::move(reading);
+    if (!entry.value.isNull()) {
+      const auto payload = entry.value.toJson();
+      if (const auto* rows = rt::getArray(payload, "rows"))
+        for (const auto& row : *rows)
+          if (rt::getString(row, "model") == std::optional<std::string_view>("claude-fable-5-2"))
+            EXPECT(rt::getString(row, "failure_class") != std::optional<std::string_view>("model_not_found"));
+    }
+  }
+}
+
+ASYNC_TEST("orchestrator handler: a definitive catalog miss records model_not_found before dispatch") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == ASTRA) return servedSse(model);
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  upstream.claude_models = {"claude-opus-5-5"};
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  std::vector<std::string> dispatched;
+  orchestrator::OrchestratorOptions options;
+  options.dispatch = [&dispatched](rt::Request, const orchestrator::CandidateDefinition& candidate, std::string model, json::object,
+                                   const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+    dispatched.push_back(model);
+    if (candidate.provider == "claude_code") co_return rt::Response("must not dispatch", {.status = 500});
+    co_return servedSse(model);
+  };
+  const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                          {"prompt_cache_key", "orchestrator-definitive-miss"}, {"reasoning", json::object{{"effort", "low"}}}};
+  const rt::Request provider_request("https://ai.ubq.fi/v1/responses",
+                                     {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}},
+                                      .body = rt::jsonStringify(body)});
+  auto context = paid_context("orchestrator-definitive-miss");
+  const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT(!dispatched.empty());
+  EXPECT(std::find(dispatched.begin(), dispatched.end(), std::string("claude-fable-5-2")) == dispatched.end());
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
+  const auto entry = co_await std::move(reading);
+  ASSERT(!entry.value.isNull());
+  const auto payload = entry.value.toJson();
+  const auto* rows = rt::getArray(payload, "rows");
+  ASSERT(rows);
+  bool saw_fable = false;
+  for (const auto& row : *rows) {
+    if (rt::getString(row, "model") != std::optional<std::string_view>("claude-fable-5-2")) continue;
+    saw_fable = true;
+    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("model_not_found"));
+    const auto until = rt::getNumber(row, "until_ms");
+    ASSERT(until.has_value());
+    EXPECT(*until > rt::dateNow() + 23 * 60 * 60'000.0);
+  }
+  EXPECT(saw_fable);
+}
+
+ASYNC_TEST("orchestrator handler: a durable Claude 429 returns rate_limit with the provider retry deadline") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == ASTRA) return servedSse(model);
+    return rt::Response(R"({"error":{"message":"missing","code":"model_not_found"}})",
+                        {.status = 404, .headers = rt::Headers{{"content-type", "application/json"}}});
+  });
+  upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
+  upstream.claude_handler = [](const json::object&) {
+    const auto reset = std::to_string(static_cast<long long>(rt::dateNow() / 1000.0) + 3600);
+    rt::Headers headers{{"content-type", "application/json"},
+                        {"anthropic-ratelimit-unified-7d-status", "allowed_warning"},
+                        {"anthropic-ratelimit-unified-7d-utilization", "0.8"},
+                        {"anthropic-ratelimit-unified-7d-reset", reset}};
+    return rt::Response(R"({"type":"error","error":{"type":"rate_limit_error","message":"rate limited"}})",
+                        {.status = 429, .headers = std::move(headers)});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("orchestrator-claude-429");
+  const auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-claude-429", "high"), &context);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+            std::optional<std::string>(std::string("claude-fable-5-2:rate_limit,") + std::string(ASTRA) + ":served"));
+  EXPECT(std::find(upstream.models.begin(), upstream.models.end(), std::string("claude-fable-5-2")) == upstream.models.end());
+  EXPECT(upstream.paid.empty());
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
+  const auto entry = co_await std::move(reading);
+  ASSERT(!entry.value.isNull());
+  const auto payload = entry.value.toJson();
+  const auto* rows = rt::getArray(payload, "rows");
+  ASSERT(rows);
+  bool saw_fable = false;
+  for (const auto& row : *rows) {
+    if (rt::getString(row, "model") != std::optional<std::string_view>("claude-fable-5-2")) continue;
+    saw_fable = true;
+    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("rate_limit"));
+    const auto until = rt::getNumber(row, "until_ms");
+    ASSERT(until.has_value());
+    EXPECT(*until > rt::dateNow() + 3 * 60 * 60'000.0);
+  }
+  EXPECT(saw_fable);
+}
+
+ASYNC_TEST("orchestrator handler: gemini_auth_rejected stays auth on a 429") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == ASTRA) return servedSse(model);
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  std::vector<std::string> dispatched;
+  orchestrator::OrchestratorOptions options;
+  options.dispatch = [&dispatched](rt::Request, const orchestrator::CandidateDefinition& candidate, std::string model, json::object,
+                                   const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+    dispatched.push_back(model);
+    if (candidate.provider == "gemini")
+      co_return rt::Response(R"({"error":{"message":"The Antigravity session was rejected","code":"gemini_auth_rejected"}})",
+                             {.status = 429, .headers = rt::Headers{{"content-type", "application/json"}}});
+    co_return servedSse(model);
+  };
+  const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                          {"prompt_cache_key", "orchestrator-gemini-auth"}, {"reasoning", json::object{{"effort", "medium"}}}};
+  const rt::Request provider_request("https://ai.ubq.fi/v1/responses",
+                                     {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}},
+                                      .body = rt::jsonStringify(body)});
+  auto context = paid_context("orchestrator-gemini-auth");
+  const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+            std::optional<std::string>(std::string("gemini-4-neon:auth,") + std::string(ASTRA) + ":served"));
+  ASSERT_EQ(dispatched.size(), std::size_t{2});
+  EXPECT_EQ(dispatched[0], std::string("gemini-4-neon"));
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
+  const auto entry = co_await std::move(reading);
+  ASSERT(!entry.value.isNull());
+  const auto payload = entry.value.toJson();
+  const auto* rows = rt::getArray(payload, "rows");
+  ASSERT(rows);
+  bool saw_gemini = false;
+  for (const auto& row : *rows) {
+    if (rt::getString(row, "model") != std::optional<std::string_view>("gemini-4-neon")) continue;
+    saw_gemini = true;
+    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("auth"));
+    EXPECT(rt::getString(row, "generation").has_value());
+  }
+  EXPECT(saw_gemini);
 }

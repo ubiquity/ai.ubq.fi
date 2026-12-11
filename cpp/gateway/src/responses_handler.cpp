@@ -35,7 +35,7 @@
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/subscription/gemini.hpp"
-#include "uos/provider/claude_code_quota.hpp"
+#include "uos/provider/claude_code_access.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/models/codex_models_availability.hpp"
@@ -715,12 +715,18 @@ rt::Task<void> storeCooldown(const ModelCooldown& cooldown) {
   }
 }
 
-rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready) {
+rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready,
+                                                 const openai_telemetry::UsageContext* usageContext) {
   const auto has = [&plan](std::string_view provider) {
     return std::any_of(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; });
   };
   const auto erase = [&plan](std::string_view provider) {
     plan.erase(std::remove_if(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; }), plan.end());
+  };
+  const auto now_ms = rt::dateNow();
+  const auto record_missing = [&](const CandidateDefinition& candidate) {
+    return storeCooldown(ModelCooldown{std::string(candidate.id), failureClassName(FailureClass::model_not_found),
+                                       now_ms + cooldownDurationMs(FailureClass::model_not_found), std::nullopt});
   };
 
   if (has("codex")) {
@@ -740,7 +746,8 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
       // The ordinary tail validates a Codex model against this same full
       // snapshot before it opens any upstream request. Match that rule here so
       // an id the catalog no longer publishes is skipped instead of spending a
-      // dispatch on a local 404 and persisting a 24h model_not_found cooldown.
+      // dispatch on a local 404. Only a non-empty, readable catalog can prove
+      // absence; a cold or failed read leaves the candidate for dispatch.
       std::optional<models::codex_models::CodexModelsSnapshot> catalog;
       try {
         catalog = co_await models::codex_models_fetch::loadCodexModelsSnapshot();
@@ -766,6 +773,7 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
         const auto* value = *it;
         if (value->provider == "codex") {
           if (!listedInCatalog(value->id) && !request_policy::isAdditionalTrustedCodexModel(std::string(value->id))) {
+            co_await record_missing(*value);
             it = plan.erase(it);
             continue;
           }
@@ -781,21 +789,47 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
   }
 
   if (has("claude_code")) {
-    std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> catalog;
+    bool claude_configured = true;
     try {
-      catalog = co_await provider::claude_code_models::fetchClaudeCodeModels();
-    } catch (...) {
-    }
-    if (catalog && !catalog->stale.value_or(false)) {
-      const auto contains = [&catalog](std::string_view id) {
-        return std::any_of(catalog->models.begin(), catalog->models.end(), [id](const auto& model) { return model.id == id; });
-      };
-      for (auto it = plan.begin(); it != plan.end();) {
-        if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
-          it = plan.erase(it);
-          continue;
+      auto kvPromise = kv::getKv();
+      std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+      if (!kv) {
+        claude_configured = false;
+      } else {
+        const auto store = co_await provider::claude_code_accounts::loadClaudeCodeAccountStore(kv);
+        claude_configured = std::any_of(store.accounts.begin(), store.accounts.end(), [](const auto& account) { return !account.disabled; });
+        if (claude_configured && usageContext && usageContext->keyId && !usageContext->keyId->empty()) {
+          const auto policy = co_await provider::claude_code_access::loadClaudeCodeAccessPolicy(kv);
+          claude_configured = std::find(policy.allowed_key_ids.begin(), policy.allowed_key_ids.end(), *usageContext->keyId) !=
+                              policy.allowed_key_ids.end();
         }
-        ++it;
+      }
+    } catch (...) {
+      claude_configured = false;
+    }
+    if (!claude_configured) {
+      erase("claude_code");
+    } else {
+      std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> catalog;
+      try {
+        catalog = co_await provider::claude_code_models::fetchClaudeCodeModels();
+      } catch (...) {
+      }
+      // A successful but empty catalog is not evidence that the account lacks
+      // every Claude model. Absence is only definitive for a non-empty, fresh
+      // snapshot; a failed or stale read falls through to dispatch.
+      if (catalog && !catalog->stale.value_or(false) && !catalog->models.empty()) {
+        const auto contains = [&catalog](std::string_view id) {
+          return std::any_of(catalog->models.begin(), catalog->models.end(), [id](const auto& model) { return model.id == id; });
+        };
+        for (auto it = plan.begin(); it != plan.end();) {
+          if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
+            co_await record_missing(**it);
+            it = plan.erase(it);
+            continue;
+          }
+          ++it;
+        }
       }
     }
   }
@@ -887,7 +921,7 @@ namespace {
   }
 
   rt::Task<std::string> responseErrorCode(const rt::Response& response) {
-    if (response.status() != 400) co_return std::string{};
+    if (response.status() < 400) co_return std::string{};
     try {
       auto clone = response.clone();
       const auto text = co_await clone.text();
@@ -1046,7 +1080,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     if (value->provider == "gemini" && !gemini_ready) continue;
     plan.push_back(value);
   }
-  co_await filterUnavailableCandidates(plan, gemini_ready);
+  co_await filterUnavailableCandidates(plan, gemini_ready, usageContext);
   if (plan.empty()) co_return unavailableResponse();
 
   const auto key = conversationKey(req, rawRecord);
@@ -1057,12 +1091,6 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   }
 
   auto cooldowns = co_await loadCooldowns();
-  std::optional<provider::claude_code_quota::ClaudeCodeQuotaState> claude_quota;
-  if (provider::selection::isProviderEnabled("claude_code", selection)) {
-    auto kvPromise = kv::getKv();
-    std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
-    if (kv) claude_quota = co_await provider::claude_code_quota::loadClaudeCodeQuotaState(kv);
-  }
 
   std::vector<std::string> attempts;
   std::optional<std::string> fallback_reason;
@@ -1072,12 +1100,6 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
 
   for (const auto* candidate_value : plan) {
     if (req.signal().aborted()) break;
-    if (candidate_value->provider == "claude_code" && claude_quota &&
-        (provider::claude_code_quota::claudeCodeQuotaBlocked(claude_quota) || provider::claude_code_quota::claudeCodeQuotaCoolingDown(claude_quota))) {
-      const double until = std::max(claude_quota->blocked_until_ms.value_or(0), claude_quota->cooldown_until_ms.value_or(0));
-      if (until > earliest_retry_ms) earliest_retry_ms = until;
-      continue;
-    }
     bool suppressed = false;
     std::optional<std::string> active_generation;
     for (const auto& cooldown : cooldowns) {

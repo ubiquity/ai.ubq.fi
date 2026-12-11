@@ -205,10 +205,23 @@ namespace uos::synthetic::orchestrator {
   }
 
   inline FailureClass failureClassForStatus(double status, std::string_view errorCode) {
+    // The provider error code is authoritative when a provider maps a sign-in
+    // or quota failure onto an HTTP status that would otherwise look generic.
+    // Gemini reports an expired Antigravity session as gemini_auth_rejected
+    // even when the surrounding response carries a 429.
+    if (errorCode == "gemini_auth_rejected") return FailureClass::auth;
+    if (errorCode == "gemini_rate_limited" || errorCode == "claude_code_quota_exhausted" ||
+        errorCode == "claude_code_cooling_down" || errorCode == "codex_quota_blocked" ||
+        errorCode == "codex_capacity_unavailable") return FailureClass::rate_limit;
     if (status == 401 || status == 403) return FailureClass::auth;
-    if (status == 404) return FailureClass::model_not_found;
+    // A dispatch-time 404 is provider-scoped and not authoritative: the same
+    // model id can be rejected by a fallback transport that does not serve it.
+    // Only catalog prevalidation, which proves the provider catalog definitively
+    // lacks the id, may store model_not_found.
+    if (status == 404) return FailureClass::upstream;
     if (status == 402 || status == 429) return FailureClass::rate_limit;
     if (status == 408 || status >= 500) return FailureClass::upstream;
+    if (status == 400 && errorCode == "gemini_upstream_error") return FailureClass::upstream;
     if (status == 400 && isTranslationErrorCode(errorCode)) return FailureClass::translation;
     return FailureClass::client;
   }
