@@ -371,7 +371,7 @@ ASYNC_TEST("orchestrator handler: a generic client error is returned once") {
   co_await rt::sleep(1);
 }
 
-ASYNC_TEST("orchestrator handler: a model absent from the current account catalog is skipped without cooldown") {
+ASYNC_TEST("orchestrator handler: a model absent from the full catalog is skipped with a model_not_found cooldown") {
   Fixture fixture;
   co_await fixture.seed({std::string(SOL)});
   FakeUpstream upstream([](const std::string& model, const json::object&) {
@@ -402,11 +402,20 @@ ASYNC_TEST("orchestrator handler: a model absent from the current account catalo
                       [](const json::value& item) { return rt::getString(item, "type") == std::optional<std::string_view>("reasoning"); }));
   auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
   const auto entry = co_await std::move(reading);
-  if (!entry.value.isNull()) {
-    const auto payload = entry.value.toJson();
-    const auto* rows = rt::getArray(payload, "rows");
-    if (rows) for (const auto& row : *rows) EXPECT(rt::getString(row, "model") != std::optional<std::string_view>(ASTRA));
+  ASSERT(!entry.value.isNull());
+  const auto payload = entry.value.toJson();
+  const auto* rows = rt::getArray(payload, "rows");
+  ASSERT(rows);
+  bool saw_astra = false;
+  for (const auto& row : *rows) {
+    if (rt::getString(row, "model") != std::optional<std::string_view>(ASTRA)) continue;
+    saw_astra = true;
+    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("model_not_found"));
+    const auto until = rt::getNumber(row, "until_ms");
+    ASSERT(until.has_value());
+    EXPECT(*until > rt::dateNow() + 23 * 60 * 60'000.0);
   }
+  EXPECT(saw_astra);
   co_await rt::sleep(1);
 }
 
