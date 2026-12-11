@@ -1,4 +1,4 @@
-# Incident #1519: HTTP 401; authentication origin unverified
+# Incidents #1519 and #1544: HTTP 401; authentication origin unverified
 
 Investigated offline on December 9, 2026, at base
 `f37b2bd0c1073e2d9977018f2bb92b41512ac789`.
@@ -28,6 +28,25 @@ This establishes a non-streaming HTTP **401** observation, not a 5xx outage or
 an SSE framing failure. It does not establish the request's streaming setting
 or current service health.
 
+## Follow-up #1544 (December 11, 2026)
+
+At base `66df260ef86ab0ef33d92a3b55f58a6b2152001d`, #1544 reports the same
+incident ID, fingerprint and failing revision. The observation count increased
+from **1 to 2**. First seen remains **December 9, 2026, 20:18:04.842 UTC**;
+last seen is now **December 10, 2026, 21:45:03.357 UTC**
+(`1796939103357` milliseconds). This is another observation in the same
+classification group, not proof of the same authentication failure cause or
+continuous unavailability between the observations.
+
+The command above still reproduces the exact HTTP 401 classification. Inspection
+of `sentinelIncidentClassification` at failing revision
+`8fcb9f38fab6787e3c2fc65129e09a42682720a7` confirms the same classification
+fields and SHA-256 calculation. Between that revision and this base, the only
+change in `src/sentinel/incident_outbox.cpp` strips accepted trailing-slash
+aliases before endpoint classification; it does not change this canonical
+`/v1/responses` fingerprint. The supplied metadata does not identify a
+regressing gateway change or establish recovery.
+
 ## Authentication boundary remains unknown
 
 The classification contract in `src/sentinel/incident_outbox.cpp` hashes only
@@ -51,13 +70,20 @@ an upstream 401 alone would not establish an authentication-recovery defect.
 
 ## Evidence needed before remediation
 
-The referenced capture is not present in this checkout:
+The original #1519 capture is not present in this checkout:
 `artifact://sentinel/provider-4979b1c6-347f-4443-bd68-dae0f4c34578/8cf30c6c-b9e3-4871-a274-c9d763c079b7`.
 Its supplied digest is
 `b851d59c41c7a24b1a5aab5495646a647e250976cd1f009ed2695e06fd66fad0`.
 
-An authorized owner should retrieve and verify that artifact, then correlate
-its request ID with gateway telemetry at the recorded revision and timestamp.
+Issue #1544 references a different capture, also unavailable in this checkout:
+`artifact://sentinel/provider-4979b1c6-347f-4443-bd68-dae0f4c34578/d81eb270-a2b1-4918-89cd-840823fca995`.
+Its supplied digest is
+`662e42041cb6eac991af60e111b5ae2765efdeee426512ef2ac7b221958d3077`.
+Neither artifact's contents or integrity could be verified offline; the evidence
+digest is not the incident classification fingerprint.
+
+An authorized owner should retrieve and verify both artifacts, then correlate
+their request IDs with gateway telemetry at the recorded revision and timestamps.
 Inspect only safe error codes and the recorded provider/attempt classification
 to distinguish gateway key refusal from upstream authentication refusal. Do
 not publish authorization headers, tokens, synchronized auth files or raw
