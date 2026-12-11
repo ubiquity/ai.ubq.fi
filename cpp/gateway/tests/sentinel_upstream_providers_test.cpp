@@ -372,7 +372,9 @@ ASYNC_TEST("recorded upstream other MIME requires the expected stream observatio
     EXPECT_SNAPSHOT(replay.snapshot(), 1, 1, 5, 5, false);
     EXPECT(trace == *original);
     // The opt-in does not bypass the pre-existing fail-closed checks.
-    EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace(trace.attempts, truncatedFlag(0)), REPLAY_ROUTES(), {.expectedStream = true}), "truncated");
+    SentinelUpstreamTrace truncated = trace;
+    truncated.attempts_truncated = true;
+    EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(truncated, REPLAY_ROUTES(), {.expectedStream = true}), "truncated");
     EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("chatgpt_codex", 101, "other", "eof")}), REPLAY_ROUTES(), {.expectedStream = true}), "informational");
     EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("chatgpt_codex", 204, "other", "read_error")}), REPLAY_ROUTES(), {.expectedStream = true}), "bodyless");
   }
