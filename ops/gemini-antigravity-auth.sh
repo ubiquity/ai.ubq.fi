@@ -138,8 +138,8 @@ PYX
 token_valid_secs() { local e; e=$(token_expiry_ms) || return 0; [ -n "$e" ] && [ "$e" != 0 ] && echo $(( (e - $(now_ms)) / 1000 )) || echo 0; }
 
 # LaunchServices is unreliable on this host (open/kLSNoExecutableErr), so try a
-# direct executable launch first and only then `open`. A direct launch can be
-# handed the CLI's own profile dir to avoid the ProcessSingleton clash.
+# direct executable launch in the background when available, otherwise `open`.
+# A direct launch can use the CLI's profile dir to avoid the ProcessSingleton clash.
 maybe_open() {
   [ -n "${NO_OPEN:-}" ] && return 0
   local b
@@ -147,10 +147,10 @@ maybe_open() {
            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"; do
     [ -x "$b" ] || continue
-    if "$b" --user-data-dir="${BROWSER_PROFILE:-/tmp/agy-login-profile}" "$1" >/dev/null 2>&1; then
-      log "opened in $(basename "$(dirname "$(dirname "$b")")")"
-      return 0
-    fi
+    "$b" --user-data-dir="${BROWSER_PROFILE:-/tmp/agy-login-profile}" "$1" </dev/null >/dev/null 2>&1 &
+    disown "$!"
+    log "launched $(basename "$(dirname "$(dirname "$b")")")"
+    return 0
   done
   if command -v open >/dev/null 2>&1 && open "$1" 2>/dev/null; then return 0; fi
   log "no browser launched automatically; open the URL below by hand"
