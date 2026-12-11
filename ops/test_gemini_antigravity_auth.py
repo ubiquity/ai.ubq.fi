@@ -82,13 +82,14 @@ class ShellTest(unittest.TestCase):
         token = self.dir / "deno"
         token.write_text("DENO_DEPLOY_TOKEN=ddo_test\n")
 
-    def run_bash(self, snippet: str, **env) -> subprocess.CompletedProcess:
+    def run_bash(self, snippet: str, *, script_name=SH, **env) -> subprocess.CompletedProcess:
         script = (f'set -euo pipefail\nsource "{SH}" __source_only__\n{snippet}\n')
         merged = {**os.environ, "HOME": str(self.home), "PATH": os.environ["PATH"],
                   "REAL_HOME": str(self.home),
                   "ADMIN_TOKEN_FILE": str(self.dir / "deno")}
         merged.update(env)
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=merged)
+        return subprocess.run(["bash", "-c", script, str(script_name)],
+                              capture_output=True, text=True, env=merged)
 
     def write_token(self, expiry):
         self.token.write_text(json.dumps({"token": {"access_token": "a", "expiry": expiry}}))
@@ -126,6 +127,64 @@ class ShellTest(unittest.TestCase):
         self.write_token("2020-01-01T00:00:00Z")
         out = self.run_bash("token_valid_secs", TOKEN_FILE=str(self.token))
         self.assertLess(int(out.stdout.strip()), 0)
+
+    def run_login(self, helper_status, *, helper_body="", keychain_body="return 1"):
+        # The shell resolves its helper relative to $0; use a fixture, not a live CLI.
+        helper = self.dir / "agy-login-pty.py"
+        helper.write_text("import os, sys\n"
+                          "print('https://example.invalid/oauth', flush=True)\n"
+                          f"{helper_body}\nraise SystemExit({helper_status})\n")
+        snippet = ("find_agy() { printf '%s' /unused/agy; }\n"
+                   f"import_from_keychain() {{ {keychain_body}; }}\n"
+                   "phase_login")
+        return self.run_bash(snippet, script_name=self.dir / "auth.sh", NO_OPEN="1")
+
+    def test_login_rejects_expired_existing_token_when_helper_fails(self):
+        for status in (2, 3):
+            with self.subTest(helper_status=status):
+                self.write_token("2020-01-01T00:00:00Z")
+                out = self.run_login(status)
+                self.assertNotEqual(out.returncode, 0, out.stderr)
+                self.assertIn("sign-in did not complete", out.stderr)
+                self.assertNotIn("session available", out.stderr)
+
+    def test_login_rejects_nearly_expired_token_when_helper_fails(self):
+        self.write_token(time.time() + 60)
+        out = self.run_login(3)
+        self.assertNotEqual(out.returncode, 0, out.stderr)
+        self.assertIn("sign-in did not complete", out.stderr)
+        self.assertNotIn("session available", out.stderr)
+
+    def test_login_accepts_successful_helper(self):
+        self.write_token("2020-01-01T00:00:00Z")
+        out = self.run_login(0)
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("session available", out.stderr)
+
+    def test_login_accepts_token_newer_than_start_when_helper_fails(self):
+        self.write_token("2020-01-01T00:00:00Z")
+        out = self.run_login(3, helper_body="os.utime(sys.argv[2], None)")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertIn("session available", out.stderr)
+
+    def test_login_keychain_fallback_requires_positive_validity(self):
+        for expiry, valid in (("2020-01-01T00:00:00Z", False), (None, False),
+                              (time.time() + 60, True)):
+            with self.subTest(expiry=expiry):
+                self.write_token("2020-01-01T00:00:00Z")
+                document = json.dumps({"token": {"access_token": "a", "expiry": expiry}})
+                # Only the post-helper import succeeds, updating the file's mtime.
+                keychain = ("calls=$((${calls:-0} + 1)); "
+                            '[ "$calls" -gt 1 ] || return 1; '
+                            f"printf '%s\\n' '{document}' > \"$TOKEN_FILE\"")
+                out = self.run_login(2, keychain_body=keychain)
+                if valid:
+                    self.assertEqual(out.returncode, 0, out.stderr)
+                    self.assertIn("session available", out.stderr)
+                else:
+                    self.assertNotEqual(out.returncode, 0, out.stderr)
+                    self.assertIn("sign-in did not complete", out.stderr)
+                    self.assertNotIn("session available", out.stderr)
 
     def test_code_argument_strips_a_callback_url(self):
         out = self.run_bash("phase_code 'https://antigravity.google/oauth-callback?state=x&code=4%2Fabc&scope=y'",
