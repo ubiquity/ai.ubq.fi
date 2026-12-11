@@ -110,9 +110,10 @@ TEST("orchestrator: every normal Codex effort is accepted and clamped per candid
   EXPECT_EQ(rt::getString(*rt::getObject(record, "reasoning"), "summary"), std::optional<std::string_view>("auto"));
 }
 
-TEST("orchestrator: catalog advertises the normal Codex levels and minimum window") {
+TEST("orchestrator: catalog advertises the normal Codex levels and 1M alias window") {
   const auto contract = orchestrator::catalogContract();
-  EXPECT_EQ(contract.context_window, 200000);
+  EXPECT_EQ(contract.context_window, 1000000);
+  EXPECT_EQ(orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT, 100);
   EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "ultra"}));
   EXPECT_EQ(contract.default_reasoning_level, "medium");
   EXPECT(orchestrator::isAdvertisedEffort("medium"));

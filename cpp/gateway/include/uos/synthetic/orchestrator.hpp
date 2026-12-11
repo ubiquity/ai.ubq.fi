@@ -32,7 +32,11 @@ namespace uos::synthetic::orchestrator {
   inline constexpr std::string_view DESCRIPTION =
     "Most intelligent currently available subscription-backed frontier model, with availability-aware waterfall fallback.";
   inline constexpr double CREATED = 1'796'860'800;
-  inline constexpr double EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95;
+  // The alias advertises the normal 1M Codex window at full effectiveness. This
+  // contract is independent of the per-candidate route windows below; the
+  // catalog derives the normal 900,000-token proportional compaction trigger.
+  inline constexpr double CONTEXT_WINDOW_TOKENS = 1'000'000;
+  inline constexpr double EFFECTIVE_CONTEXT_WINDOW_PERCENT = 100;
   inline constexpr double RANKING_TTL_MS = 24 * 60 * 60'000;
   inline constexpr std::size_t MAX_COOLDOWNS = 64;
   inline constexpr std::size_t MAX_PINS = 4096;
@@ -54,6 +58,8 @@ namespace uos::synthetic::orchestrator {
     std::string_view max_reasoning_level;
   };
 
+  // Candidate windows describe individual routes. The alias contract below is
+  // the Codex client window and is intentionally not derived from their minimum.
   inline constexpr std::array<CandidateDefinition, 6> CANDIDATES{{
     {"claude-fable-5-2", "claude_code", 200'000, "max"},
     {"gemini-4-neon", "gemini", 524'288, "xhigh"},
@@ -364,8 +370,7 @@ namespace uos::synthetic::orchestrator {
 
   inline CatalogContract catalogContract() {
     CatalogContract result;
-    result.context_window = CANDIDATES.front().context_window;
-    for (const auto& value : CANDIDATES) result.context_window = std::min(result.context_window, value.context_window);
+    result.context_window = CONTEXT_WINDOW_TOKENS;
     for (const auto level : REASONING_LEVELS) result.reasoning_levels.emplace_back(level);
     return result;
   }
