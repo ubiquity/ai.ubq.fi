@@ -290,7 +290,11 @@ namespace {
     observation.provider = provider;
     uos::tests::helpers::sentinel_recorded_upstream::RecordedUpstreamReplay recorded;
     try {
-      recorded = uos::tests::helpers::sentinel_recorded_upstream::createRecordedUpstreamReplay(trace, routes());
+      recorded = uos::tests::helpers::sentinel_recorded_upstream::createRecordedUpstreamReplay(trace, routes(), {.expectedStream = expected.stream});
+    } catch (const uos::tests::helpers::sentinel_recorded_upstream::RecordedUpstreamMimeUnsupported&) {
+      observation.verdict = "unsupported";
+      observation.classification = "consumer_mime_unsupported";
+      co_return observation;
     } catch (...) {
       fail(observation, "recorded_transport_unavailable");
       co_return observation;
@@ -425,6 +429,27 @@ namespace {
     return attempt;
   }
 
+  std::optional<SentinelUpstreamTrace> syntheticOtherMimeReadError() {
+    SentinelUpstreamAttempt attempt = sseAttempt("read_error", {
+      "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_other_mime\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
+      "event: response.in_progress\ndata: {\"type\":\"response.in_progress\",\"response\":{\"id\":\"resp_other_mime\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n",
+      "event: response.output_item.added\ndata: {\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"id\":\"msg_synthetic\",\"type\":\"message\",\"role\":\"assistant\",\"status\":\"in_progress\",\"content\":[]}}\n\n",
+      "event: response.content_part.added\ndata: {\"type\":\"response.content_part.added\",\"output_index\":0,\"content_index\":0,\"part\":{\"type\":\"output_text\",\"text\":\"\",\"annotations\":[]}}\n\n",
+      "event: response.output_text.delta\ndata: {\"type\":\"response.output_text.delta\",\"output_index\":0,\"content_index\":0,\"delta\":\"synthetic\"}\n\n",
+    });
+    attempt.content_type = "other";
+    attempt.headers = json::object{};
+    attempt.headers_truncated = false;
+    attempt.chunk_times_ms = std::vector<double>{2, 3, 4, 5, 6};
+    attempt.started_at_ms = 1000;
+    attempt.headers_at_ms = 1001;
+    attempt.ended_at_ms = 1010;
+    SentinelUpstreamTrace trace;
+    trace.version = 2;
+    trace.attempts.push_back(std::move(attempt));
+    return trace;
+  }
+
   std::optional<SentinelUpstreamTrace> syntheticMultiAttemptReadError() {
     const std::string created = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n";
     const std::string completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n";
@@ -502,14 +527,18 @@ namespace {
     const RequestEnvelope request{.endpoint = "/v1/responses", .contentType = "application/json", .body = "{}"};
     int failures = 0;
     const auto expect = [&](std::string_view name, const std::optional<SentinelUpstreamTrace>& trace,
-                            ExpectedObservation expected, std::string_view verdict, std::string_view classification) {
+                            ExpectedObservation expected, std::string_view verdict, std::string_view classification,
+                            std::optional<std::size_t> chunks = std::nullopt) {
       if (!trace) {
         std::fprintf(stderr, "selftest case %.*s has no trace\n", static_cast<int>(name.size()), name.data());
         failures += 1;
         return;
       }
+      const SentinelUpstreamTrace original = *trace;
       const Observation observed = rt::blockOn(replay(request, *trace, expected));
       emit(observed, name);
+      if (*trace != original) failures += 1;
+      if (chunks && (observed.chunksConsumed != *chunks || observed.chunksTotal != *chunks)) failures += 1;
       if (std::string_view(observed.verdict) != verdict || std::string_view(observed.classification) != classification) failures += 1;
     };
 
@@ -534,6 +563,11 @@ namespace {
     expect("premature_eof_reproduced", syntheticTrace(false), readError, "reproduced", "premature_eof");
     expect("complete_not_reproduced", syntheticTrace(true), complete, "not_reproduced", "completed");
     expect("multi_attempt_read_error_reproduced", syntheticMultiAttemptReadError(), readError, "reproduced", "read_error");
+    const auto otherMime = syntheticOtherMimeReadError();
+    expect("other_mime_stream_read_error_reproduced", otherMime, readError, "reproduced", "read_error", 5);
+    ExpectedObservation nonStreamReadError = readError;
+    nonStreamReadError.stream = false;
+    expect("other_mime_non_stream_unsupported", otherMime, nonStreamReadError, "unsupported", "consumer_mime_unsupported", 0);
     expect("terminal_failure_reproduced", syntheticTerminalFailure(), terminalFailure, "reproduced", "replayed_terminal_failure");
     expect("fetch_error_reproduced", syntheticFetchError(), transport, "reproduced", "transport_error");
     expect("mixed_provider_unsupported", syntheticMixedProvider(), transport, "unsupported", "multi_provider_projection_unsupported");

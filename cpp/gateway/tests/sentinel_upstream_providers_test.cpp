@@ -321,7 +321,7 @@ TEST("recorded upstream refuses unavailable or non-reproducible replay evidence 
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({usable}, truncatedFlag(2)), REPLAY_ROUTES()), "trace is truncated");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 200, "application/json", "pending")}), REPLAY_ROUTES()), "attempt is pending");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", std::nullopt, std::nullopt, "pending")}), REPLAY_ROUTES()), "attempt is pending");
-  EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 200, "other", "eof", {"{}"})}), REPLAY_ROUTES()), "MIME");
+  EXPECT_THROWS(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 200, "other", "eof", {"{}"})}), REPLAY_ROUTES()), RecordedUpstreamMimeUnsupported);
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 101, "text/event-stream", "eof")}), REPLAY_ROUTES()), "informational");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 204, "application/json", "eof", {"{}"})}), REPLAY_ROUTES()), "bodyless");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 204, "application/json", "read_error")}), REPLAY_ROUTES()), "bodyless");
@@ -336,17 +336,61 @@ TEST("recorded upstream refuses unavailable or non-reproducible replay evidence 
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({usable}), credential), "exact HTTPS endpoint");
 }
 
+ASYNC_TEST("recorded upstream other MIME requires the expected stream observation and preserves the trace") {
+  std::optional<SentinelUpstreamTrace> original;
+  for (const std::string_view name : {"sentinel-other-mime-non-stream.json", "sentinel-other-mime-stream.json"}) {
+    const std::string path = rt::path::join(rt::path::dirname(__FILE__), "fixtures", name);
+    const json::value fixture = rt::jsonParse(rt::decodeUtf8(rt::fs::readFileSync(path)));
+    const SentinelUpstreamTrace trace = parseSentinelUpstreamTrace(fixture.as_object().at("upstream"));
+    const bool expectedStream = fixture.as_object().at("expected").as_object().at("stream").as_bool();
+    EXPECT_EQ(trace.version, 2);
+    ASSERT(trace.attempts.size() == 1);
+    EXPECT_EQ(trace.attempts[0].content_type, std::optional<std::string>("other"));
+    ASSERT(trace.attempts[0].chunks_base64.size() == 5);
+    if (!original) original = trace;
+    EXPECT(trace == *original);
+    // SSE-shaped bytes alone never enable the fallback, including by default.
+    EXPECT_THROWS(createRecordedUpstreamReplay(trace, REPLAY_ROUTES()), RecordedUpstreamMimeUnsupported);
+    if (!expectedStream) {
+      EXPECT_THROWS(createRecordedUpstreamReplay(trace, REPLAY_ROUTES(), {.expectedStream = false}), RecordedUpstreamMimeUnsupported);
+      EXPECT(trace == *original);
+      continue;
+    }
+    const RecordedUpstreamReplay replay = createRecordedUpstreamReplay(trace, REPLAY_ROUTES(), {.expectedStream = expectedStream});
+    auto call = replay.fetch(route("chatgpt_codex"));
+    const rt::Response response = co_await std::move(call);
+    EXPECT_EQ(response.headers().get("content-type"), std::optional<std::string>("text/event-stream"));
+    const auto reader = bodyReader(response);
+    for (const std::string& encoded : trace.attempts[0].chunks_base64) {
+      const auto chunk = co_await reader.read();
+      EXPECT_EQ(chunk.done, false);
+      ASSERT(chunk.value.has_value());
+      EXPECT_EQ(*chunk.value, rt::atobBytes(encoded));
+    }
+    EXPECT_REJECTS(reader.read(), rt::TypeError);
+    replay.assertComplete();
+    EXPECT_SNAPSHOT(replay.snapshot(), 1, 1, 5, 5, false);
+    EXPECT(trace == *original);
+    // The opt-in does not bypass the pre-existing fail-closed checks.
+    EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace(trace.attempts, truncatedFlag(0)), REPLAY_ROUTES(), {.expectedStream = true}), "truncated");
+    EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("chatgpt_codex", 101, "other", "eof")}), REPLAY_ROUTES(), {.expectedStream = true}), "informational");
+    EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("chatgpt_codex", 204, "other", "read_error")}), REPLAY_ROUTES(), {.expectedStream = true}), "bodyless");
+  }
+}
+
 ASYNC_TEST("recorded upstream bodyless 204/205/304 replay as null body completed at dispatch") {
   const std::array<std::int64_t, 3> statuses{204, 205, 304};
   for (const std::int64_t status : statuses) {
-    const RecordedUpstreamReplay replay = createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", status, "other", "eof")}), REPLAY_ROUTES());
-    auto call = replay.fetch(route("metered"));
-    const rt::Response response = co_await std::move(call);
-    EXPECT_EQ(static_cast<std::int64_t>(response.status()), status);
-    EXPECT_EQ(response.body().has_value(), false);
-    replay.assertComplete();
-    // The bodyless fixture records no chunks: nothing is pulled or stored.
-    EXPECT_SNAPSHOT(replay.snapshot(), 1, 1, 0, 0, false);
+    for (const bool expectedStream : {false, true}) {
+      const RecordedUpstreamReplay replay = createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", status, "other", "eof")}), REPLAY_ROUTES(), {.expectedStream = expectedStream});
+      auto call = replay.fetch(route("metered"));
+      const rt::Response response = co_await std::move(call);
+      EXPECT_EQ(static_cast<std::int64_t>(response.status()), status);
+      EXPECT_EQ(response.body().has_value(), false);
+      replay.assertComplete();
+      // The bodyless fixture records no chunks: nothing is pulled or stored.
+      EXPECT_SNAPSHOT(replay.snapshot(), 1, 1, 0, 0, false);
+    }
   }
 }
 

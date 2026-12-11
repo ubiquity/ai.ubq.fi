@@ -132,7 +132,7 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
     }
   }
 
-  RecordedUpstreamReplay createRecordedUpstreamReplay(const SentinelUpstreamTrace& trace, const json::object& routes) {
+  RecordedUpstreamReplay createRecordedUpstreamReplay(const SentinelUpstreamTrace& trace, const json::object& routes, RecordedUpstreamReplayOptions options) {
     SentinelUpstreamTrace parsed;
     // The parser's own error text may embed indices; every helper-visible
     // failure is a fixed static message instead.
@@ -187,7 +187,8 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
         continue;
       }
       if (attempt.content_type != "application/json" && attempt.content_type != "text/event-stream") {
-        throw rt::JsError(std::string(ATTEMPT_MIME));
+        if (attempt.content_type != "other") throw rt::JsError(std::string(ATTEMPT_MIME));
+        if (!options.expectedStream) throw RecordedUpstreamMimeUnsupported();
       }
       for (const std::string& encoded : attempt.chunks_base64) state->chunks.push_back(decodeStandardBase64(encoded));
       replay->replayAttempts.push_back(std::move(state));

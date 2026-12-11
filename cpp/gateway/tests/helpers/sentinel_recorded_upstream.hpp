@@ -16,6 +16,7 @@
  * no sanitization and no causal-success attestation; replayed raw bytes remain
  * restricted capture evidence.
  */
+#include "uos/rt/error.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/prelude.hpp"
 #include "uos/sentinel/upstream_capture.hpp"
@@ -34,6 +35,16 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
     friend bool operator==(const RecordedUpstreamReplaySnapshot&, const RecordedUpstreamReplaySnapshot&) = default;
   };
 
+  struct RecordedUpstreamReplayOptions {
+    // Only the authenticated expected client observation may enable this.
+    bool expectedStream = false;
+  };
+
+  class RecordedUpstreamMimeUnsupported : public rt::JsError {
+  public:
+    RecordedUpstreamMimeUnsupported() : rt::JsError("Sentinel recorded upstream attempt lacks an exact MIME category") {}
+  };
+
   struct RecordedUpstreamReplay {
     rt::Fetch fetch;
     std::function<void()> assertComplete;
@@ -50,9 +61,12 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
    * The returned transport is unavailable (creation throws) for a trace with no
    * attempts, truncation flags, or any pending attempt, and for attempts whose
    * evidence cannot be reproduced exactly (headerless or unsupported MIME,
-   * informational final status, inconsistent bodyless terminal).
+   * informational final status, inconsistent bodyless terminal). Body-bearing
+   * `other` throws RecordedUpstreamMimeUnsupported unless `expectedStream` is
+   * true; only then is its replay response projected to text/event-stream.
+   * This never changes the stored trace or the default MIME policy.
    *
    * `routes` is the Readonly<Record<SentinelUpstreamProvider, string>> object.
    */
-  RecordedUpstreamReplay createRecordedUpstreamReplay(const sentinel::upstream_capture::SentinelUpstreamTrace& trace, const json::object& routes);
+  RecordedUpstreamReplay createRecordedUpstreamReplay(const sentinel::upstream_capture::SentinelUpstreamTrace& trace, const json::object& routes, RecordedUpstreamReplayOptions options = {});
 }
