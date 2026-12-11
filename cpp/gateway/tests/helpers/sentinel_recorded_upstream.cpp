@@ -132,7 +132,9 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
     }
   }
 
-  RecordedUpstreamReplay createRecordedUpstreamReplay(const SentinelUpstreamTrace& trace, const json::object& routes) {
+  RecordedUpstreamUnsupportedMime::RecordedUpstreamUnsupportedMime() : JsError(std::string(ATTEMPT_MIME)) {}
+
+  RecordedUpstreamReplay createRecordedUpstreamReplay(const SentinelUpstreamTrace& trace, const json::object& routes, RecordedUpstreamReplayMode mode) {
     SentinelUpstreamTrace parsed;
     // The parser's own error text may embed indices; every helper-visible
     // failure is a fixed static message instead.
@@ -166,13 +168,11 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
     for (const auto& [provider, href] : replay->routeUrls) distinctRoutes.insert(href);
     if (distinctRoutes.size() != PROVIDERS.size()) throw rt::JsError(std::string(ROUTE_AMBIGUOUS));
 
+    bool unsupportedMime = false;
     for (const SentinelUpstreamAttempt& attempt : parsed.attempts) {
-      auto state = std::make_shared<ReplayAttempt>();
-      state->attempt = attempt;
       if (attempt.terminal == "pending") throw rt::JsError(std::string(ATTEMPT_PENDING));
       if (attempt.terminal == "fetch_error") {
         // The parser enforces status null, no content type and no chunks here.
-        replay->replayAttempts.push_back(std::move(state));
         continue;
       }
       if (!attempt.status) throw rt::JsError(std::string(ATTEMPT_NO_HEADERS));
@@ -183,16 +183,21 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
         if (attempt.terminal != "eof" || !attempt.chunks_base64.empty()) {
           throw rt::JsError(std::string(ATTEMPT_BODYLESS));
         }
-        replay->replayAttempts.push_back(std::move(state));
         continue;
       }
-      if (attempt.content_type != "application/json" && attempt.content_type != "text/event-stream") {
-        throw rt::JsError(std::string(ATTEMPT_MIME));
-      }
+      if (attempt.content_type == "application/json" || attempt.content_type == "text/event-stream") continue;
+      if (attempt.content_type != "other") throw rt::JsError(std::string(ATTEMPT_MIME));
+      unsupportedMime = mode != RecordedUpstreamReplayMode::streaming;
+    }
+    if (unsupportedMime) throw RecordedUpstreamUnsupportedMime();
+
+    for (SentinelUpstreamAttempt& attempt : parsed.attempts) {
+      auto state = std::make_shared<ReplayAttempt>();
       for (const std::string& encoded : attempt.chunks_base64) state->chunks.push_back(decodeStandardBase64(encoded));
+      replay->totalChunks += static_cast<std::int64_t>(state->chunks.size());
+      state->attempt = std::move(attempt);
       replay->replayAttempts.push_back(std::move(state));
     }
-    for (const std::shared_ptr<ReplayAttempt>& state : replay->replayAttempts) replay->totalChunks += static_cast<std::int64_t>(state->chunks.size());
 
     rt::Fetch fetchImpl([replay](rt::RequestInfo input, rt::RequestInit) -> rt::Task<rt::Response> {
       if (replay->failed) return rejectWith(DISPATCH_FAILED);

@@ -35,6 +35,7 @@ using namespace uos;
 namespace rt = uos::rt;
 
 namespace {
+  namespace recorded_upstream = uos::tests::helpers::sentinel_recorded_upstream;
   using uos::responses_stream::ResponsesStreamError;
   using uos::sentinel::upstream_capture::SentinelUpstreamAttempt;
   using uos::sentinel::upstream_capture::SentinelUpstreamTrace;
@@ -288,9 +289,15 @@ namespace {
       }
     }
     observation.provider = provider;
-    uos::tests::helpers::sentinel_recorded_upstream::RecordedUpstreamReplay recorded;
+    using recorded_upstream::RecordedUpstreamReplayMode;
+    const auto mode = expected.stream ? RecordedUpstreamReplayMode::streaming : RecordedUpstreamReplayMode::strict;
+    recorded_upstream::RecordedUpstreamReplay recorded;
     try {
-      recorded = uos::tests::helpers::sentinel_recorded_upstream::createRecordedUpstreamReplay(trace, routes());
+      recorded = recorded_upstream::createRecordedUpstreamReplay(trace, routes(), mode);
+    } catch (const recorded_upstream::RecordedUpstreamUnsupportedMime&) {
+      observation.verdict = "unsupported";
+      observation.classification = "consumer_mime_unsupported";
+      co_return observation;
     } catch (...) {
       fail(observation, "recorded_transport_unavailable");
       co_return observation;
