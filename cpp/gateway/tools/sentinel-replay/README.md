@@ -43,7 +43,7 @@ versions. Use these substitutions in its actual arguments/environment settings:
 | -------------------- | ------------------------------------------------------- |
 | `{base_url}`         | OS-assigned `http://127.0.0.1:<port>` export server     |
 | `{admin_key}`        | Random, in-memory Bearer authentication for that server |
-| `{replay_key}`       | Random, in-memory base64 replay encryption key          |
+| `{replay_key}`       | Random, in-memory base64url replay encryption key       |
 | `{consumer}`         | Real, explicitly selected native consumer executable    |
 | `{gateway_checkout}` | This gateway checkout                                   |
 | `{report}`           | Temporary JSON report output path                       |
@@ -64,15 +64,21 @@ deno run --no-config --no-lock --cached-only --no-prompt \
 The harness first runs the consumer self-test and both committed MIME fixtures,
 checking every expected result field (including five vs. zero consumed chunks).
 It then serves a gzip/AES-256-GCM metadata-v3 capture containing the unchanged
-version-2 positive trace, with authenticated `stream: true`. Unexpected or
-unauthenticated HTTP requests fail the integration. It executes the real scanner
-with `--cached-only`, checks `scanned=1`, `replayable=1`, `replayed=1`,
+version-2 positive trace, with authenticated `stream: true`. Its IV, ciphertext
+chunks and replay key use unpadded base64url. Integrity uses the canonical
+client failure signature, length-framed request/upstream HMAC fingerprint and
+request-only case-group HMAC, with purpose-separated HKDF keys as in the native
+decoder. Unexpected or unauthenticated HTTP requests fail the integration. It
+executes the real scanner with `--cached-only`, checks `scanned=1`, `replayable=1`, `replayed=1`,
 `counts.reproduced=1`, and `reproduced/read_error`, and only then prints a
 bounded receipt containing the public pin and scanner/consumer hashes. Temporary
 capture material is removed. No captured payload or authentication material is
 printed.
 
-The harness also has small envelope round-trip and report-validation tests:
+The harness also has envelope/base64url round-trip, canonical HKDF/HMAC
+known-answer and report-validation tests. The identity vectors use public key
+bytes 0..31; changing the key or trace must change the fingerprint, while a
+trace-only change must leave the request-only case group unchanged:
 
 ```sh
 deno fmt --no-config --check cpp/gateway/tools/sentinel-replay/gateway-replay-scan-test.ts

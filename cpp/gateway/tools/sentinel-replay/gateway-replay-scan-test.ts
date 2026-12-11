@@ -20,19 +20,27 @@ async function readJson(path: string | URL): Promise<ObjectValue> {
   return object(JSON.parse(await Deno.readTextFile(path)));
 }
 
-function base64(bytes: Uint8Array): string {
-  return btoa(String.fromCharCode(...bytes));
+function base64url(bytes: Uint8Array): string {
+  return btoa(String.fromCharCode(...bytes)).replace(/\+/g, "-").replace(
+    /\//g,
+    "_",
+  ).replace(/=+$/, "");
 }
 
-async function digest(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
-  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
-  return Array.from(hash, (byte) => byte.toString(16).padStart(2, "0")).join(
+function hex(bytes: Uint8Array): string {
+  return Array.from(bytes, (byte) => byte.toString(16).padStart(2, "0")).join(
     "",
   );
 }
 
-async function encryptionKey(
+async function digest(bytes: Uint8Array<ArrayBuffer>): Promise<string> {
+  const hash = new Uint8Array(await crypto.subtle.digest("SHA-256", bytes));
+  return hex(hash);
+}
+
+async function replayKey(
   bytes: Uint8Array<ArrayBuffer>,
+  purpose: "encryption" | "fingerprint" | "case-group",
 ): Promise<CryptoKey> {
   const material = await crypto.subtle.importKey("raw", bytes, "HKDF", false, [
     "deriveKey",
@@ -42,12 +50,87 @@ async function encryptionKey(
       name: "HKDF",
       hash: "SHA-256",
       salt: encoder.encode("uos-sentinel-replay-v1"),
-      info: encoder.encode("encryption"),
+      info: encoder.encode(purpose),
     },
     material,
-    { name: "AES-GCM", length: 256 },
+    purpose === "encryption"
+      ? { name: "AES-GCM", length: 256 }
+      : { name: "HMAC", hash: "SHA-256", length: 256 },
     false,
-    ["encrypt", "decrypt"],
+    purpose === "encryption" ? ["encrypt", "decrypt"] : ["sign"],
+  );
+}
+
+// Match replay_observation::sentinelFailureSignature, including field order.
+function failureSignature(observation: ObjectValue): string {
+  return JSON.stringify({
+    status: observation.status,
+    stream: observation.stream,
+    completed: observation.completed,
+    terminal_type: observation.terminal_type,
+    failure_kind: observation.failure_kind,
+    framing_valid: observation.framing_valid,
+    provider_route: observation.provider_route,
+  });
+}
+
+// Match upstream_capture::canonicalSentinelUpstreamJson's UTF-16 key ordering.
+function canonicalJson(value: unknown): string {
+  if (Array.isArray(value)) return `[${value.map(canonicalJson).join(",")}]`;
+  if (value !== null && typeof value === "object") {
+    const entry = object(value);
+    return `{${
+      Object.keys(entry).sort().map((key) =>
+        `${JSON.stringify(key)}:${canonicalJson(entry[key])}`
+      ).join(",")
+    }}`;
+  }
+  const encoded = JSON.stringify(value);
+  require(encoded !== undefined, "Unsupported canonical JSON value");
+  return encoded;
+}
+
+async function captureDigest(
+  keyBytes: Uint8Array<ArrayBuffer>,
+  purpose: "fingerprint" | "case-group",
+  metadata: ObjectValue,
+  body: Uint8Array<ArrayBuffer>,
+): Promise<string> {
+  const headers = object(metadata.compatibility_headers);
+  const fields = [
+    purpose === "fingerprint"
+      ? "uos-sentinel-replay-v2:fingerprint"
+      : "uos-sentinel-replay-v1:case-group",
+    String(metadata.method),
+    String(metadata.endpoint),
+    Object.keys(headers).sort((a, b) => a.localeCompare(b)).map((name) =>
+      `${name}:${headers[name]}`
+    ).join("\n"),
+  ].map((value) => encoder.encode(value));
+  fields.push(body);
+  if (purpose === "fingerprint") {
+    fields.push(encoder.encode(String(metadata.failure_signature)));
+    fields.push(encoder.encode(canonicalJson(metadata.upstream)));
+  }
+  // replay_envelope::frame prefixes every field with its uint64 BE byte length.
+  const framed = new Uint8Array(
+    fields.reduce((length, field) => length + 8 + field.length, 0),
+  );
+  const view = new DataView(framed.buffer);
+  let offset = 0;
+  for (const field of fields) {
+    view.setBigUint64(offset, BigInt(field.length), false);
+    framed.set(field, offset + 8);
+    offset += 8 + field.length;
+  }
+  return hex(
+    new Uint8Array(
+      await crypto.subtle.sign(
+        "HMAC",
+        await replayKey(keyBytes, purpose),
+        framed,
+      ),
+    ),
   );
 }
 
@@ -56,6 +139,19 @@ async function makeCapture(fixture: ObjectValue, gitSha: string, now: number) {
   const expected = object(fixture.expected);
   const body = encoder.encode(String(request.body));
   const bodyDigest = await digest(body);
+  const clientObservation = {
+    status: expected.status,
+    stream: true,
+    completed: false,
+    terminal_type: "error",
+    failure_kind: "read_error",
+    framing_valid: true,
+    provider_route: "chatgpt_codex",
+    error_code: null,
+    error_param: null,
+    terminal_body_base64: null,
+    terminal_body_truncated: false,
+  };
   const metadata = {
     version: 3,
     captured_at_ms: now,
@@ -63,10 +159,7 @@ async function makeCapture(fixture: ObjectValue, gitSha: string, now: number) {
     method: request.method,
     content_type: request.contentType,
     compatibility_headers: {},
-    failure_signature: JSON.stringify({
-      status: expected.status,
-      failure_kind: "read_error",
-    }),
+    failure_signature: failureSignature(clientObservation),
     observation: {
       status: expected.status,
       stream: true,
@@ -76,19 +169,7 @@ async function makeCapture(fixture: ObjectValue, gitSha: string, now: number) {
       synthetic_terminal_type: null,
       provider_route: "chatgpt_codex",
     },
-    client_observation: {
-      status: expected.status,
-      stream: true,
-      completed: false,
-      terminal_type: "error",
-      failure_kind: "read_error",
-      framing_valid: true,
-      provider_route: "chatgpt_codex",
-      error_code: null,
-      error_param: null,
-      terminal_body_base64: null,
-      terminal_body_truncated: false,
-    },
+    client_observation: clientObservation,
     request_id: "synthetic-other-mime-read-error",
     git_sha: gitSha,
     deno_revision: "synthetic",
@@ -126,14 +207,25 @@ async function makeCapture(fixture: ObjectValue, gitSha: string, now: number) {
   // All authentication material is generated in memory for this loopback fixture.
   const keyBytes = crypto.getRandomValues(new Uint8Array(32));
   const iv = crypto.getRandomValues(new Uint8Array(12));
-  const fingerprint = await digest(plaintext);
+  const fingerprint = await captureDigest(
+    keyBytes,
+    "fingerprint",
+    metadata,
+    body,
+  );
+  const caseGroupDigest = await captureDigest(
+    keyBytes,
+    "case-group",
+    metadata,
+    body,
+  );
   const additionalData = encoder.encode(
     `uos-sentinel-replay-v1\0${fingerprint}`,
   );
   const ciphertext = new Uint8Array(
     await crypto.subtle.encrypt(
       { name: "AES-GCM", iv, additionalData },
-      await encryptionKey(keyBytes),
+      await replayKey(keyBytes, "encryption"),
       compressed,
     ),
   );
@@ -145,17 +237,17 @@ async function makeCapture(fixture: ObjectValue, gitSha: string, now: number) {
         version: 1,
         capture_id: "synthetic-other-mime-read-error",
         fingerprint,
-        case_group_digest: bodyDigest,
+        case_group_digest: caseGroupDigest,
         captured_at_ms: now,
         expires_at_ms: now + 48 * 60 * 60 * 1000,
         algorithm: "AES-256-GCM",
         compression: "gzip",
-        iv: base64(iv),
+        iv: base64url(iv),
         chunk_count: 1,
         ciphertext_bytes: ciphertext.length,
         request_id: metadata.request_id,
       },
-      chunks: [base64(ciphertext)],
+      chunks: [base64url(ciphertext)],
     },
   };
 }
@@ -334,7 +426,7 @@ async function run(config: ObjectValue) {
       const placeholders: Record<string, string> = {
         base_url: `http://127.0.0.1:${server.addr.port}`,
         admin_key: adminKey,
-        replay_key: base64(keyBytes),
+        replay_key: base64url(keyBytes),
         consumer,
         gateway_checkout: gatewayCheckout,
         report: `${work}/scan-report.json`,
@@ -445,8 +537,24 @@ Deno.test("synthetic metadata-v3 envelope authenticates the unchanged version-2 
     "c".repeat(40),
     1_800_000_000_000,
   );
-  const bytes = (value: string) =>
-    Uint8Array.from(atob(value), (char) => char.charCodeAt(0));
+  const bytes = (value: string) => {
+    require(/^[A-Za-z0-9_-]+$/.test(value), "Expected unpadded base64url");
+    return Uint8Array.from(
+      atob(value.replace(/-/g, "+").replace(/_/g, "/")),
+      (char) => char.charCodeAt(0),
+    );
+  };
+  require(
+    base64url(new Uint8Array([251, 255])) === "-_8",
+    "Base64url alphabet",
+  );
+  require(base64url(keyBytes).length === 43, "Replay key must be base64url");
+  const decodedKey = bytes(base64url(keyBytes));
+  require(
+    decodedKey.length === 32 &&
+      decodedKey.every((byte, index) => byte === keyBytes[index]),
+    "Replay key round-trip",
+  );
   const compressed = await crypto.subtle.decrypt(
     {
       name: "AES-GCM",
@@ -455,7 +563,7 @@ Deno.test("synthetic metadata-v3 envelope authenticates the unchanged version-2 
         `uos-sentinel-replay-v1\0${capture.manifest.fingerprint}`,
       ),
     },
-    await encryptionKey(keyBytes),
+    await replayKey(keyBytes, "encryption"),
     bytes(capture.chunks[0]),
   );
   const plaintext = await new Response(
@@ -474,8 +582,83 @@ Deno.test("synthetic metadata-v3 envelope authenticates the unchanged version-2 
       object(fixture.request).body,
     "Request body round-trip failed",
   );
+  require(
+    decoded.failure_signature ===
+      failureSignature(object(decoded.client_observation)),
+    "Failure signature must authenticate the full client observation",
+  );
+  const body = encoder.encode(String(object(fixture.request).body));
+  require(
+    capture.manifest.fingerprint ===
+      await captureDigest(keyBytes, "fingerprint", decoded, body),
+    "Fingerprint must authenticate the canonical request, signature and trace",
+  );
+  require(
+    capture.manifest.case_group_digest ===
+      await captureDigest(keyBytes, "case-group", decoded, body),
+    "Case-group must authenticate the canonical request",
+  );
   require(JSON.stringify(fixture) === before, "Stored trace was mutated");
   keyBytes.fill(0);
+});
+
+Deno.test("capture identities match canonical HKDF/HMAC known-answer vectors", async () => {
+  const fixture = await readJson(
+    new URL(
+      "../../tests/fixtures/sentinel-other-mime-stream.json",
+      import.meta.url,
+    ),
+  );
+  const signature =
+    '{"status":502,"stream":true,"completed":false,"terminal_type":"error","failure_kind":"read_error","framing_valid":true,"provider_route":"chatgpt_codex"}';
+  require(
+    failureSignature({ ...JSON.parse(signature), error_code: null }) ===
+      signature,
+    "Failure signature must match the canonical client observation fields",
+  );
+  const request = object(fixture.request);
+  const body = encoder.encode(String(request.body));
+  const metadata = {
+    method: request.method,
+    endpoint: request.endpoint,
+    compatibility_headers: {},
+    failure_signature: signature,
+    upstream: fixture.upstream,
+  };
+  // Public test vector: key bytes 0..31, independently computed with RFC 5869
+  // HKDF-SHA256 and HMAC-SHA256 over the native uint64-BE framed inputs.
+  const key = Uint8Array.from({ length: 32 }, (_, index) => index);
+  const fingerprint = await captureDigest(key, "fingerprint", metadata, body);
+  const group = await captureDigest(key, "case-group", metadata, body);
+  require(
+    fingerprint ===
+      "868334e5e6cfcf327024ece794f6cefc8ee2bd7415488b0513bd3cd31b314ffb",
+    "Canonical fingerprint vector mismatch",
+  );
+  require(
+    group ===
+      "510d66a1ac3448f8a05447f66a8dffa92a8286e1636ade1aac999709339a8b3d",
+    "Canonical case-group vector mismatch",
+  );
+  const changed = {
+    ...metadata,
+    upstream: { ...object(fixture.upstream), version: 1 },
+  };
+  require(
+    await captureDigest(key, "fingerprint", changed, body) !== fingerprint,
+    "Fingerprint must bind the upstream trace",
+  );
+  require(
+    await captureDigest(key, "case-group", changed, body) === group,
+    "Case-group must remain request-only",
+  );
+  key.fill(255);
+  require(
+    await captureDigest(key, "fingerprint", metadata, body) !== fingerprint &&
+      await captureDigest(key, "case-group", metadata, body) !== group,
+    "Both identities must be keyed",
+  );
+  key.fill(0);
 });
 
 Deno.test("scanner evidence requires all counters and reproduced/read_error", () => {
