@@ -46,6 +46,10 @@ namespace uos::request_policy {
 
   bool isTemporaryFreeSurplusModel(const std::string& model);
 
+  inline bool isBareClaudeModel(std::string_view model) {
+    return model.starts_with("claude-") && model.find('/') == std::string_view::npos;
+  }
+
   /**
    * Codex ids the owner authorized as servable before the upstream discovery
    * catalog advertises them. This is deliberately a closed list of exact ids, not
@@ -69,6 +73,7 @@ namespace uos::request_policy {
     std::optional<json::object> record;  // Record<string, unknown> | null
     CodexModelReasoning reasoning;
     std::optional<std::vector<std::string>> supportedEndpoints;
+    bool claudeModelNotFound = false;
   };
 
   // `string | null`: std::nullopt is null.
