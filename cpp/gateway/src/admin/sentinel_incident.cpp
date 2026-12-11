@@ -88,7 +88,13 @@ namespace uos::admin::sentinel_incident {
       json::array sample;
       for (const std::string& line : row.context.sample) sample.emplace_back(line);
       json::object context;
-      context["message"] = row.context.message;
+      std::string message = row.context.message;
+      if (row.latest) {
+        // Project only public fingerprint fields, never private provider/model
+        // metadata or capture contents. Keep the frozen wire schema unchanged.
+        message += " Latest observation: status=" + rt::numberToString(row.latest->status) + "; stream=" + (row.latest->stream ? "true." : "false.");
+      }
+      context["message"] = std::move(message);
       context["location"] = nullptr;
       context["sample"] = std::move(sample);
       json::object provenance;

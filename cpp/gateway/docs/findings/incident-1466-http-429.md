@@ -1,4 +1,4 @@
-# Issue #1466: offline HTTP-error triage
+# Issues #1466 and #1530: offline HTTP-error triage
 
 The supplied incident fingerprint is sufficient to establish an HTTP **429**, not
 an unspecified transport error. It does **not** establish why the request was
@@ -43,3 +43,17 @@ choosing a runtime correction. Preserve existing active-account and paid-tier
 rules: a generic 429 alone must not authorize subscription rotation, reset
 spending or paid-tier advancement. No provider calls, credential mutations or
 routing/quota changes were made on the strength of this fingerprint alone.
+
+## Follow-up #1530: actionable feed diagnostics
+
+Issue #1530 repeats the same fingerprint, failing revision, observation count and
+historical interval. Its restricted artifact is also unavailable in this checkout;
+there is still no evidence for an inference-routing or quota-policy correction.
+
+The native incident feed now includes the latest observation's HTTP status and
+stream flag in `context.message`, using the already validated index metadata. This
+makes a 429 distinguishable from a 5xx without inverting a fingerprint. The frozen
+wire keys, empty `context.sample`, private provider/model/failure metadata and
+restricted capture references are unchanged. Legacy rows without `latest` retain
+their original message. The status is diagnostic only: a 429 does not establish
+its cause or authorize retries, account rotation or paid-tier advancement.
