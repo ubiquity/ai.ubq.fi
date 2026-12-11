@@ -253,6 +253,11 @@ The adapter posts a native Gemini request to `https://daily-cloudcode-pa.googlea
 
 Admin Analytics shows the measured subscription buckets from `v1internal:retrieveUserQuotaSummary` and exposes an explicit refresh. Quota also refreshes after each served turn.
 
+### Signing in when the credential is missing
+
+The gateway never runs the CLI, so a missing or rejected credential is repaired from a trusted host with `ops/gemini-antigravity-auth.sh`. It performs a real CLI sign-in, imports the session from the login keychain, posts it through the authenticated admin upsert, activates the account, forces a refresh and sends one live `gemini-4-neon` turn. Phases, configuration, the human callback step and each failure mode are documented in [ops/README.md](../../../ops/README.md). Two facts it encodes: this CLI build stores the session in the login keychain rather than the JSON token file, and the subscription offers Gemini 4 Neon/Carbon/Hydrogen only, so `gemini-3.8-flash` returns `Requested entity was not found`.
+
+
 ## Synthetic orchestrator
 
 `ubiquity/orchestrator` is one gateway-owned Codex, Claude Code and Gemini subscription route. It orders the six configured frontier candidates by the Artificial Analysis intelligence index, then uses the built-in order when no key or last-good ranking exists. The ranking is refreshed lazily at most once per 24 hours and cached at `["uos_ai","orchestrator_ranking","v1"]`; no timer or cron is installed. The key is read only from `UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY` in the approved launcher environment.
@@ -262,7 +267,6 @@ Per-model availability state is stored at `["uos_ai","orchestrator_model_health"
 The synthetic catalog advertises the normal Codex efforts `low`, `medium`, `high`, `xhigh`, `max` and `ultra`, with `ultra` normalized to `max` and each candidate clamped to its own highest supported level (Claude `max`, Gemini `xhigh`, GPT `max`). `none` and `minimal` are accepted and clamped to `low`; an unknown effort is still rejected. The synthetic route disables the ordinary paid fallback for every candidate, including when the caller's context otherwise enables it.
 
 Fallback is allowed only before response headers, a first byte, or a semantic item is committed. The native early-SSE header commit is disabled for this synthetic id, and SSE responses are buffered through the ordinary pre-commit validator. The catalog advertises the minimum candidate context window and both Responses and Chat Completions, while keeping the conservative shell/function tool shape and omitting apply-patch, web-search and parallel-tool claims. This route is not deployed by this change; enabling `ubiquity` in provider selection is the rollback switch.
-
 ## Cutover requirements
 
 Verify the target host, release identity and a consistent stopped database copy. Rehearse a rollback that opens
