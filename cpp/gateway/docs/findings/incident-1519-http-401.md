@@ -1,4 +1,4 @@
-# Incident #1519: HTTP 401; authentication origin unverified
+# Incidents #1519 and #1544: Gemini Responses returned HTTP 401 after admission
 
 Investigated offline on December 9, 2026, at base
 `f37b2bd0c1073e2d9977018f2bb92b41512ac789`.
@@ -24,48 +24,23 @@ python3 -I -B cpp/gateway/tools/incident-fingerprint.py --compact \
   841d20749d046e3878e85da3ac27283b48c3bf067d6629dfc5b4abe93f773fb0
 ```
 
-This establishes a non-streaming HTTP **401** observation, not a 5xx outage or
-an SSE framing failure. It does not establish the request's streaming setting
-or current service health.
+The fingerprint identifies a non-streaming HTTP 401 classification. Provider attribution and recovery require separate observations.
 
-## Authentication boundary remains unknown
+## Second observation and capture verification
 
-The classification contract in `src/sentinel/incident_outbox.cpp` hashes only
-the normalized endpoint, method, status, stream/completion/framing flags and
-terminal category. Neither the provider, model, response error code/body nor
-revision participates in this fingerprint. The `provider-` incident identifier
-alone does not identify which authentication boundary rejected the request.
+Issue #1544 reports a second observation on December 10, 2026 at 21:45:03.357 UTC. The incident ID, fingerprint, and failing revision match #1519. These two observations alone do not establish how long the failure lasted.
 
-Two relevant paths require different remedies:
+On December 11, the on-host investigation matched each retained capture’s accounting record to its gateway request log and verified the SHA-256 of its stored ciphertext against the published digest. Each capture contained one chunk.
 
-- `src/worker/entrypoint.cpp` returns `401` with `invalid_api_key` when gateway
-  authentication produces no principal, before request validation or upstream
-  dispatch. `src/api_key_policy.cpp` also rejects revoked or expired keys.
-- `src/codex/responses_runners.cpp` handles Codex authentication failures with
-  its existing bounded refresh/retry and invalid-account handling. A 401 alone
-  does not prove that this provider, path or refresh operation was involved.
+| Issue | Capture ID | Verified ciphertext SHA-256 |
+| --- | --- | --- |
+| #1519 | `8cf30c6c-b9e3-4871-a274-c9d763c079b7` | `b851d59c41c7a24b1a5aab5495646a647e250976cd1f009ed2695e06fd66fad0` |
+| #1544 | `d81eb270-a2b1-4918-89cd-840823fca995` | `662e42041cb6eac991af60e111b5ae2765efdeee426512ef2ac7b221958d3077` |
 
-`tools/sentinel-replay/main.cpp:upstreamHttpErrorExpected` deliberately does
-not report a matching upstream 4xx as a reproduced gateway failure. Replaying
-an upstream 401 alone would not establish an authentication-recovery defect.
+Both requests passed gateway admission and reached Gemini dispatch on `POST /v1/responses` before returning 401. Dispatch occurred after 8 ms for #1519 and 1 ms for #1544. This rules out the gateway’s initial API-key check as the source. Neither journal entry records provider response-header timing or an upstream failure event, so the available telemetry cannot distinguish a local adapter rejection from a remote authentication rejection.
 
-## Evidence needed before remediation
+## Observed recovery
 
-The referenced capture is not present in this checkout:
-`artifact://sentinel/provider-4979b1c6-347f-4443-bd68-dae0f4c34578/8cf30c6c-b9e3-4871-a274-c9d763c079b7`.
-Its supplied digest is
-`b851d59c41c7a24b1a5aab5495646a647e250976cd1f009ed2695e06fd66fad0`.
+At 22:27:02 UTC on December 10, the same gateway revision delivered a non-streaming request for the same Gemini model on the same route with HTTP 200, semantic output, and terminal `response.completed`. From immediately after the second failure through 13:19 UTC on December 11, 33 matching requests completed successfully (11 non-streaming and 22 streaming). This establishes recovery for the route and model by 22:27:02 UTC. The specific credential failure, its duration, and the event that restored service are unknown.
 
-An authorized owner should retrieve and verify that artifact, then correlate
-its request ID with gateway telemetry at the recorded revision and timestamp.
-Inspect only safe error codes and the recorded provider/attempt classification
-to distinguish gateway key refusal from upstream authentication refusal. Do
-not publish authorization headers, tokens, synchronized auth files or raw
-request/response bodies. If credentials are implicated, establish the exact
-account, expiry and shared-session ownership before any mutation.
-
-No production request, credential mutation, routing change or paid fallback
-was attempted. A runtime defect and recovery are **not established** by the
-available evidence. Keep authentication and provider policy unchanged until
-that distinction is resolved; acceptance requires authorized inference through
-`POST /v1/responses`, with existing clients still working.
+[Redacted verification on issue #1544](https://github.com/ubiquity/ai.ubq.fi/issues/1544#issuecomment-7621786956)
