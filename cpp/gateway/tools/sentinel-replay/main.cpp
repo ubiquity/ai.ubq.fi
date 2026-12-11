@@ -432,13 +432,14 @@ namespace {
     return attempt;
   }
 
-  std::optional<SentinelUpstreamTrace> syntheticMultiAttemptReadError() {
+  std::optional<SentinelUpstreamTrace> syntheticMultiAttemptReadError(std::string_view finalMime = "text/event-stream") {
     const std::string created = "event: response.created\ndata: {\"type\":\"response.created\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"in_progress\"}}\n\n";
     const std::string completed = "event: response.completed\ndata: {\"type\":\"response.completed\",\"response\":{\"id\":\"resp_selftest\",\"object\":\"response\",\"status\":\"completed\",\"output\":[]}}\n\n";
     SentinelUpstreamTrace trace;
     trace.version = 1;
     trace.attempts.push_back(sseAttempt("eof", {created, completed}));
     trace.attempts.push_back(sseAttempt("read_error", {created}));
+    trace.attempts.back().content_type = finalMime;
     return trace;
   }
 
@@ -509,7 +510,8 @@ namespace {
     const RequestEnvelope request{.endpoint = "/v1/responses", .contentType = "application/json", .body = "{}"};
     int failures = 0;
     const auto expect = [&](std::string_view name, const std::optional<SentinelUpstreamTrace>& trace,
-                            ExpectedObservation expected, std::string_view verdict, std::string_view classification) {
+                            ExpectedObservation expected, std::string_view verdict, std::string_view classification,
+                            std::optional<std::size_t> chunksConsumed = std::nullopt) {
       if (!trace) {
         std::fprintf(stderr, "selftest case %.*s has no trace\n", static_cast<int>(name.size()), name.data());
         failures += 1;
@@ -517,13 +519,18 @@ namespace {
       }
       const Observation observed = rt::blockOn(replay(request, *trace, expected));
       emit(observed, name);
-      if (std::string_view(observed.verdict) != verdict || std::string_view(observed.classification) != classification) failures += 1;
+      if (std::string_view(observed.verdict) != verdict || std::string_view(observed.classification) != classification ||
+          (chunksConsumed && observed.chunksConsumed != *chunksConsumed)) {
+        failures += 1;
+      }
     };
 
     ExpectedObservation readError;
     readError.failureKind = "read_error";
     readError.status = 502;
     readError.stream = true;
+    ExpectedObservation bufferedReadError = readError;
+    bufferedReadError.stream = false;
     ExpectedObservation complete;
     complete.status = 200;
     complete.stream = true;
@@ -541,6 +548,9 @@ namespace {
     expect("premature_eof_reproduced", syntheticTrace(false), readError, "reproduced", "premature_eof");
     expect("complete_not_reproduced", syntheticTrace(true), complete, "not_reproduced", "completed");
     expect("multi_attempt_read_error_reproduced", syntheticMultiAttemptReadError(), readError, "reproduced", "read_error");
+    const auto otherMime = syntheticMultiAttemptReadError("other");
+    expect("streamed_other_read_error_reproduced", otherMime, readError, "reproduced", "read_error", 3);
+    expect("buffered_other_mime_unsupported", otherMime, bufferedReadError, "unsupported", "consumer_mime_unsupported", 0);
     expect("terminal_failure_reproduced", syntheticTerminalFailure(), terminalFailure, "reproduced", "replayed_terminal_failure");
     expect("fetch_error_reproduced", syntheticFetchError(), transport, "reproduced", "transport_error");
     expect("mixed_provider_unsupported", syntheticMixedProvider(), transport, "unsupported", "multi_provider_projection_unsupported");

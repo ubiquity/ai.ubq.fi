@@ -1,0 +1,6 @@
+{
+  "endpoint": "/v1/responses",
+  "method": "POST",
+  "contentType": "application/json",
+  "body": "{\"model\":\"fixture-model\",\"input\":\"synthetic SSE replay\",\"stream\":true}"
+}
