@@ -5,6 +5,7 @@
 #include "uos/provider/lithos_handlers.hpp"
 #include "uos/provider/lithos_rate_limits.hpp"
 #include "uos/provider/openrouter_handlers.hpp"
+#include "uos/provider/metered_access.hpp"
 #include "uos/provider/presentation.hpp"
 #include "uos/http.hpp"
 #include "uos/responses_failover_stream.hpp"
@@ -115,7 +116,18 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
   if (options.selection.isUndefined()) { selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask(); } else selection = options.selection.toOptional();
   const std::function<bool(const std::string&)> enabled = options.enabled ? options.enabled : std::function<bool(const std::string&)>([selection](const std::string&) { return provider::selection::isProviderEnabled(std::string(provider::presentation::GATEWAY_PROVIDER_ID), selection); });
   const std::function<bool(const std::string&)> configured = options.configured ? options.configured : std::function<bool(const std::string&)>(wf::deepSeekWaterfallProviderConfigured);
-  const wf::DeepSeekWaterfallPlanInput planInput{enabled, configured}; const auto plan = wf::deepSeekWaterfallPlan(planInput); if (plan.empty()) co_return unavailableResponse();
+  const wf::DeepSeekWaterfallPlanInput planInput{enabled, configured}; auto plan = wf::deepSeekWaterfallPlan(planInput); if (plan.empty()) co_return unavailableResponse();
+  // Every waterfall hop is a metered provider. A key can use only the hops its
+  // explicit (provider, model) allowlist admits; no hop may fall through to an
+  // unapproved provider.
+  const std::string accessKeyId = usageContext && usageContext->keyId ? *usageContext->keyId : std::string();
+  std::vector<wf::DeepSeekWaterfallProvider> allowedPlan;
+  for (const auto& provider : plan) {
+    auto decision = co_await provider::metered_access::authorize(accessKeyId, provider, modelFor(aliases.models, provider));
+    if (decision.ok) allowedPlan.push_back(provider);
+  }
+  if (allowedPlan.empty()) co_return provider::metered_access::notAllowedResponse(plan.front(), modelFor(aliases.models, plan.front()));
+  plan = std::move(allowedPlan);
   const DeepSeekWaterfallPaidTail paidTail = options.paidTail ? options.paidTail : DeepSeekWaterfallPaidTail([](rt::Request request, const json::object& record, const ::uos::types::ResponsesRequest& body, const openai_telemetry::UsageContext* context, const responses_handler::ResponsesTailOptions& tailOptions) { return responses_handler::runOrdinaryResponsesTail(request, record, body, context, tailOptions); });
   const auto dispatch = options.dispatch ? options.dispatch : defaultDispatchFor(paidTail);
   std::vector<std::string> attempted; std::optional<std::string> fallbackReason; auto finalResponse = unavailableResponse();

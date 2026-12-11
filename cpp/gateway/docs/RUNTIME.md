@@ -194,6 +194,25 @@ A clean checkpointed database can be read after the leader closes and removes bo
 
 On a configured follower, `GET /health` adds `upstream_auth.leader_state`, `leader_last_success_age_ms` and `leader_last_read_outcome`. The age measures time since the last completed `ok` or `unchanged` check and is `null` before the first success. `ok` means the follower saved a validated replacement. `unchanged` means the checked pool offered no newer matching credential. Other outcomes are `busy`, `unreadable` and `invalid`. The existing `earliest_access_token_expires_in_ms` is the time to the earliest known local expiry, `0` for an expired token or `null` when expiry is unavailable. [Same-host setup and cutover](CUTOVER.md#running-side-by-side-on-one-host)
 
+### Metered provider access
+
+Metered upstreams are denied by default for every API key. The metered set is `openrouter`, `venice`, `deepseek`, `lithos`, `cerebras`, `surplus`, `metered` (OpenLux; `openlux` normalizes to it), `liquid` and the paid `voyage` embeddings provider. A denied dispatch returns HTTP 403 with error code `metered_route_not_allowed` before any provider transport. The synthetic `ubiquity/deepseek-flash` waterfall filters each hop, so an allowlist cannot fall through to an unapproved hop.
+
+Administer the policy with the existing administrator token:
+
+```sh
+curl -H "Authorization: Bearer $DENO_DEPLOY_TOKEN" http://127.0.0.1:7999/admin/metered-access
+curl -X POST -H "Authorization: Bearer $DENO_DEPLOY_TOKEN" -H "Content-Type: application/json" \
+  http://127.0.0.1:7999/admin/metered-access \
+  -d '{"key_id":"<api-key-id>","allowlist":[{"provider":"openrouter","model":"google/gemini-neo"}],"monthly_limit_usd":5}'
+curl -X DELETE -H "Authorization: Bearer $DENO_DEPLOY_TOKEN" \
+  "http://127.0.0.1:7999/admin/metered-access?key_id=<api-key-id>"
+```
+
+`allowlist` accepts only exact `(provider, model)` pairs. It is stored at `uos_ai/metered_access/v1/<key_id>` and is cached for five seconds. The optional `monthly_limit_usd` is a non-negative number or `null`; before dispatch the gateway compares it with the key's settled `paid_fallback_spent_microcredits + paid_fallback_reserved_microcredits` and returns HTTP 403 `metered_monthly_cap_exceeded` when exhausted. That accounting covers gateway-settled metered and Surplus charges; the allowlist remains the primary control for direct providers that do not report a settled cost.
+
+The Codex, Claude Code and Gemini subscription providers are unaffected. The Codex model picker whitelist is a catalog filter only and is not an access control. There is no default allowlist: existing keys must be granted explicitly. The Liquid decisions route is a separate owner-approved exception owned by its own branch.
+
 ### Gemini subscription
 
 The Gemini provider is normal gateway behaviour. `gemini-4-neon` (low/medium/high/xhigh) and `gemini-3.8-flash` (low/medium/high) are advertised on Responses and Chat Completions whenever the durable subscription pool has at least one enabled Gemini account. There is no opt-in flag. `UOS_GATEWAY_ENABLE_ANTIGRAVITY` is retired: setting it to any value, including `1`, changes nothing. The client sends the usual reasoning effort (`reasoning.effort` or `reasoning_effort`); the adapter selects the matching upstream tier and `thinkingLevel`. Legacy tier ids remain resolvable but are not advertised.

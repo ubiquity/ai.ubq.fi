@@ -7,6 +7,16 @@ The owner asked: "maybe we should just make a synthetic orchestrator model i.e. 
 ## 2026-12-10 — Model discovery precedes inference credentials
 The admin model catalog may retrieve and display a provider's public model list before that provider has an inference credential. A source with discovered models and no credential remains selectable, reports `configured: false`, and keeps inference disabled until the launcher provides the key. `POST /admin/models/refresh` force-refreshes every populated provider source, including direct Venice discovery, and the admin derives credential warnings from source state instead of hard-coding a provider name.
 
+## 2026-12-10 — Metered provider access is default-deny per API key
+
+Owner direction, 2026-12-10: "my coding agents keep abusing my openrouter credentials for expensive inference. 80 was spent on gemini neo. that's not authorized. it's unstoppable so i dont want to top up on an account they can spend api creds on for llm".
+
+Metered providers are off by default for every API key. The metered set is `openrouter`, `venice`, `deepseek`, `lithos`, `cerebras`, `surplus`, `metered`/`openlux`, `liquid`, and the paid `voyage` embeddings provider. A key may reach one only through an explicit admin-managed exact `(provider, model)` allowlist. Denied dispatch is HTTP 403 `metered_route_not_allowed` before transport. The optional per-key monthly USD cap is checked before dispatch against the key's settled paid-fallback spend and fails with `metered_monthly_cap_exceeded`.
+
+The synthetic `ubiquity/deepseek-flash` waterfall applies the allowlist per hop and never falls through to an unapproved provider. The Codex, Claude Code and Gemini subscription providers are unaffected. The Codex picker whitelist remains a catalog filter, not an access control.
+
+No default allowlist is seeded. Existing keys that used metered routes are reported to the owner for an explicit decision. The Liquid decisions provider is a separate owner-approved exception implemented on its own branch; ordinary API keys cannot reach `liquid` through any other route. Deployment changes no production KV or configuration until the owner explicitly grants entries.
+
 ## 2026-12-07 — Gemini subscription is normal gateway behaviour
 
 The owner directed: "why is there a flag this should be no flag and the normal behavior of the program" and "I'm never using their cli. I just want to spend against my subscription using my gateway." The `UOS_GATEWAY_ENABLE_ANTIGRAVITY` opt-in is therefore retired and ignored. Gemini models, health and admin views follow the durable KV subscription pool exactly like the other subscription providers: available whenever at least one enabled account exists, absent when none exists. Follower mode keeps its Gemini exclusion because a follower serves the leader's Codex pool and disables credential refresh and admin writes.
