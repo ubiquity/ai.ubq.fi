@@ -1,4 +1,4 @@
-# Incidents #1474 and #1539: chat-completions HTTP 503 investigation
+# Incidents #1474, #1539 and #1555: chat-completions HTTP 503 investigation
 
 Investigated on 2026-12-08 against checkout
 `be0ac6d3c8bc81a4b1dae58885804c02d539390d` and the locally available failing
@@ -21,6 +21,34 @@ not the cause of the 503 or service recovery. No new request or response evidenc
 is available to select among the historical paths below, so no runtime change
 is justified; the evidence requirements and recovery-verification boundary in
 this finding still apply.
+
+## Issue #1555 follow-up (2026-12-11)
+
+Revalidated at base revision `14f1b2df351ae0ebd05f69b2d86d60ec4b64fa06`.
+Issue #1555 repeats the same incident ID, fingerprint, first/last timestamps,
+count of two and failing revision as #1474 and #1539. Both evidence-reference
+fields are still null. The observations remain from **October 15, 2026**;
+this report does not establish a new December occurrence or a current outage.
+
+The documented 9,600-combination reproduction was rerun and confirmed the
+HTTP 503 classification and both UTC timestamps below. The existing offline
+diagnostic also returned exactly one match across its full v1 classification
+domain:
+
+```sh
+python3 -B cpp/gateway/tools/incident-fingerprint.py \
+  be0774df0e345f5dfb9de5c3cc3f7b57b632be632577f9a25812e8a8fc07ac4b \
+  --matches --compact
+```
+
+The canonical field order and SHA-256 construction were checked again against
+both the historical TypeScript source at the failing revision and the current
+native implementation. Historical routing-state and timeout-circuit 503s, as
+well as upstream status-preserving error normalization, remain distinct possible
+paths. Without a retained response or identity-matched capture, the fingerprint
+cannot distinguish them. No runtime or routing-policy change is warranted by
+this duplicate report; root cause and recovery remain unverified. The owner
+follow-up and authorization boundary below still apply.
 
 ## Verified observation
 
