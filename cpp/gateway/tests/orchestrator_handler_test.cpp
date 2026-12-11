@@ -602,6 +602,7 @@ ASYNC_TEST("orchestrator handler: a definitive catalog miss records model_not_fo
   const auto payload = entry.value.toJson();
   const auto* rows = rt::getArray(payload, "rows");
   ASSERT(rows);
+  EXPECT_EQ(rt::jsonStringify(payload), std::string("__debug_health_rows__"));
   bool saw_fable = false;
   for (const auto& row : *rows) {
     if (rt::getString(row, "model") != std::optional<std::string_view>("claude-fable-5-2")) continue;
