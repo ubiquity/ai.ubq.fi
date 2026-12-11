@@ -675,6 +675,45 @@ ASYNC_TEST("orchestrator handler: a durable Claude 429 returns rate_limit with t
   EXPECT(saw_fable);
 }
 
+ASYNC_TEST("orchestrator handler: a Claude principal denial cannot suppress the model for other keys") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
+  int claudeCalls = 0;
+  upstream.claude_handler = [&](const json::object& body) {
+    ++claudeCalls;
+    EXPECT_EQ(rt::getString(body, "model"), "claude-fable-5-2");
+    return rt::Response(
+      "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fable\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-fable-5-2\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n"
+      "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"Allowed key\"}}\n\n"
+      "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+      "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n"
+      "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+      {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("orchestrator-principal-denied");
+  context.keyId.reset();
+  const auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-principal-denied", "high"), &context);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::string("claude-fable-5-2:auth,") + std::string(ASTRA) + ":served");
+  co_await response.text();
+  EXPECT_EQ(claudeCalls, 0);
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA)}));
+  const auto cooldowns = co_await orchestrator::loadCooldowns();
+  EXPECT(std::none_of(cooldowns.begin(), cooldowns.end(), [](const auto& row) { return row.model == "claude-fable-5-2"; }));
+
+  auto allowedContext = paid_context("orchestrator-principal-allowed");
+  const auto allowed = co_await uos::responses_handler::handleResponses(request("orchestrator-principal-allowed", "high"), &allowedContext);
+  EXPECT_EQ(allowed.status(), 200);
+  EXPECT_EQ(allowed.headers().get("x-uos-orchestrator-served"), "claude-fable-5-2");
+  const auto text = co_await allowed.text();
+  EXPECT(text.find("Allowed key") != std::string::npos);
+  EXPECT_EQ(claudeCalls, 1);
+}
+
 ASYNC_TEST("orchestrator handler: gemini_auth_rejected stays auth on a 429") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA)}, false, false, true);
