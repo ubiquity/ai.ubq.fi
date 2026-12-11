@@ -18,11 +18,13 @@
 #include "uos/provider/surplus_claude_request.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/number.hpp"
 #include "uos/subscription/claude_code.hpp"
 #include "uos/upstream_wire.hpp"
 #include "uos/utils.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <memory>
 #include <unordered_set>
 #include <vector>
@@ -46,6 +48,41 @@ namespace uos::paid_fallback::claude_code_route {
     }
     telemetry::RoutedResponsesUpstream routedClaudeResponse(rt::Response response, bool gatewayResponse = false) {
       return {.response = response, .provider = "claude_code", .paidFallback = std::nullopt, .gatewayResponse = gatewayResponse, .fallbackReason = std::nullopt};
+    }
+
+    bool paidFallbackDisabled(const SubscriptionOptions& options) {
+      return options.usageContext && options.usageContext->paidFallbackEnabled == false;
+    }
+
+    std::optional<double> claudeRetryAtMs(const quota::ClaudeCodeQuotaState& state, const accounts::ClaudeCodeAccountBinding& account,
+                                          const std::string& model, double nowMs) {
+      double until = 0;
+      if (state.blocked_until_ms && *state.blocked_until_ms > nowMs) until = std::max(until, *state.blocked_until_ms);
+      if (state.cooldown_until_ms && *state.cooldown_until_ms > nowMs) until = std::max(until, *state.cooldown_until_ms);
+      if (const auto proof = quota::claudeCodePoolProofForModel(state, account, model, nowMs)) until = std::max(until, proof->expires_at_ms);
+      for (const auto* window : state.windows.values())
+        if (window->reset_at_ms && *window->reset_at_ms > nowMs) until = std::max(until, *window->reset_at_ms);
+      for (const auto* window : state.standard.values())
+        if (window->reset_at_ms && *window->reset_at_ms > nowMs) until = std::max(until, *window->reset_at_ms);
+      return until > nowMs ? std::optional<double>(until) : std::nullopt;
+    }
+
+    void setRetryAfter(rt::Response& response, std::optional<double> retryAtMs) {
+      if (!retryAtMs) return;
+      const double seconds = std::max(1.0, std::ceil((*retryAtMs - rt::dateNow()) / 1000.0));
+      response.headers().set("Retry-After", rt::numberToString(seconds));
+    }
+
+    telemetry::RoutedResponsesUpstream claudeQuotaUnavailable(std::optional<double> retryAtMs) {
+      rt::Headers headers;
+      if (retryAtMs) {
+        const double seconds = std::max(1.0, std::ceil((*retryAtMs - rt::dateNow()) / 1000.0));
+        headers.set("Retry-After", rt::numberToString(seconds));
+      }
+      return routedClaudeResponse(http::openaiError(429, "The Claude subscription has no capacity for this model.",
+                                                    "claude_code_quota_exhausted",
+                                                    {.type = "rate_limit_error", .headers = std::move(headers)}),
+                                  true);
     }
     const json::value* requestedEffort(const json::object& body) {
       const auto* reasoning = rt::get(body, "reasoning");
@@ -228,7 +265,19 @@ namespace uos::paid_fallback::claude_code_route {
       }
       co_return DispatchResult{std::nullopt, claudeLocalError(*local)};
     }
-    struct PoolChoice { std::string kind; std::optional<PoolState> state{}; };
+    struct PoolChoice { std::string kind; std::optional<PoolState> state{}; std::optional<double> retry_at_ms{}; };
+    std::optional<double> poolRetryAtMs(const PoolView& view, const SubscriptionOptions& options,
+      const std::optional<provider::selection::ProviderSelection>& selection) {
+      const double nowMs = rt::dateNow();
+      std::optional<double> until;
+      for (const auto& state : view.states) {
+        if (!accountEligible(selection, state) || !state.quota) continue;
+        const auto candidate = claudeRetryAtMs(*state.quota, state.account, options.model, nowMs);
+        if (candidate) until = std::max(until.value_or(0), *candidate);
+      }
+      return until;
+    }
+
     rt::Task<PoolChoice> choosePoolAccount(std::shared_ptr<rt::Kv> store, SubscriptionOptions options,
       std::optional<provider::selection::ProviderSelection> selection) {
       rt::Promise<PoolView> loading(poolView(store, options.model, options.env));
@@ -239,7 +288,7 @@ namespace uos::paid_fallback::claude_code_route {
         const auto next = std::find_if(view.states.begin(), view.states.end(), [&](const auto& candidate) {
           return accountEligible(selection, candidate) && !hasProof(candidate, options.model);
         });
-        if (next == view.states.end()) co_return PoolChoice{"paid"};
+        if (next == view.states.end()) co_return PoolChoice{"paid", std::nullopt, poolRetryAtMs(view, options, selection)};
         std::optional<accounts::ClaudeCodeAccountBinding> expected;
         if (active != view.states.end()) expected = active->account;
         rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id, "account_not_eligible", expected));
@@ -250,7 +299,7 @@ namespace uos::paid_fallback::claude_code_route {
       const auto next = std::find_if(view.states.begin(), view.states.end(), [&](const auto& candidate) {
         return accountEligible(selection, candidate) && !hasProof(candidate, options.model);
       });
-      if (next == view.states.end()) co_return PoolChoice{"paid"};
+      if (next == view.states.end()) co_return PoolChoice{"paid", std::nullopt, poolRetryAtMs(view, options, selection)};
       rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id, "authoritative_unavailability", active->account));
       const bool selected = co_await selecting.wait(); (void)selected;
       co_return PoolChoice{"retry"};
@@ -297,12 +346,23 @@ namespace uos::paid_fallback::claude_code_route {
         const auto lastError = state.quota ? state.quota->last_error : std::nullopt;
         const auto status = lastError ? lastError->status.value_or(429) : 429;
         const auto message = lastError && lastError->message ? *lastError->message : "The Claude subscription is cooling down after an upstream rejection.";
-        co_return PoolStep{"response", routedClaudeResponse(http::openaiError(status, message, "claude_code_cooling_down"), true)};
+        rt::Headers headers;
+        if (state.quota) {
+          const auto retry = claudeRetryAtMs(*state.quota, account, options.model, rt::dateNow());
+          if (retry) {
+            const double seconds = std::max(1.0, std::ceil((*retry - rt::dateNow()) / 1000.0));
+            headers.set("Retry-After", rt::numberToString(seconds));
+          }
+        }
+        co_return PoolStep{"response", routedClaudeResponse(http::openaiError(
+          status, message, "claude_code_cooling_down",
+          {.type = status == 429 ? std::optional<std::string>("rate_limit_error") : std::optional<std::string>("invalid_request_error"),
+           .headers = std::move(headers)}), true)};
       }
       rt::Promise<DispatchResult> dispatching(dispatchAccount(store, account, body, options, lifetime, selection));
       const auto attempted = co_await dispatching.wait();
       if (attempted.routed) co_return PoolStep{"response", attempted.routed};
-      const auto result = *attempted.result;
+      auto result = *attempted.result;
       const auto outcomeAccount = result.account_binding.value_or(account);
       rt::Promise<void> recording(recordAccountOutcome(store, outcomeAccount, result, options.model));
       co_await recording.wait();
@@ -312,7 +372,16 @@ namespace uos::paid_fallback::claude_code_route {
       }
       rt::Promise<std::string> advancing(advanceAfterOutcome(store, outcomeAccount, options, selection));
       const auto advance = co_await advancing.wait();
+      if (result.response.status() == 429) {
+        const auto latest = co_await quota::loadClaudeCodeQuotaState(store, outcomeAccount);
+        if (latest) setRetryAfter(result.response, claudeRetryAtMs(*latest, outcomeAccount, options.model, rt::dateNow()));
+      }
       if (advance == "preserve") co_return PoolStep{"response", routedClaudeResponse(result.response)};
+      // When the caller cannot use a paid continuation, the subscription
+      // failure is the terminal answer. Returning it preserves the true 429
+      // (and its retry deadline) instead of letting a fallback transport
+      // reinterpret the same Claude model id.
+      if (paidFallbackDisabled(options)) co_return PoolStep{"response", routedClaudeResponse(std::move(result.response))};
       upstream_wire::cancelResponseBody(result.response);
       co_return PoolStep{advance};
     }
@@ -323,11 +392,17 @@ namespace uos::paid_fallback::claude_code_route {
         rt::Promise<PoolChoice> choosing(choosePoolAccount(store, options, selection));
         const auto choice = co_await choosing.wait();
         if (choice.kind == "retry") continue;
-        if (choice.kind == "paid") co_return std::nullopt;
+        if (choice.kind == "paid") {
+          if (paidFallbackDisabled(options)) co_return claudeQuotaUnavailable(choice.retry_at_ms);
+          co_return std::nullopt;
+        }
         rt::Promise<PoolStep> serving(servePoolAccount(store, *choice.state, body, options, lifetime, selection));
         const auto result = co_await serving.wait();
         if (result.kind == "response") co_return result.routed;
-        if (result.kind == "paid") co_return std::nullopt;
+        if (result.kind == "paid") {
+          if (paidFallbackDisabled(options)) co_return claudeQuotaUnavailable(std::nullopt);
+          co_return std::nullopt;
+        }
       }
       co_return claudeLocalError(claude::ClaudeCodeError("Claude account selection did not settle.", "claude_code_upstream_unreachable", 409));
     }
