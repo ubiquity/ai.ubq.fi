@@ -254,6 +254,10 @@ namespace uos::responses_stream {
         if (!framer.hasPending()) return std::nullopt;
         std::optional<ResponsesStreamEvent> parsed = parseEventBlock(framer.flush());
         if (!parsed) return std::nullopt;
+        // EOF is tolerated by the reader, but downstream SSE clients still need
+        // a blank line. A final CR must become CRLF before that empty line.
+        if (!parsed->raw.ends_with('\n')) parsed->raw += '\n';
+        parsed->raw += '\n';
         markParsedEvent(*parsed);
         return parsed;
       }
