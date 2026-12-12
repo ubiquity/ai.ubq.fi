@@ -98,6 +98,21 @@ def require_systemctl(*arguments):
         raise Failure("systemctl " + arguments[0] + " failed")
 
 
+# Deliberate bound: a longer drain outlives the mobile client's pending-steer
+# retry tolerance, so activation must never restart under a raised value
+# (e.g. a transient runtime drop-in overriding the packaged unit).
+STOP_TIMEOUT = "15s"
+
+
+def require_stop_timeout(service):
+    result = systemctl("show", "-p", "TimeoutStopUSec", "--value", service)
+    output = getattr(result, "stdout", b"") or b""
+    value = output.decode("utf-8", "replace").strip() if isinstance(output, bytes) else str(output).strip()
+    if result.returncode or value != STOP_TIMEOUT:
+        raise Failure(
+            f"Effective TimeoutStopUSec must be {STOP_TIMEOUT} before restart, got {value or 'unknown'}")
+
+
 def health(service, url, expected_sha=None, timeout=3):
     if systemctl("is-active", "--quiet", service, timeout=timeout).returncode:
         raise Failure("Service is not active")
@@ -184,19 +199,42 @@ def cutover(options):
         previous = options.drop_in.read_bytes()
     url = f"http://127.0.0.1:{current['port']}/health"
     previous_sha = health(options.service, url)
+    # Fail closed before any mutation or restart if a drop-in has raised
+    # the effective stop timeout above the packaged 15-second bound.
+    require_stop_timeout(options.service)
     launch = options.current_launch.parent / ("launch." + options.release + ".json")
     launcher = canonical(Path(candidate["packageRoot"]) / "ops/launch-native.sh")
     regular(launcher)
-    selection = ("[Service]\nExecStart=\nExecStart=" + quote(str(launcher)) + " " + quote(str(launch)) + "\n").encode()
+    selection = ("[Service]\nExecStart=\nExecStart=" + quote(str(launcher)) + " " + quote(str(launch)) +
+                 "\n# Pin the mobile-retry stop bound; see require_stop_timeout.\nTimeoutStopSec=15\n").encode()
     write_new(launch, (json.dumps(candidate, indent=2) + "\n").encode(), owner.st_uid, owner.st_gid)
+    restarted = False
     try:
         replace_file(options.drop_in, selection, os.geteuid(), os.getegid())
         require_systemctl("daemon-reload")
+        # Recheck after reload: another drop-in may still win over the pin.
+        require_stop_timeout(options.service)
         # Recheck the installed inode immediately before any service restart.
         regular(launch, private=True, owner=owner.st_uid)
+        restarted = True
         require_systemctl("restart", options.service)
         wait_ready(options.service, url, options.git_sha, options.timeout)
     except (Exception, KeyboardInterrupt) as failure:
+        if not restarted and isinstance(failure, Failure) and "TimeoutStopUSec" in str(failure):
+            # Guard tripped before any restart: restore the previous
+            # selection without restarting under the raised timeout.
+            try:
+                if previous is None:
+                    options.drop_in.unlink(missing_ok=True)
+                    sync_directory(options.drop_in.parent)
+                else:
+                    replace_file(options.drop_in, previous, previous_info.st_uid, previous_info.st_gid,
+                                 stat.S_IMODE(previous_info.st_mode))
+                require_systemctl("daemon-reload")
+            except (Exception, KeyboardInterrupt) as restore:
+                raise Failure("Stop-timeout guard tripped AND previous selection could not be restored; "
+                              "operator action required") from restore
+            raise Failure(str(failure) + "; no restart attempted") from failure
         try:
             if previous is None:
                 options.drop_in.unlink(missing_ok=True)
@@ -205,6 +243,7 @@ def cutover(options):
                 replace_file(options.drop_in, previous, previous_info.st_uid, previous_info.st_gid,
                              stat.S_IMODE(previous_info.st_mode))
             require_systemctl("daemon-reload")
+            require_stop_timeout(options.service)
             regular(options.current_launch, private=True, owner=owner.st_uid)
             require_systemctl("reset-failed", options.service)
             require_systemctl("restart", options.service)

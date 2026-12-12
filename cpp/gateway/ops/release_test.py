@@ -46,6 +46,8 @@ class ReleaseTests(unittest.TestCase):
         self.status = "available"
         self.notifications = []
         self.calls = []
+        self.stop_timeout = "15s"
+        self.stop_timeout_after_reload = None
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -105,6 +107,11 @@ class ReleaseTests(unittest.TestCase):
         self.calls.append(arguments)
         if arguments[0] == "is-active":
             return SimpleNamespace(returncode=0 if self.active else 3)
+        if arguments[0] == "show":
+            self.assertEqual(arguments[1:], ("-p", "TimeoutStopUSec", "--value", self.service))
+            return SimpleNamespace(returncode=0, stdout=(self.stop_timeout + "\n").encode())
+        if arguments[0] == "daemon-reload" and self.stop_timeout_after_reload is not None:
+            self.stop_timeout = self.stop_timeout_after_reload
         if arguments[0] == "restart":
             selected = self.drop_in.exists() and str(self.launch) in self.drop_in.read_text()
             if selected:
@@ -147,6 +154,31 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.deploy()
         self.assertEqual(self.calls.count(("restart", self.service)), 1)
+
+    def test_raised_stop_timeout_fails_closed_before_any_restart(self):
+        # A transient 180-second drop-in: systemd reports it as 3min.
+        self.stop_timeout = "3min"
+        with self.assertRaisesRegex(release.Failure, "TimeoutStopUSec must be 15s"):
+            self.deploy()
+        self.assertNotIn(("restart", self.service), self.calls)
+        self.assertFalse(self.drop_in.exists())
+        self.assertFalse(self.launch.exists())
+        self.assertEqual(self.sha, OLD_SHA)
+
+    def test_stop_timeout_raised_by_reload_restores_without_restart(self):
+        previous = b"[Service]\n# previous selection\n"
+        self.drop_in.write_bytes(previous)
+        self.drop_in.chmod(0o644)
+        self.stop_timeout_after_reload = "3min"
+        with self.assertRaisesRegex(release.Failure, "no restart attempted"):
+            self.deploy()
+        self.assertNotIn(("restart", self.service), self.calls)
+        self.assertEqual(self.drop_in.read_bytes(), previous)
+        self.assertEqual(self.sha, OLD_SHA)
+
+    def test_selection_pins_stop_timeout(self):
+        self.deploy()
+        self.assertIn("TimeoutStopSec=15", self.drop_in.read_text())
 
     def test_rejects_public_input_before_any_service_mutation(self):
         self.candidate.chmod(0o644)
