@@ -90,3 +90,35 @@ Follow-up checks:
   before compilation/execution because the required SQLite 3.54.0 installation
   is unavailable. No dependencies were installed or confinement bypassed.
 - `git diff --check`: passed. This follow-up changes documentation only.
+
+## Issue #1578 follow-up
+
+Rechecked offline on December 12, 2026, at base
+`29cd31d49a46dbd95a3483ffc887b309c1c7e11c`. Issue #1578 repeats the incident
+ID, fingerprint, failing revision, count and September 20, 2026 observation
+window (06:09:32.661–06:09:48.117 UTC) above. Both evidence-reference fields
+remain null; the report provides no new capture or post-fix observation.
+
+The fingerprint lookup and independent SHA-256 calculation again matched the
+canonical HTTP 400 classification above. Direct inspection of `src/openai.ts`
+at the failing revision confirmed that its HTTP-failure handler recorded
+`response.failed`. The current native handler records `http.error` while
+preserving the failed accounting lifecycle. Existing regression cases cover
+both client streaming settings and preserve `response.failed` for an actual
+failed SSE terminal. No additional runtime change is justified by this duplicate.
+The original upstream refusal remains unexplained and needs the identity-verified
+private evidence described above; no live recovery was attempted or established.
+
+Follow-up checks:
+
+- The offline fingerprint lookup, independent SHA-256 calculation and UTC
+  timestamp conversion passed.
+- `python3 -B cpp/gateway/tools/links.py --check`: passed.
+- `env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp"
+  CC=clang-21 CXX=clang++-21 UOS_CI_JOBS=2 UOS_CI_BUILD_DIR="$scratch/build"
+  bash cpp/gateway/tools/ci-build.sh --config debug openai_compat_part11`, with
+  `$scratch` a fresh temporary directory outside the checkout and an empty home:
+  blocked before compilation/execution because the required SQLite 3.54.0
+  installation is unavailable. No dependencies were installed or confinement
+  bypassed.
+- `git diff --check`: passed. This follow-up changes documentation only.
