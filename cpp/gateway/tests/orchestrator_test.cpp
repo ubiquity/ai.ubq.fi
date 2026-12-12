@@ -1,4 +1,4 @@
-// Links: (none)
+// Links the sources of tests/orchestrator_handler_test.cpp.
 #include "uos/synthetic/orchestrator.hpp"
 
 #include "uos/rt/date.hpp"
@@ -110,9 +110,9 @@ TEST("orchestrator: every normal Codex effort is accepted and clamped per candid
   EXPECT_EQ(rt::getString(*rt::getObject(record, "reasoning"), "summary"), std::optional<std::string_view>("auto"));
 }
 
-TEST("orchestrator: catalog advertises the normal Codex levels and minimum window") {
+TEST("orchestrator: catalog advertises the normal Codex levels and largest enabled window") {
   const auto contract = orchestrator::catalogContract();
-  EXPECT_EQ(contract.context_window, 200000);
+  EXPECT_EQ(contract.context_window, 1000000);
   EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "ultra"}));
   EXPECT_EQ(contract.default_reasoning_level, "medium");
   EXPECT(orchestrator::isAdvertisedEffort("medium"));
@@ -136,4 +136,47 @@ TEST("orchestrator: provider codes outrank generic HTTP status classes") {
   EXPECT_EQ(orchestrator::failureClassName(FailureClass::rate_limit), std::string("rate_limit"));
   const rt::Headers headers{{"retry-after", "3600"}};
   EXPECT_EQ(orchestrator::retryAfterMs(headers, 1'000.0), std::optional<double>(3'600'000.0));
+}
+
+TEST("orchestrator: catalog window follows provider selection and caps larger declared windows") {
+  using provider::selection::ProviderSelection;
+  const auto window = [](std::vector<std::string> ids) {
+    return orchestrator::catalogContract(ProviderSelection{std::move(ids), 0}).context_window;
+  };
+  EXPECT_EQ(window({"ubiquity", "gemini"}), 524288);
+  EXPECT_EQ(window({"ubiquity", "codex"}), 1000000);
+  EXPECT_EQ(window({"ubiquity", "claude_code"}), 1000000);
+  EXPECT_EQ(window({"ubiquity", "codex", "gemini"}), 1000000);
+  EXPECT_EQ(window({"ubiquity", "claude_code", "gemini"}), 1000000);
+  EXPECT_EQ(window({"ubiquity", "openlux"}), 0);
+  for (const auto& value : orchestrator::CANDIDATES) {
+    if (value.provider == "claude_code") EXPECT_EQ(value.context_window, 1000000);
+    if (value.provider == "codex") EXPECT_EQ(value.context_window, 1050000);
+  }
+}
+
+TEST("orchestrator: context rejections retry without a shared cooldown") {
+  using orchestrator::FailureClass;
+  for (const auto code : {"context_length_exceeded", "context_window_exceeded", "prompt_too_long", "input_too_long"}) {
+    EXPECT(orchestrator::failureClassForStatus(400, code) == FailureClass::context_window);
+    EXPECT(orchestrator::attemptDisposition(400, code, false) == orchestrator::AttemptDisposition::retry);
+    EXPECT(orchestrator::attemptDisposition(400, code, true) == orchestrator::AttemptDisposition::committed_failure);
+  }
+  EXPECT_EQ(orchestrator::failureClassName(FailureClass::context_window), "context_window");
+  EXPECT_EQ(orchestrator::cooldownDurationMs(FailureClass::context_window), 0);
+  for (const auto message : {
+         "The input token count (600000) exceeds the maximum number of tokens allowed (524288).",
+         "prompt is too long: 250000 tokens > 200000 maximum",
+         "This model's maximum context length is 400000 tokens.",
+         "Your input exceeds the context window of this model.",
+         "The input (600000 tokens) is too long for the model (max 524288 tokens)."}) {
+    EXPECT(orchestrator::isContextWindowError(400, "gemini_upstream_error", message));
+  }
+  EXPECT(orchestrator::isContextWindowError(413, "context_length_exceeded"));
+  EXPECT(orchestrator::isContextWindowError(422, "context_length_exceeded"));
+  EXPECT(!orchestrator::isContextWindowError(500, "context_length_exceeded"));
+  EXPECT(!orchestrator::isContextWindowError(429, "gemini_rate_limited", "prompt is too long"));
+  EXPECT(!orchestrator::isContextWindowError(400, "gemini_upstream_error", "max_output_tokens exceeds the maximum number of tokens allowed"));
+  EXPECT(!orchestrator::isContextWindowError(400, "invalid_request_error", "Invalid input: tool call id missing"));
+  EXPECT(!orchestrator::isContextWindowError(413, "", "Request body too large"));
 }
