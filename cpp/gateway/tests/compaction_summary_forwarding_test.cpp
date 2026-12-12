@@ -71,7 +71,7 @@ TEST("forwarded payload: an image above the message limit is forwarded as a nati
   }}}});
   std::vector<fp::ForwardedPayloadElision> elisions;
   std::vector<fp::ForwardedPayloadExemption> exemptions;
-  const auto result = cp::toDeepSeekChatMessages(input, std::nullopt, "reduce", elisions, exemptions);
+  const auto result = cp::toDeepSeekChatMessages(&input, std::nullopt, "reduce", elisions, exemptions);
   EXPECT(std::holds_alternative<uos::deepseek::responses::DeepSeekResponsesResultOk<json::array>>(result));
   const auto& messages = std::get<uos::deepseek::responses::DeepSeekResponsesResultOk<json::array>>(result).value;
   EXPECT_EQ(messages.size(), 1u);
@@ -98,7 +98,7 @@ TEST("forwarded payload: an image above its own limit is omitted or rejected by 
   }}}});
   std::vector<fp::ForwardedPayloadElision> elisions;
   std::vector<fp::ForwardedPayloadExemption> exemptions;
-  const auto reduced = cp::toDeepSeekChatMessages(input, std::nullopt, "reduce", elisions, exemptions);
+  const auto reduced = cp::toDeepSeekChatMessages(&input, std::nullopt, "reduce", elisions, exemptions);
   EXPECT(std::holds_alternative<uos::deepseek::responses::DeepSeekResponsesResultOk<json::array>>(reduced));
   EXPECT_EQ(elisions.size(), 1u);
   if (!elisions.empty()) {
