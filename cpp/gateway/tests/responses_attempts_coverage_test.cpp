@@ -68,6 +68,73 @@ ASYNC_TEST("responses attempts: a semantic stream is prepared with its discovere
   std::vector<std::string> types; for (const auto& event : ready.prepared.buffered) types.push_back(event.type); EXPECT_EQ(types, (std::vector<std::string>{"response.created", "response.output_text.delta"})); EXPECT(static_cast<bool>(ready.clearDeadline));
   co_await ready.prepared.iterator.return_();
 }
+ASYNC_TEST("Responses buffered errors preserve flat and nested upstream failure details") {
+  struct ErrorCase {
+    json::object event;
+    std::string code;
+    std::string message;
+  };
+  const std::vector<ErrorCase> cases{
+      {json::object{{"type", "error"},
+                    {"code", "fixture_overloaded"},
+                    {"message", "Fixture temporarily unavailable."},
+                    {"param", nullptr}},
+       "fixture_overloaded", "Fixture temporarily unavailable."},
+      {json::object{
+           {"type", "error"},
+           {"error", json::object{{"code", "fixture_overloaded"}, {"message", "Fixture temporarily unavailable."}}},
+           {"code", "ignored_outer_code"},
+           {"message", "Ignored outer message."},
+           {"param", nullptr}},
+       "fixture_overloaded", "Fixture temporarily unavailable."},
+      {json::object{{"type", "error"}, {"error", json::object{}}}, "server_error",
+       "Upstream Responses stream ended unexpectedly."},
+      {json::object{{"type", "error"}, {"error", json::object{{"code", 42}, {"message", false}}}}, "server_error",
+       "Upstream Responses stream ended unexpectedly."},
+  };
+  for (const auto &test : cases) {
+    for (const bool afterProgress : {false, true}) {
+      std::vector<json::object> events{createdFrame("resp_error")};
+      if (afterProgress)
+        events.push_back(deltaFrame());
+      events.push_back(test.event);
+      const auto response = sseResponse(sse(events));
+      rt::AbortController controller;
+      auto deadline = uos::inference_deadline::createStreamFirstEventDeadline(controller.signal(), 5000);
+      const std::string provider = "chatgpt_codex";
+      const std::vector<std::string> warnings;
+      auto prepare = a::prepareResponsesAttempt(response, provider, deadline, controller.signal(), warnings);
+      const auto result = co_await std::move(prepare);
+      ASSERT(std::holds_alternative<a::ResponsesAttemptResultReady>(result));
+      int terminals = 0;
+      int failures = 0;
+      uos::responses_buffered::BufferedResponsesOptions options;
+      options.onTerminal = [&terminals](const uos::responses_stream::ResponsesStreamEvent &event) {
+        EXPECT_EQ(event.type, "error");
+        ++terminals;
+      };
+      options.onFailure = [&failures](const rt::Reason &,
+                                      const uos::responses_failover_stream::OwnedResponsesStreamFailureDetails *)
+          -> std::optional<rt::Response> {
+        ++failures;
+        return std::nullopt;
+      };
+      auto collect = uos::responses_buffered::collectBufferedResponses(
+          std::get<a::ResponsesAttemptResultReady>(result).attempt, options);
+      const auto output = co_await std::move(collect);
+      EXPECT_EQ(output.status(), 502);
+      EXPECT_EQ(output.headers().get("x-uos-upstream"), std::optional<std::string>(provider));
+      auto read = output.json();
+      const auto body = co_await std::move(read);
+      const auto *error = rt::getObject(body, "error");
+      ASSERT(error);
+      EXPECT_EQ(rt::getString(*error, "code"), std::optional<std::string_view>(test.code));
+      EXPECT_EQ(rt::getString(*error, "message"), std::optional<std::string_view>(test.message));
+      EXPECT_EQ(terminals, 1);
+      EXPECT_EQ(failures, 0);
+    }
+  }
+}
 ASYNC_TEST("responses attempts: malformed SSE JSON fails the attempt as a malformed event") {
   const auto response = sseResponse("data: {not json}\n\n"); auto task = attemptError(response); const auto failed = co_await std::move(task); EXPECT_EQ(failed.trigger, "malformed_event"); EXPECT_EQ(failed.status, 502);
 }

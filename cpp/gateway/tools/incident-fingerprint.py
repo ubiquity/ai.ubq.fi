@@ -3,6 +3,7 @@
 
 This is not a replay/capture fingerprint decoder. Incident fingerprints contain
 only a small allowlisted classification, never provider identity or request data.
+A local native observation can also be checked against the incident group.
 No network, credentials, state database or third-party modules are needed.
 """
 import argparse
@@ -19,6 +20,102 @@ METHODS = ("POST", "other")
 TERMINALS = ("http_error", "response_failed", "response_incomplete", "error", "deadline", "eof", "unknown")
 TERMINAL_CATEGORIES = ("stream_framing",) + TERMINALS
 Classification = dict[str, str | int | bool]
+MAX_OBSERVATION_BYTES = 65536
+TERMINAL_TYPES = {
+    "http.error": "http_error",
+    "response.failed": "response_failed",
+    "response.incomplete": "response_incomplete",
+    "error": "error",
+    "deadline": "deadline",
+    "eof": "eof",
+}
+
+
+def classification_fingerprint(classification: Classification) -> str:
+    canonical = json.dumps(classification, separators=(",", ":"))
+    return hashlib.sha256(canonical.encode("ascii")).hexdigest()
+
+
+def classify_observation(value: object) -> Classification:
+    """Project a native SentinelIncidentClassificationInput onto public fields.
+
+    This consumes an already-observed terminal, not an upstream SSE event or a
+    response body. In particular, changing an error body cannot change its group.
+    """
+    if not isinstance(value, dict) or not isinstance(value.get("observation"), dict):
+        raise ValueError("expected a native incident classification input object")
+    if not isinstance(value.get("endpoint"), str) or not isinstance(value.get("method"), str):
+        raise ValueError("observation endpoint and method must be strings")
+    observation = value["observation"]
+    status = observation.get("status")
+    if type(status) not in (int, float) or not 0 <= status <= 599 or status != int(status):
+        raise ValueError("observation status must be an integer from 0 to 599")
+    for field in ("stream", "completed", "framing_valid"):
+        if type(observation.get(field)) is not bool:
+            raise ValueError("observation stream, completed and framing_valid must be booleans")
+    terminal = observation.get("terminal_type")
+    if terminal is not None and not isinstance(terminal, str):
+        raise ValueError("observation terminal_type must be a string or null")
+    endpoint = value["endpoint"].split("?", 1)[0]
+    return {
+        "endpoint": endpoint if endpoint in ENDPOINTS else "other",
+        "method": "POST" if value["method"] == "POST" else "other",
+        "status": int(status),
+        "stream": observation["stream"],
+        "completed": observation["completed"],
+        "framing_valid": observation["framing_valid"],
+        "terminal": (
+            "stream_framing" if observation["stream"] and not observation["framing_valid"]
+            else TERMINAL_TYPES.get(terminal, "unknown")
+        ),
+    }
+
+
+def _unique_json_object(pairs: list[tuple[str, object]]) -> dict[str, object]:
+    result = {}
+    for key, value in pairs:
+        if key in result:
+            raise ValueError("observation JSON must not contain duplicate keys")
+        result[key] = value
+    return result
+
+
+def _reject_json_constant(_value: str) -> None:
+    raise ValueError("observation JSON must not contain non-finite numbers")
+
+
+def check_observation(path: str, fingerprint: str, expected_digest: str | None = None) -> dict:
+    """Read bounded local JSON, never echoing paths, bodies or provider fields."""
+    if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
+        raise ValueError("fingerprint must be exactly 64 lowercase hexadecimal characters")
+    if expected_digest is not None and not re.fullmatch(r"[0-9a-f]{64}", expected_digest):
+        raise ValueError("observation SHA-256 must be exactly 64 lowercase hexadecimal characters")
+    try:
+        with open(path, "rb") as source:
+            raw = source.read(MAX_OBSERVATION_BYTES + 1)
+    except OSError:
+        raise ValueError("cannot read observation file") from None
+    if len(raw) > MAX_OBSERVATION_BYTES:
+        raise ValueError("observation file exceeds the 64 KiB limit")
+    digest = hashlib.sha256(raw).hexdigest()
+    if expected_digest is not None and digest != expected_digest:
+        raise ValueError("observation SHA-256 does not match")
+    try:
+        value = json.loads(
+            raw.decode("utf-8"), object_pairs_hook=_unique_json_object,
+            parse_constant=_reject_json_constant,
+        )
+    except (UnicodeError, ValueError, RecursionError):
+        raise ValueError("observation must be strict UTF-8 JSON") from None
+    classification = classify_observation(value)
+    observed_fingerprint = classification_fingerprint(classification)
+    return {
+        "fingerprint": fingerprint,
+        "observation_sha256": digest,
+        "observation_fingerprint": observed_fingerprint,
+        "matches_incident": fingerprint == observed_fingerprint,
+        "classification": classification,
+    }
 
 
 def classifications(
@@ -61,8 +158,7 @@ def _matching_classifications(
     if not re.fullmatch(r"[0-9a-f]{64}", fingerprint):
         raise ValueError("fingerprint must be exactly 64 lowercase hexadecimal characters")
     for classification in classifications(endpoint, method, terminal):
-        canonical = json.dumps(classification, separators=(",", ":"))
-        if hashlib.sha256(canonical.encode("ascii")).hexdigest() == fingerprint:
+        if classification_fingerprint(classification) == fingerprint:
             yield classification
 
 
@@ -96,7 +192,34 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument(
         "--terminal", choices=TERMINAL_CATEGORIES, help="the incident's error_type, if known"
     )
+    parser.add_argument(
+        "--observation", metavar="PATH",
+        help="compare local native classification-input JSON; no network or replay is performed",
+    )
+    parser.add_argument(
+        "--observation-sha256", metavar="DIGEST",
+        help="verify the exact local observation bytes before classification",
+    )
     options = parser.parse_args(argv)
+    if options.observation_sha256 is not None and options.observation is None:
+        parser.error("--observation-sha256 requires --observation")
+    if options.observation is not None:
+        if options.matches or any(
+            value is not None for value in (options.endpoint, options.method, options.terminal)
+        ):
+            parser.error("--observation cannot be combined with enumeration constraints or --matches")
+        try:
+            result = check_observation(
+                options.observation, options.fingerprint, options.observation_sha256
+            )
+        except ValueError as error:
+            parser.error(str(error))
+        print(
+            json.dumps(result, separators=(",", ":")) if options.compact
+            else json.dumps(result, indent=2)
+        )
+        # A mismatch is not proof of recovery (another failure group may match).
+        return 0
     report_matches = options.matches or any(
         value is not None for value in (options.endpoint, options.method, options.terminal)
     )
