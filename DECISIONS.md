@@ -70,3 +70,7 @@ A Sentinel upstream trace retains up to 16,384 chunks within the existing 4 MiB 
 ## 2026-12-11 — Orchestrator context window
 
 `ubiquity/orchestrator` advertises a 1,000,000-token Codex context window at 100 percent effectiveness, with the normal proportional 900,000-token auto-compaction trigger. The alias contract stays independent of per-candidate route windows, and the named candidate order, fallback chain, provider selection and cheap worker routes remain unchanged.
+
+## 2026-12-12 — Whitelisted newer Codex models in older exact catalogs
+
+An exact-version Codex catalog keeps the cached upstream version-specific body, then appends any explicitly whitelisted Codex model that exists in the normalized snapshot but is absent from that body. The appended record comes from the normalized snapshot and omits `minimal_client_version`; duplicate IDs are ignored, and an empty or absent whitelist leaves the catalog unchanged. This keeps operator-enabled models visible to older clients without expanding the default catalog.
