@@ -46,6 +46,7 @@ class ReleaseTests(unittest.TestCase):
         self.status = "available"
         self.notifications = []
         self.calls = []
+        self.timeouts = []
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -101,8 +102,9 @@ class ReleaseTests(unittest.TestCase):
         self.server.server_close()
         self.thread.join(timeout=2)
 
-    def systemctl(self, *arguments, **_):
+    def systemctl(self, *arguments, **kwargs):
         self.calls.append(arguments)
+        self.timeouts.append((arguments, kwargs.get("timeout")))
         if arguments[0] == "is-active":
             return SimpleNamespace(returncode=0 if self.active else 3)
         if arguments[0] == "restart":
@@ -147,6 +149,12 @@ class ReleaseTests(unittest.TestCase):
         with self.assertRaises(FileExistsError):
             self.deploy()
         self.assertEqual(self.calls.count(("restart", self.service)), 1)
+
+    def test_restart_allows_the_full_service_drain_and_start_limit(self):
+        self.deploy()
+        restart_timeouts = [timeout for arguments, timeout in self.timeouts if arguments[0] == "restart"]
+        self.assertEqual(restart_timeouts, [release.SYSTEMD_LIFECYCLE_TIMEOUT])
+        self.assertGreaterEqual(release.SYSTEMD_LIFECYCLE_TIMEOUT, 270)
 
     def test_rejects_public_input_before_any_service_mutation(self):
         self.candidate.chmod(0o644)

@@ -32,6 +32,8 @@ class NoRedirect(urllib.request.HTTPRedirectHandler):
 # Do not send loopback probes or notifications through inherited proxy settings.
 HTTP = urllib.request.build_opener(urllib.request.ProxyHandler({}), NoRedirect())
 SYSTEM_ENV = {"PATH": "/usr/bin:/bin", "LC_ALL": "C"}
+# A restart can wait for the unit stop limit (3m) plus start limit (90s).
+SYSTEMD_LIFECYCLE_TIMEOUT = 300
 
 
 def regular(path, private=False, owner=None):
@@ -88,13 +90,13 @@ def replace_file(path, data, uid, gid, mode=0o600):
         temporary.unlink(missing_ok=True)
 
 
-def systemctl(*arguments, timeout=30):
+def systemctl(*arguments, timeout=SYSTEMD_LIFECYCLE_TIMEOUT):
     return subprocess.run(["/usr/bin/systemctl", "--no-ask-password", *arguments],
                           env=SYSTEM_ENV, capture_output=True, timeout=timeout, check=False)
 
 
 def require_systemctl(*arguments):
-    if systemctl(*arguments).returncode:
+    if systemctl(*arguments, timeout=SYSTEMD_LIFECYCLE_TIMEOUT).returncode:
         raise Failure("systemctl " + arguments[0] + " failed")
 
 
