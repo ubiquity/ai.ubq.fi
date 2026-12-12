@@ -1,4 +1,4 @@
-# Incidents #1584 and #1591: duplicate historical HTTP 400 classification
+# Incidents #1584, #1591 and #1593: historical HTTP 400 classification
 
 Investigated offline on December 12, 2026, at base
 `9ee7235d31292a89202355375ac055682322b9dd`.
@@ -99,3 +99,33 @@ checks and `git diff --check` passed. The credential-free, empty-home, fresh-tem
 test execution because the required SQLite 3.54.0 prefix is absent. No isolation
 was bypassed and no dependencies were installed. Only this finding changed;
 C++ formatting, lint and type checks do not apply.
+
+## Issue #1593 follow-up
+
+Reverified offline on December 12, 2026, at supplied base
+`f6b16cc30eed9352e880992230f94176663c3a37`. Issue #1593 repeats the same
+incident ID, fingerprint, failing revision, September 20 observation window and
+count of two. Both evidence-reference fields are still null. It provides no new
+observation establishing a recurrence after the classification correction.
+
+The unconstrained fingerprint lookup still returns exactly one v1 classification:
+the HTTP 400 classification above. Independent SHA-256 and UTC timestamp checks
+agree. Corrective commit `16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` is an ancestor
+of the supplied base. Inspection confirms the historical handler recorded
+`response.failed` for HTTP failures, while the current handler records
+`http.error` without changing failed accounting settlement. The HTTP-400 and
+actual-failed-SSE regressions remain present and unchanged.
+
+Disposition: duplicate historical report; no further runtime change is supported
+by the supplied evidence. The original HTTP refusal still requires the authorized
+owner's private evidence described above. Neither checkout ancestry nor this
+fingerprint verifies the deployed release or live recovery.
+
+Validation: fingerprint lookup, independent hash/timestamp checks, correction
+ancestry and `python3 -B cpp/gateway/tools/links.py --check` passed. The focused
+`ci-build.sh --config debug openai_compat_part11` attempt, with a credential-free
+environment, empty home and fresh temporary directory, stopped before compilation
+or test execution because the required SQLite 3.54.0 prefix is absent. No
+confinement was bypassed or dependencies installed. Relative-link and whitespace
+checks passed. This follow-up changes only this finding; C++ formatting, lint and
+type checks do not apply.
