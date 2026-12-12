@@ -1,4 +1,4 @@
-# Incidents #1584, #1591 and #1593: historical HTTP 400 classification
+# Incidents #1584, #1591, #1593 and #1597: historical HTTP 400 classification
 
 Investigated offline on December 12, 2026, at base
 `9ee7235d31292a89202355375ac055682322b9dd`.
@@ -129,3 +129,34 @@ or test execution because the required SQLite 3.54.0 prefix is absent. No
 confinement was bypassed or dependencies installed. Relative-link and whitespace
 checks passed. This follow-up changes only this finding; C++ formatting, lint and
 type checks do not apply.
+
+## Duplicate #1597
+
+Reverified offline on December 12, 2026, at supplied base
+`6b8978185049e2f0bcb3ce3973939871f0e71468`. Issue #1597 repeats the
+incident ID, fingerprint, failing revision, count of two and null evidence
+references above. Independent SHA-256 and UTC timestamp checks confirm the
+same non-streaming HTTP 400 classification and September 20 observation window;
+this is not evidence of a new failure on December 12.
+
+The reported revision's `respondChatCompletionsUpstreamHttpFailure` records
+`response.failed` without requiring an SSE terminal. Corrective commit
+`16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` remains an ancestor of this base,
+and the current native handler still records `http.error` for that path while
+preserving failed accounting settlement. The existing `openai_compat_part11`
+regressions cover both client streaming settings, normalized HTTP 400 errors,
+retry headers and a genuine failed SSE terminal. No additional runtime or
+provider-policy change is supported by this duplicate report. Checkout ancestry
+does not establish the revision serving the public endpoint or live recovery;
+the original HTTP refusal still requires the owner's private evidence described
+above. No production request, credential mutation or deployment was performed.
+
+Validation: the offline fingerprint lookup, independent digest/timestamp
+checks, corrective-commit ancestry check, all 19 fingerprint diagnostic tests,
+`python3 -B cpp/gateway/tools/links.py --check` and `git diff --check` passed.
+The focused `bash cpp/gateway/tools/ci-build.sh --config debug
+openai_compat_part11` attempt, with a credential-free environment, empty home
+and fresh temporary directory, stopped before compilation or test execution:
+the required SQLite 3.54.0 prefix is absent. No dependencies were installed and
+no confinement was bypassed. This change only records the #1597 disposition;
+C++ formatting, lint and type checks do not apply.
