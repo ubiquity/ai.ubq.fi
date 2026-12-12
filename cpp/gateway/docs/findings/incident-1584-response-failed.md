@@ -280,3 +280,41 @@ used an empty home, fresh temporary directory and credential-free environment;
 it stopped before compilation or test execution because the required SQLite
 3.54.0 prefix is absent. No dependencies were installed or confinement bypassed.
 C++ formatting, lint and type checks do not apply to this documentation-only edit.
+
+## Duplicate #1610
+
+Investigated offline on December 12, 2026, at supplied base
+`d84678094f1199b24fd63ae19970412da35b17e3`. Issue #1610 repeats the incident
+ID, fingerprint, failing revision, count of two and null evidence references
+above. Independent SHA-256 verification and the unconstrained fingerprint lookup
+confirm exactly one matching classification: HTTP 400, non-streaming, incomplete,
+valid framing and `response_failed`. The supplied timestamps are September 20,
+2026, 06:09:32.661–06:09:48.117 UTC, not a new December observation.
+
+Inspection of `src/openai.ts` at the reported failing revision confirms that
+`respondChatCompletionsUpstreamHttpFailure` recorded `response.failed` for an
+upstream HTTP refusal without observing an SSE terminal. Correction
+`16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` is already an ancestor of this base:
+the native HTTP-failure path records `http.error` separately from failed
+accounting settlement. The registered `openai_compat_part11` regressions still
+cover HTTP 400 for both client streaming settings, preserved error fields and
+retry headers, and genuine failed-SSE classification.
+
+Disposition: duplicate historical classification defect, already corrected in
+this checkout; no additional runtime change is warranted. Neither the fingerprint
+nor the null evidence references identify the selected provider or the reason for
+the original HTTP 400. An authorized owner must supply identity-verified private
+telemetry or a capture with the normalized error code/parameter and attempt
+sequence to diagnose that refusal. Deployment and live recovery remain unverified;
+no production requests, credential changes or provider/model-policy changes were
+attempted.
+
+Validation: fingerprint lookup, independent hash and UTC conversion, corrective
+commit ancestry, all 19 fingerprint diagnostic tests and
+`python3 -B cpp/gateway/tools/links.py --check` passed. The focused
+`bash cpp/gateway/tools/ci-build.sh --config debug openai_compat_part11` attempt,
+with an empty home, fresh temp and credential-free environment, stopped before
+compilation or execution because SQLite 3.54.0 is absent from `/usr/local`.
+No dependencies were installed or confinement bypassed. Relative-link validation
+and `git diff --check` passed; C++ formatting, lint and type checks do not apply
+to this documentation-only change.
