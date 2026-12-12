@@ -146,7 +146,7 @@ namespace {
   }
   Failure oversizedImageFailure(const std::string& path, double bytes) {
     return failure(path, "image item " + path + " carries " + rt::numberToString(bytes) + " bytes; this route forwards at most " + rt::numberToString(FORWARDED_PAYLOAD_POLICY.perImageLimit) +
-      " bytes per image under " + std::string(FORWARDED_PAYLOAD_POLICY.version) + ", and the request set truncation 'disabled', so the gateway will not reduce it. Reduce the image or send truncation 'auto' to allow the declared reduction.", "context_length_exceeded");
+      " bytes per image under " + std::string(FORWARDED_PAYLOAD_POLICY.version) + ". The gateway fails closed on oversized images unless the request explicitly sets truncation 'auto'. Reduce the image, switch to a vision-capable model, or opt into omission explicitly.", "context_length_exceeded");
   }
   /** Fail closed on an oversized image unless the caller explicitly opted into omission. */
   std::optional<Failure> oversizedImageInput(const json::value* input) {
