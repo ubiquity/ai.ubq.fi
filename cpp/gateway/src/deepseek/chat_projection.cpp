@@ -104,10 +104,6 @@ namespace {
     return good(json::object{{"id", *callId}, {"type", "function"}, {"function", json::object{{"name", *name}, {"arguments", result(args)}}}});
   }
   double forwardedByteLength(const std::string& value) { return static_cast<double>(rt::utf8ByteLength(value)); }
-  std::optional<std::string> chatImageUrl(const json::value& part) {
-    if (stringField(part, "type") != "image_url" || !rt::getObject(part, "image_url")) return std::nullopt;
-    return stringField(*rt::getObject(part, "image_url"), "url");
-  }
   /** The message text budget excludes native image parts; each image has its own limit. */
   double chatContentTextBytes(const json::value& content) {
     if (content.is_string()) return forwardedByteLength(rt::toString(content));
