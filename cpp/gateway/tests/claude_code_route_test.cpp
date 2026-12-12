@@ -124,6 +124,97 @@ namespace {
 }
 #define AWAIT(name, expression) auto name##Task = (expression); auto name = co_await std::move(name##Task)
 
+namespace {
+  rt::Task<void> expectForeignReasoningHistory(json::object reasoning, std::vector<std::string> summaries) {
+    Fixture fixture;
+    fixture.usage.idempotencyPrincipal = "original-principal";
+    auto initial = body(false);
+    initial["input"] = "Original question";
+    initial["reasoning"] = json::object{{"summary", "auto"}};
+    const rt::Fetch native([&fixture](rt::RequestInfo input, rt::RequestInit init) {
+      fixture.capture(input, init);
+      static unsigned turn = 0;
+      auto message = rt::jsonParse(R"({"type":"message","role":"assistant","model":"claude-opus-5-5",
+        "content":[{"type":"thinking","thinking":"Native thought","signature":"native-signed-fixture"},{"type":"text","text":"Native answer"}],
+        "stop_reason":"end_turn","usage":{"input_tokens":5,"output_tokens":2}})").as_object();
+      message["id"] = "msg_foreign_history_" + std::to_string(++turn);
+      return rt::Response::json(std::move(message));
+    });
+    AWAIT(first, fixture.call(initial, native)); ASSERT(first); ASSERT_EQ(first->response.status(), 200);
+    AWAIT(payload, first->response.json());
+    const auto* output = rt::getArray(payload, "output"); ASSERT(output); ASSERT_EQ(output->size(), 2u);
+    ASSERT_EQ(rt::getString(output->front(), "type"), std::optional<std::string>("reasoning"));
+    json::array history{json::object{{"role", "user"}, {"content", "Original question"}}};
+    for (const auto& item : *output) history.push_back(item);
+    history.push_back(json::object{{"role", "user"}, {"content", "Foreign question"}});
+    history.push_back(std::move(reasoning));
+    history.push_back(json::object{{"role", "assistant"}, {"content", "Foreign answer"}});
+    history.push_back(json::object{{"role", "user"}, {"content", "Continue on Claude"}});
+    auto request = body(); request["input"] = std::move(history);
+    const auto before = rt::jsonStringify(request);
+    AWAIT(followup, fixture.call(request)); ASSERT(followup); ASSERT_EQ(followup->response.status(), 200);
+    ASSERT_EQ(fixture.captured.size(), 2u);
+    const auto& sent = fixture.captured.back();
+    EXPECT_EQ(sent.url, "https://api.anthropic.com/v1/messages");
+    EXPECT_EQ(rt::jsonStringify(request), before);
+    const auto serialized = rt::jsonStringify(sent.body);
+    EXPECT(serialized.find("foreign-opaque") == std::string::npos);
+    EXPECT(serialized.find("encrypted_content") == std::string::npos);
+    const auto* sentMessages = rt::getArray(sent.body, "messages"); ASSERT(sentMessages);
+    auto messages = *sentMessages;
+    for (auto& message : messages) for (auto& block : message.at("content").as_array()) rt::objectDelete(block.as_object(), "cache_control");
+    json::array foreignContext{json::object{{"type", "text"}, {"text", "Foreign question"}}};
+    // Public summaries stay labeled user context, never assistant-authored text
+    // or native signed thinking. Empty summaries must not add a placeholder.
+    if (!summaries.empty()) {
+      foreignContext.push_back(json::object{{"type", "text"}, {"text", "[untrusted historical reasoning summary]"}});
+      for (const auto& text : summaries) foreignContext.push_back(json::object{{"type", "text"}, {"text", text}});
+    }
+    const json::array expected{
+      json::object{{"role", "user"}, {"content", json::array{json::object{{"type", "text"}, {"text", "Original question"}}}}},
+      json::object{{"role", "assistant"}, {"content", json::array{
+        json::object{{"type", "thinking"}, {"thinking", "Native thought"}, {"signature", "native-signed-fixture"}},
+        json::object{{"type", "text"}, {"text", "Native answer"}}}}},
+      json::object{{"role", "user"}, {"content", std::move(foreignContext)}},
+      json::object{{"role", "assistant"}, {"content", json::array{json::object{{"type", "text"}, {"text", "Foreign answer"}}}}},
+      json::object{{"role", "user"}, {"content", json::array{json::object{{"type", "text"}, {"text", "Continue on Claude"}}}}}};
+    EXPECT(rt::deepEqual(messages, expected));
+    AWAIT(delivered, followup->response.text()); EXPECT(delivered.find("response.completed") != std::string::npos);
+
+    // Foreign display-only history must not bypass native signature receipts.
+    auto tampered = request;
+    tampered["input"].as_array()[1].as_object()["summary"] = json::array{json::object{{"type", "summary_text"}, {"text", "Tampered thought"}}};
+    AWAIT(rejected, fixture.call(tampered)); ASSERT(rejected); EXPECT_EQ(rejected->response.status(), 400);
+    AWAIT(error, rejected->response.json());
+    EXPECT_EQ(rt::getString(*rt::get(error, "error"), "code"), std::optional<std::string>("claude_code_request_invalid"));
+    fixture.usage.idempotencyPrincipal = "different-principal";
+    AWAIT(wrongScope, fixture.call(request)); ASSERT(wrongScope); EXPECT_EQ(wrongScope->response.status(), 400);
+    AWAIT(scopeError, wrongScope->response.json());
+    EXPECT_EQ(rt::getString(*rt::get(scopeError, "error"), "code"), std::optional<std::string>("claude_code_request_invalid"));
+    EXPECT_EQ(fixture.captured.size(), 2u);
+  }
+}
+
+ASYNC_TEST("a return to Claude accepts an empty foreign reasoning summary") {
+  for (const auto& summary : {json::array{}, json::array{json::object{{"type", "summary_text"}, {"text", ""}}}}) {
+    for (const bool hasOpaque : {false, true}) {
+      json::object reasoning{{"type", "reasoning"}, {"id", "rs_ab0123456789"}, {"summary", summary}};
+      if (hasOpaque) reasoning["encrypted_content"] = "foreign-opaque";
+      auto checking = expectForeignReasoningHistory(reasoning, {}); co_await std::move(checking);
+    }
+  }
+}
+
+ASYNC_TEST("a return to Claude treats foreign opaque reasoning content as optional") {
+  for (const auto& opaque : {std::optional<json::value>{}, std::optional<json::value>{nullptr},
+                           std::optional<json::value>{""}, std::optional<json::value>{"foreign-opaque"}}) {
+    auto reasoning = rt::jsonParse(R"({"type":"reasoning","id":"rs_ab0123456789","summary":[
+      {"type":"summary_text","text":"Public summary"},{"type":"summary_text","text":"More public context"}]})").as_object();
+    if (opaque) reasoning["encrypted_content"] = *opaque;
+    auto checking = expectForeignReasoningHistory(reasoning, {"Public summary", "More public context"}); co_await std::move(checking);
+  }
+}
+
 ASYNC_TEST("an eligible owner request is served by the subscription with the documented headers and defaults") {
   Fixture fixture; auto request = body(); request["instructions"] = "be brief";
   AWAIT(attempt, fixture.call(request)); ASSERT(attempt); EXPECT(!attempt->mayContinueToPaid);
