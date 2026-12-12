@@ -122,3 +122,38 @@ Follow-up checks:
   installation is unavailable. No dependencies were installed or confinement
   bypassed.
 - `git diff --check`: passed. This follow-up changes documentation only.
+
+## Issue #1581 follow-up
+
+Rechecked offline on December 12, 2026, at base
+`5b4f775f09f61b88e5e728abb3a9fe16a1c8445b`. Issue #1581 repeats the same
+incident ID, fingerprint, failing revision, count and September 20, 2026
+observation window (06:09:32.661–06:09:48.117 UTC). Both evidence-reference
+fields remain null. It supplies no new capture or post-fix observation.
+
+The offline fingerprint lookup and an independent SHA-256 calculation match the
+canonical HTTP 400 classification above; both timestamps were independently
+converted to UTC. Inspection of `src/openai.ts` at the failing revision confirms
+that its HTTP-failure handler recorded `response.failed`. The current native
+handler already records `http.error` while retaining the failed accounting
+terminal. Existing regression cases cover HTTP 400 for both client streaming
+settings and retain `response.failed` for an actual failed SSE terminal.
+
+No additional runtime change is justified by this duplicate report. The original
+HTTP 400 cause remains unknown and requires the identity-verified private capture
+or retained telemetry described above. No live recovery, deployment, credential
+mutation or provider/model policy change was attempted or established.
+
+Follow-up checks:
+
+- The offline fingerprint lookup, independent SHA-256 calculation and UTC
+  timestamp conversion passed.
+- `python3 -B cpp/gateway/tools/links.py --check`: passed.
+- `env -i PATH="$PATH" HOME="$scratch/home" TMPDIR="$scratch/tmp"
+  CC=clang-21 CXX=clang++-21 UOS_CI_JOBS=2 UOS_CI_BUILD_DIR="$scratch/build"
+  timeout 180 bash cpp/gateway/tools/ci-build.sh --config debug openai_compat_part11`,
+  with `$scratch` a fresh temporary directory outside the checkout and an empty
+  home: blocked before compilation/execution because the required SQLite 3.54.0
+  installation is unavailable. No dependencies were installed or confinement
+  bypassed.
+- `git diff --check`: passed. This follow-up changes documentation only.
