@@ -1,4 +1,4 @@
-# Incidents #1584, #1591, #1593 and #1597: historical HTTP 400 classification
+# Incidents #1584, #1591, #1593, #1597 and #1599: historical HTTP 400 classification
 
 Investigated offline on December 12, 2026, at base
 `9ee7235d31292a89202355375ac055682322b9dd`.
