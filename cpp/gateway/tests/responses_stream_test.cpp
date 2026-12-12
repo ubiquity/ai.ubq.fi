@@ -421,6 +421,46 @@ ASYNC_TEST("Responses proxy keeps first-event delivery, byte framing, and termin
   EXPECT_EQ(source.locked(), false);
 }
 
+ASYNC_TEST("Responses proxy dispatches EOF terminal events with complete SSE framing") {
+  const std::vector<std::string> terminals{
+    "data: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}",
+    "data: {\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}",
+    "data: {\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}",
+    "data: {\"type\":\"error\",\"error\":{\"message\":\"upstream failed\"}}",
+  };
+  const std::string delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+  for (const std::string& terminal : terminals) {
+    for (const std::string ending : {"", "\n", "\r", "\r\n"}) {
+      for (const std::string& prefix : std::vector<std::string>{"", delta}) {
+        const std::string payload = prefix + terminal + ending;
+        // The failover relay also relies on the parser's raw-event framing.
+        const std::vector<ResponsesStreamEvent> parsed = co_await drain(chunked(payload));
+        ASSERT_EQ(parsed.size(), prefix.empty() ? 1u : 2u);
+        EXPECT(parsed.back().terminal);
+        EXPECT_EQ(parsed.back().raw, terminal + ending + "\n\n");
+        // Exercise both a preflighted first terminal and a terminal read later.
+        const rt::ByteStream source = chunked(payload, {1, static_cast<double>(payload.size() - 1)});
+        const PreflightedResponsesStream preflighted = co_await preflightResponsesStream(source);
+        const rt::ByteStream proxied = uos::responses_stream::proxyResponsesStreamIterator(preflighted.iterator, {}, preflighted.first);
+        const rt::Response response(rt::BodyInit{proxied});
+        const std::string output = co_await response.text();
+        EXPECT_EQ(output, payload + "\n\n");
+        const std::vector<ResponsesStreamEvent> events = co_await drain(chunked(output));
+        EXPECT_EQ(typesOf(events), typesOf(parsed));
+      }
+    }
+  }
+}
+
+ASYNC_TEST("Responses proxy separates an EOF delta from its generated error event") {
+  const std::string delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}";
+  const rt::Response response(rt::BodyInit{proxyResponsesStream(chunked(delta))});
+  const std::string output = co_await response.text();
+  EXPECT(output.starts_with(delta + "\n\nevent: error\n"));
+  const std::vector<ResponsesStreamEvent> events = co_await drain(chunked(output));
+  EXPECT_EQ(typesOf(events), (std::vector<std::string>{"response.output_text.delta", "error"}));
+}
+
 ASYNC_TEST("Responses proxy emits an official error event after premature EOF") {
   const rt::ByteStream source = chunked("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n");
   const rt::ByteStream proxied = proxyResponsesStream(source);
