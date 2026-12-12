@@ -77,6 +77,17 @@ namespace {
     unique.erase(first, unique.end());
     return unique;
   }
+  const json::object* catalogRecordForModel(const Catalog& catalog, std::string_view id) {
+    const auto* rows = rt::getArray(catalog->parsed, "models");
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) {
+      const auto* record = row.if_object();
+      if (record == nullptr) continue;
+      const auto model = request_policy::modelIdFromSnapshotRecord(*record);
+      if (model && *model == id) return record;
+    }
+    return nullptr;
+  }
   template <class Body>
   rt::Response bodyResponse(Body&& body, const rt::Request& req, rt::Headers headers, std::string etag) {
     headers.set("ETag", etag);
@@ -124,9 +135,22 @@ namespace {
       auto seen = models::catalogModelIds(rows);
       auto full = co_await fetch::loadFullCodexModelsSnapshot();
       const auto records = models::codexSnapshotRecords(full);
+      std::optional<Catalog> newestCatalog;
+      if (full) {
+        const auto newestVersion = rt::getString(*full, "client_version");
+        if (newestVersion && !newestVersion->empty() && *newestVersion != catalog->metadata.client_version) {
+          try {
+            auto loaded = co_await store::loadCatalog(*database, std::string(*newestVersion), catalog->metadata.auth_generation, now);
+            if (loaded) newestCatalog = std::move(loaded);
+          } catch (...) {
+            rt::console::error("[ai.ubq.fi] Codex catalog metadata source read failed for " + std::string(*newestVersion) + ":", std::current_exception());
+          }
+        }
+      }
       for (const auto& id : wl->model_ids) {
         if (seen.has(id)) continue;
-        const auto* record = records.get(id);
+        const json::object* record = newestCatalog ? catalogRecordForModel(*newestCatalog, id) : nullptr;
+        if (record == nullptr) record = records.get(id);
         if (record == nullptr) continue;
         json::object row = *record;
         rt::objectDelete(row, "minimal_client_version");
