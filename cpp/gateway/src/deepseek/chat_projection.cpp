@@ -31,6 +31,7 @@ namespace {
    */
   Failure oversizedPayloadFailure(const std::string& path, double bytes, const std::optional<std::string>& callId);
   Failure oversizedImageFailure(const std::string& path, double bytes);
+  std::optional<Failure> oversizedImageInput(const json::value* input);
   R<json::value> boundedChatContent(const json::value& content, const std::string& path, const std::string& reduction, Elisions& elisions);
   R<std::string> boundedForwardedText(const std::string& value, const std::string& path, const std::string& reduction, Elisions& elisions,
     double limit = FORWARDED_PAYLOAD_POLICY.perMessageLimit, const std::string& kind = "message");
@@ -150,6 +151,27 @@ namespace {
   Failure oversizedImageFailure(const std::string& path, double bytes) {
     return failure(path, "image item " + path + " carries " + rt::numberToString(bytes) + " bytes; this route forwards at most " + rt::numberToString(FORWARDED_PAYLOAD_POLICY.perImageLimit) +
       " bytes per image under " + std::string(FORWARDED_PAYLOAD_POLICY.version) + ", and the request set truncation 'disabled', so the gateway will not reduce it. Reduce the image or send truncation 'auto' to allow the declared reduction.", "context_length_exceeded");
+  }
+  /** Fail closed on an oversized image unless the caller explicitly opted into omission. */
+  std::optional<Failure> oversizedImageInput(const json::value* input) {
+    if (!input || !input->is_array()) return std::nullopt;
+    for (std::size_t i = 0; i < input->as_array().size(); ++i) {
+      const auto& item = input->as_array()[i];
+      if (const auto type = stringField(item, "type"); type && *type != "message") continue;
+      const auto* content = rt::get(item, "content");
+      if (!content || !content->is_array()) continue;
+      for (std::size_t j = 0; j < content->as_array().size(); ++j) {
+        const auto& part = content->as_array()[j];
+        if (stringField(part, "type") != "input_image") continue;
+        auto url = stringField(part, "image_url");
+        if (!url) url = stringField(part, "file_url");
+        if (!url || url->empty()) continue;
+        const auto bytes = forwardedByteLength(*url);
+        if (bytes > FORWARDED_PAYLOAD_POLICY.perImageLimit) return oversizedImageFailure(
+          "input[" + rt::numberToString(static_cast<double>(i)) + "].content[" + rt::numberToString(static_cast<double>(j)) + "]", bytes);
+      }
+    }
+    return std::nullopt;
   }
   /**
    * Deterministic reduction: keep a byte prefix, append the marker, and stay at
@@ -609,6 +631,7 @@ R<DeepSeekResponsesChatBody> toDeepSeekResponsesChatBody(const json::object& raw
   const auto canonical = profile.upstreamModelFor(requestedModel);
   if (!canonical || canonical->empty()) return failure("model", "model '" + requestedModel + "' is not a " + std::string(profile.label) + " official model");
   auto reduction = reductionForTruncation(rt::get(raw, "truncation")); if (auto error = failed(reduction)) return *error;
+  if (stringField(raw, "truncation") != "auto") if (auto oversized = oversizedImageInput(rt::get(raw, "input"))) return *oversized;
   auto instructions = stringField(raw, "instructions"); if (instructions && rt::trim(*instructions).empty()) instructions.reset();
   Elisions elisions; Exemptions exemptions;
   auto messages = toDeepSeekChatMessages(rt::get(raw, "input"), instructions, result(reduction), elisions, exemptions);
@@ -620,6 +643,8 @@ R<DeepSeekResponsesChatBody> toDeepSeekResponsesChatBody(const json::object& raw
   auto limit = applyOutputLimit(body, raw); if (auto error = failed(limit)) return *error;
   auto reasoning = applyReasoning(body, raw, profile); if (auto error = failed(reasoning)) return *error;
   auto warnings = applySamplingControls(body, raw, profile);
+  if (!elisions.empty()) warnings.push_back("deepseek_forwarded_payload_elided");
+  if (std::any_of(elisions.begin(), elisions.end(), [](const auto& elision) { return elision.kind == "image"; })) warnings.push_back("deepseek_image_omitted");
   auto tools = applyTools(body, raw, profile); if (auto error = failed(tools)) return *error;
   if (auto error = prepareExecutableToolMessages(body, raw, result(messages), result(reduction), elisions)) return *error;
   body["messages"] = result(messages);
