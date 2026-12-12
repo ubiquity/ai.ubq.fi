@@ -34,7 +34,11 @@ namespace uos::deepseek::forwarded_payload_policy {
    * rather than silent.
    *
    * - `mode: "bytes"` counts the UTF-8 bytes of one forwarded message payload.
-   * - `perMessageLimit` bounds the forwarded payload including its elision marker.
+   * - `perMessageLimit` bounds forwarded text and tool payloads, including their
+   *   elision markers.
+   * - `perImageLimit` bounds one native `image_url` data URL. Images are sent as
+   *   image content parts, not as text, so they get their own larger budget.
+   *   Aggregate prompt admission still bounds the whole rendered prompt.
    * - Reduction is deterministic (a byte prefix plus a marker naming the counts)
    *   and applies only when the request did not forbid it: an explicit
    *   `truncation: "disabled"` fails closed with HTTP 400
@@ -55,8 +59,8 @@ namespace uos::deepseek::forwarded_payload_policy {
     "codex-compaction-summary/v1",
     "Another language model started to solve this problem and produced a summary of its thinking process. You also have access to the state of the tools that were used by that language model. Use this to build on the work that has already been done and avoid duplicating work. Here is the summary produced by the other language model, use the information in this summary to assist with your own analysis:",
     399, "e9b088e794a6bb9082ac053fcc760bd818d7e720ee4bcdc72c6e480de7b7cb0e", 1};
-  struct ForwardedPayloadPolicy { std::string_view version; std::string_view mode; double perMessageLimit; CompactionSummaryPolicy summaryExemption; };
-  inline constexpr ForwardedPayloadPolicy FORWARDED_PAYLOAD_POLICY{"deepseek-forwarded-payload/v2", "bytes", 65'536, COMPACTION_SUMMARY_POLICY};
+  struct ForwardedPayloadPolicy { std::string_view version; std::string_view mode; double perMessageLimit; double perImageLimit; CompactionSummaryPolicy summaryExemption; };
+  inline constexpr ForwardedPayloadPolicy FORWARDED_PAYLOAD_POLICY{"deepseek-forwarded-payload/v3", "bytes", 65'536, 1'048'576, COMPACTION_SUMMARY_POLICY};
   struct PromptAdmissionPolicy { std::string_view version; double minimumOutputReserveTokens; double requestStructuralOverheadTokens; double messageStructuralOverheadTokens; double toolStructuralOverheadTokens; };
   inline constexpr PromptAdmissionPolicy PROMPT_ADMISSION_POLICY{"chat-prompt-admission/v3", 16'384, 256, 16, 32};
   struct PromptAdmissionProfileWindows { double deepseek; double lithos; double cerebras; };

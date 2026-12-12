@@ -46,7 +46,7 @@ namespace {
     result["truncation_policy"] = json::object{{"mode", "tokens"}, {"limit", 10000}};
     if (forwarding) {
       const auto& policy = deepseek::forwarded_payload_policy::FORWARDED_PAYLOAD_POLICY;
-      result["forwarding_policy"] = json::object{{"version", std::string(policy.version)}, {"mode", std::string(policy.mode)}, {"per_message_limit", policy.perMessageLimit}};
+      result["forwarding_policy"] = json::object{{"version", std::string(policy.version)}, {"mode", std::string(policy.mode)}, {"per_message_limit", policy.perMessageLimit}, {"per_image_limit", policy.perImageLimit}};
     }
     result["supports_parallel_tool_calls"] = false;
     result["experimental_supported_tools"] = json::array{};
