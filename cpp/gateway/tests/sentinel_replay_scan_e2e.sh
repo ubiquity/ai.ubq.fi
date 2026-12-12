@@ -16,6 +16,17 @@ if [[ ! -f $consumer || ! -x $consumer ]]; then
   echo 'Provide the built sentinel-replay executable' >&2
   exit 2
 fi
+sentinel_pin=affbfb38178f32d5db17a77a50aa2e935c0b53ba
+
+validate_sentinel() {
+  local head status
+  head=$(git -C "$sentinel" rev-parse --verify HEAD)
+  status=$(git --no-optional-locks -c core.fsmonitor=false -C "$sentinel" status --porcelain --untracked-files=all)
+  if [[ $head != "$sentinel_pin" || -n $status ]]; then
+    echo "SENTINEL_SOURCE must be a clean checkout at $sentinel_pin" >&2
+    exit 2
+  fi
+}
 
 work=$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/sentinel-replay-e2e.XXXXXXXX")
 trap 'rm -rf -- "$work"' EXIT
@@ -30,12 +41,6 @@ cp -- "$fixtures/"{request,upstream,expected-stream,expected-buffered}.json "$wo
 cat > "$work/bin/run" <<'SH'
 #!/bin/sh
 set -eu
-head=$(git -C /tmp/sentinel rev-parse --verify HEAD)
-status=$(git --no-optional-locks -c core.fsmonitor=false -C /tmp/sentinel status --porcelain --untracked-files=all)
-if [ "$head" != affbfb38178f32d5db17a77a50aa2e935c0b53ba ] || [ -n "$status" ]; then
-  echo 'SENTINEL_SOURCE must be a clean checkout at affbfb38178f32d5db17a77a50aa2e935c0b53ba' >&2
-  exit 2
-fi
 exec /tmp/b/deno run --no-check --no-config --no-lock --no-remote --no-npm --no-prompt \
   --allow-read=/tmp/b,/tmp/sentinel --allow-net=127.0.0.1 \
   --allow-run=/tmp/b/deno,/tmp/b/consumer /tmp/b/run.ts
@@ -161,6 +166,7 @@ namespace() {
     '{"PATH":"/usr/bin:/bin","LC_ALL":"C.UTF-8","DENO_DIR":"/tmp/t/deno","DENO_NO_UPDATE_CHECK":"1"}'
 }
 
+validate_sentinel
 parent_network=$(readlink /proc/self/ns/net)
 if namespace :probe: 0 0 unshare --user --map-root-user >/dev/null 2>&1; then
   namespace run 0 0 unshare --user --map-root-user
