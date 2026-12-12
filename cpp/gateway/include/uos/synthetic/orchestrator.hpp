@@ -54,13 +54,15 @@ namespace uos::synthetic::orchestrator {
     std::string_view max_reasoning_level;
   };
 
+  // Keep the declared provider windows; the alias contract caps their enabled
+  // maximum at 1,000,000 tokens. Gemini alone has a smaller window.
   inline constexpr std::array<CandidateDefinition, 6> CANDIDATES{{
-    {"claude-fable-5-2", "claude_code", 200'000, "max"},
+    {"claude-fable-5-2", "claude_code", 1'000'000, "max"},
     {"gemini-4-neon", "gemini", 524'288, "xhigh"},
-    {"gpt-6.2-astra", "codex", 400'000, "max"},
-    {"claude-opus-5-5", "claude_code", 200'000, "max"},
-    {"gpt-6.2-sol", "codex", 400'000, "max"},
-    {"gpt-6-luna", "codex", 400'000, "max"},
+    {"gpt-6.2-astra", "codex", 1'050'000, "max"},
+    {"claude-opus-5-5", "claude_code", 1'000'000, "max"},
+    {"gpt-6.2-sol", "codex", 1'050'000, "max"},
+    {"gpt-6-luna", "codex", 1'050'000, "max"},
   }};
 
   inline bool isOrchestratorModel(std::string_view model) { return rt::toLowerCase(rt::trim(model)) == MODEL_ID; }

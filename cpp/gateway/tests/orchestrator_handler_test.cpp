@@ -784,6 +784,7 @@ ASYNC_TEST("orchestrator handler: Gemini context rejection falls through without
     const auto response = co_await orchestrator::handleOrchestratorResponses(request("context-fallback", "medium"), body, nullptr, options);
     EXPECT_EQ(response.status(), 200);
     EXPECT_EQ(dispatched, (std::vector<std::string>{"gemini-4-neon", std::string(ASTRA)}));
+    EXPECT(orchestrator::candidate(ASTRA)->context_window > orchestrator::candidate("gemini-4-neon")->context_window);
     EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
               std::optional<std::string>(std::string("gemini-4-neon:") + (context_error ? "context_window," : "upstream,") + std::string(ASTRA) + ":served"));
     EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
@@ -798,7 +799,7 @@ ASYNC_TEST("orchestrator handler: Gemini context rejection falls through without
   }
 }
 
-ASYNC_TEST("orchestrator handler: context rejection reaches a larger declared window") {
+ASYNC_TEST("orchestrator handler: Gemini context rejection reaches the larger Claude window") {
   Fixture fixture;
   co_await fixture.seed({}, false, true, true);
   (void)co_await selection::storeProviderSelection(fixture.store, {"ubiquity", "claude_code", "gemini"});
@@ -808,19 +809,22 @@ ASYNC_TEST("orchestrator handler: context rejection reaches a larger declared wi
   orchestrator::OrchestratorOptions options;
   options.dispatch = [](rt::Request, const orchestrator::CandidateDefinition& candidate, std::string model, json::object,
                         const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
-    if (candidate.provider == "claude_code") {
-      co_return rt::Response::json(json::object{{"error", json::object{{"code", "claude_code_upstream_error"},
-                                                                    {"message", "prompt is too long: 250000 tokens > 200000 maximum"}}}}, {.status = 400});
+    if (candidate.provider == "gemini") {
+      const auto message = "The input token count (600000) exceeds the maximum number of tokens allowed (524288).";
+      co_return rt::Response::json(json::object{{"error", json::object{{"code", "gemini_upstream_error"}, {"message", message}}}}, {.status = 400});
     }
     co_return servedSse(model);
   };
-  const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true}};
-  const auto response = co_await orchestrator::handleOrchestratorResponses(request("larger-window", "medium"), body, nullptr, options);
+  const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                          {"prompt_cache_key", "larger-window"}};
+  const auto provider_request = request("larger-window", "medium");
+  orchestrator::recordConversationPin(orchestrator::conversationKey(provider_request, body), "gemini-4-neon", rt::dateNow());
+  const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, nullptr, options);
   EXPECT_EQ(response.status(), 200);
-  EXPECT(orchestrator::candidate("gemini-4-neon")->context_window > orchestrator::candidate("claude-fable-5-2")->context_window);
+  EXPECT(orchestrator::candidate("claude-fable-5-2")->context_window > orchestrator::candidate("gemini-4-neon")->context_window);
   EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
-            std::optional<std::string>("claude-fable-5-2:context_window,gemini-4-neon:served"));
-  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gemini-4-neon"));
+            std::optional<std::string>("gemini-4-neon:context_window,claude-fable-5-2:served"));
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("claude-fable-5-2"));
   (void)co_await response.text();
   EXPECT((co_await orchestrator::loadCooldowns()).empty());
 }
@@ -882,9 +886,10 @@ ASYNC_TEST("orchestrator catalog: selection bounds exact-version, public, capabi
   };
   const std::vector<Case> cases{
     {{"ubiquity", "gemini"}, 524288, 471859},
-    {{"ubiquity", "codex"}, 400000, 360000},
-    {{"ubiquity", "claude_code"}, 200000, 180000},
-    {{"ubiquity", "gemini", "codex"}, 524288, 471859},
+    {{"ubiquity", "codex"}, 1000000, 900000},
+    {{"ubiquity", "claude_code"}, 1000000, 900000},
+    {{"ubiquity", "gemini", "codex"}, 1000000, 900000},
+    {{"ubiquity", "gemini", "claude_code"}, 1000000, 900000},
     {{"ubiquity", "openlux"}, 0, 0},
     {{"codex"}, 0, 0},
   };

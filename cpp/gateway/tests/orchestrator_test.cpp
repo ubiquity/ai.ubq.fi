@@ -112,7 +112,7 @@ TEST("orchestrator: every normal Codex effort is accepted and clamped per candid
 
 TEST("orchestrator: catalog advertises the normal Codex levels and largest enabled window") {
   const auto contract = orchestrator::catalogContract();
-  EXPECT_EQ(contract.context_window, 524288);
+  EXPECT_EQ(contract.context_window, 1000000);
   EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"low", "medium", "high", "xhigh", "max", "ultra"}));
   EXPECT_EQ(contract.default_reasoning_level, "medium");
   EXPECT(orchestrator::isAdvertisedEffort("medium"));
@@ -138,16 +138,21 @@ TEST("orchestrator: provider codes outrank generic HTTP status classes") {
   EXPECT_EQ(orchestrator::retryAfterMs(headers, 1'000.0), std::optional<double>(3'600'000.0));
 }
 
-TEST("orchestrator: catalog window follows provider selection without changing candidate declarations") {
+TEST("orchestrator: catalog window follows provider selection and caps larger declared windows") {
   using provider::selection::ProviderSelection;
   const auto window = [](std::vector<std::string> ids) {
     return orchestrator::catalogContract(ProviderSelection{std::move(ids), 0}).context_window;
   };
   EXPECT_EQ(window({"ubiquity", "gemini"}), 524288);
-  EXPECT_EQ(window({"ubiquity", "codex"}), 400000);
-  EXPECT_EQ(window({"ubiquity", "claude_code"}), 200000);
-  EXPECT_EQ(window({"ubiquity", "codex", "gemini"}), 524288);
+  EXPECT_EQ(window({"ubiquity", "codex"}), 1000000);
+  EXPECT_EQ(window({"ubiquity", "claude_code"}), 1000000);
+  EXPECT_EQ(window({"ubiquity", "codex", "gemini"}), 1000000);
+  EXPECT_EQ(window({"ubiquity", "claude_code", "gemini"}), 1000000);
   EXPECT_EQ(window({"ubiquity", "openlux"}), 0);
+  for (const auto& value : orchestrator::CANDIDATES) {
+    if (value.provider == "claude_code") EXPECT_EQ(value.context_window, 1000000);
+    if (value.provider == "codex") EXPECT_EQ(value.context_window, 1050000);
+  }
 }
 
 TEST("orchestrator: context rejections retry without a shared cooldown") {
