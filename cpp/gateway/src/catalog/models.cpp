@@ -247,8 +247,8 @@ json::array withDeepSeekWaterfallModel(json::array models) {
   if (!present) models.push_back(record);
   return models;
 }
-json::object buildOrchestratorCodexRecord() {
-  const auto contract = synthetic::orchestrator::catalogContract();
+json::object buildOrchestratorCodexRecord(const std::optional<provider::selection::ProviderSelection>& selection) {
+  const auto contract = synthetic::orchestrator::catalogContract(selection);
   json::array levels;
   for (const auto& effort : contract.reasoning_levels) levels.push_back(json::object{{"effort", effort}, {"description", codexReasoningEffortDescription(effort)}});
   json::object row{
@@ -271,8 +271,8 @@ json::object buildOrchestratorCodexRecord() {
   row["experimental_supported_tools"] = json::array{};
   return row;
 }
-json::array withOrchestratorModel(json::array models) {
-  const json::value record = buildOrchestratorCodexRecord();
+json::array withOrchestratorModel(json::array models, const std::optional<provider::selection::ProviderSelection>& selection) {
+  const json::value record = buildOrchestratorCodexRecord(selection);
   bool present = false;
   for (auto& row : models) {
     if (rt::getString(row, "slug").value_or(rt::getString(row, "id").value_or("")) != synthetic::orchestrator::MODEL_ID) continue;

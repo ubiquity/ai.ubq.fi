@@ -2,6 +2,7 @@
 // Port of src/catalog/models.ts.
 #include "uos/models/codex_models.hpp"
 #include "uos/provider/claude_code_models.hpp"
+#include "uos/provider/selection.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/kv.hpp"
 #include "uos/rt/ordered.hpp"
@@ -39,8 +40,8 @@ namespace uos::catalog::models {
   json::array withDeepSeekOfficialModels(json::array models);
   json::object buildDeepSeekWaterfallCodexRecord();
   json::array withDeepSeekWaterfallModel(json::array models);
-  json::object buildOrchestratorCodexRecord();
-  json::array withOrchestratorModel(json::array models);
+  json::object buildOrchestratorCodexRecord(const std::optional<provider::selection::ProviderSelection>& selection = std::nullopt);
+  json::array withOrchestratorModel(json::array models, const std::optional<provider::selection::ProviderSelection>& selection = std::nullopt);
   json::array lithosCodexModels();
   json::array withLithosModels(json::array models);
   json::array cerebrasCodexModels();

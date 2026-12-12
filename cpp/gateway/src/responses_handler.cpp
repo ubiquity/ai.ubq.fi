@@ -895,6 +895,11 @@ namespace {
     return http::openaiError(503, message, "orchestrator_unavailable", {.type = "server_error"});
   }
 
+  rt::Response contextWindowExceededResponse() {
+    return http::openaiError(400, "The input exceeds the context window of the enabled orchestrator candidates.",
+                             "orchestrator_context_window_exceeded", {.param = std::optional<std::string>("input")});
+  }
+
   rt::Response coolingDownResponse(double retry_at_ms) {
     rt::Headers headers;
     const double seconds = std::max(1.0, std::ceil((retry_at_ms - rt::dateNow()) / 1000.0));
@@ -920,6 +925,11 @@ namespace {
     return rt::Response(rt::bodyInit(response.body()), {.status = response.status(), .statusText = response.statusText(), .headers = std::move(headers)});
   }
 
+  bool contextWindowError(double status, const json::object& error) {
+    return isContextWindowError(status, rt::getString(error, "code").value_or(""), rt::getString(error, "message").value_or("")) ||
+           isContextWindowError(status, rt::getString(error, "type").value_or(""));
+  }
+
   rt::Task<std::string> responseErrorCode(const rt::Response& response) {
     if (response.status() < 400) co_return std::string{};
     try {
@@ -927,7 +937,11 @@ namespace {
       const auto text = co_await clone.text();
       const auto payload = rt::jsonParse(text);
       if (const auto* error = rt::getObject(payload, "error")) {
-        if (const auto code = rt::getString(*error, "code")) co_return std::string(*code);
+        const auto code = rt::getString(*error, "code").value_or("");
+        if (contextWindowError(response.status(), *error)) {
+          co_return std::string("context_length_exceeded");
+        }
+        co_return std::string(code);
       }
     } catch (...) {
     }
@@ -961,6 +975,7 @@ namespace {
   struct Gated {
     bool committed = false;
     rt::Response response;
+    bool context_window = false;
   };
 
   rt::Task<Gated> gateStreamingHop(rt::Response response, rt::AbortSignal signal) {
@@ -984,7 +999,8 @@ namespace {
     if (!prepared->semantic && prepared->terminal && (prepared->terminal->type == "response.failed" || prepared->terminal->type == "error")) {
       try { co_await iterator.return_(); } catch (...) {}
       co_await rt::microtask();
-      co_return Gated{false, std::move(response)};
+      const auto* failure = rs::responsesFailurePayload(*prepared->terminal);
+      co_return Gated{false, std::move(response), failure && contextWindowError(400, *failure)};
     }
     co_return Gated{true, replayPreparedResponses(std::move(response), *prepared)};
   }
@@ -1032,10 +1048,12 @@ namespace {
     const auto disposition = attemptDisposition(response->status(), code, false);
     if (disposition != AttemptDisposition::delivered) {
       const bool principalDenied = candidate_value.provider == "claude_code" && response->status() == 403 && code == "claude_code_access_denied";
-      co_return Attempt{disposition, failureClassForStatus(response->status(), code), std::move(*response), !principalDenied};
+      const auto failure = failureClassForStatus(response->status(), code);
+      co_return Attempt{disposition, failure, std::move(*response), !principalDenied && failure != FailureClass::context_window};
     }
     auto gated = co_await gateStreamingHop(std::move(*response), req.signal());
     if (!gated.committed) {
+      if (gated.context_window) co_return Attempt{AttemptDisposition::retry, FailureClass::context_window, contextWindowExceededResponse(), false};
       co_return Attempt{AttemptDisposition::retry, FailureClass::stream, unavailableResponse("The orchestrator candidate ended its stream before producing output.")};
     }
     co_return Attempt{AttemptDisposition::delivered, FailureClass::upstream, std::move(gated.response)};
@@ -1099,6 +1117,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   std::optional<rt::Response> final_response;
   double earliest_retry_ms = 0;
   bool first_attempt = true;
+  bool context_window_rejected = false;
 
   for (const auto* candidate_value : plan) {
     if (req.signal().aborted()) break;
@@ -1124,7 +1143,10 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     auto record = strip ? withoutProviderState(rawRecord) : rawRecord;
     record = withCandidateEffort(std::move(record), effortForCandidate(*candidate_value, requested_effort));
     auto attempt = co_await attemptCandidate(options, req, *candidate_value, record, usageContext);
-    final_response = std::move(attempt.response);
+    // Keep unrelated availability errors authoritative if another candidate
+    // rejects the input size. Context rejections alone become an alias error.
+    if (attempt.failure_class == FailureClass::context_window) context_window_rejected = true;
+    else final_response = std::move(attempt.response);
 
     std::string token;
     if (attempt.disposition != AttemptDisposition::delivered) {
@@ -1159,6 +1181,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
 
   if (fallback_reason && usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->fallbackReason = fallback_reason;
   if (final_response) co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, "");
+  if (context_window_rejected) co_return decorate(contextWindowExceededResponse(), MODEL_ID, "", attempts, "");
   if (earliest_retry_ms > rt::dateNow()) co_return coolingDownResponse(earliest_retry_ms);
   co_return decorate(unavailableResponse(), MODEL_ID, "", attempts, "");
 }

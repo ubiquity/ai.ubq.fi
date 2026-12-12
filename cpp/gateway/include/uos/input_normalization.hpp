@@ -1,5 +1,6 @@
 #pragma once
 // Port of src/input-normalization.ts.
+#include "uos/provider/selection.hpp"
 #include "uos/rt/ordered.hpp"
 #include "uos/rt/prelude.hpp"
 #include "uos/types.hpp"
@@ -37,7 +38,7 @@ namespace uos::input_normalization {
   json::array withConfiguredDeepSeekWaterfallModels(const json::array& models, bool enabled);
   json::array withConfiguredDeepSeekWaterfallCapabilities(const json::array& data, bool enabled);
   json::array withConfiguredOrchestratorModels(const json::array& models, bool enabled);
-  json::array withConfiguredOrchestratorCapabilities(const json::array& data, bool enabled);
+  json::array withConfiguredOrchestratorCapabilities(const json::array& data, bool enabled, const std::optional<provider::selection::ProviderSelection>& selection = std::nullopt);
   inline constexpr std::string_view OPENROUTER_SERVED_MODEL_ID = "typesafe/jev-latest";
   json::array configuredOpenRouterModels();
   json::array configuredOpenRouterModelCapabilities();

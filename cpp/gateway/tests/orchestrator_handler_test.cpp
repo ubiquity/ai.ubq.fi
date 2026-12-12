@@ -1,9 +1,12 @@
 // Links the sources of tests/openrouter_serving_test.cpp.
+#include "uos/catalog/index.hpp"
 #include "uos/catalog/models.hpp"
+#include "uos/catalog/store.hpp"
 #include "uos/codex/account_routing.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
 #include "uos/kv.hpp"
+#include "uos/models/catalog.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/claude_code_access.hpp"
@@ -117,6 +120,8 @@ namespace {
     }
     static void reset() {
       orchestrator::resetPinsForTest();
+      uos::catalog::store::resetCodexCatalogMemoForTest();
+      uos::provider::gemini::setGeminiSubscriptionAvailabilityForTest(false);
       uos::codex::auth::resetCodexAuthCacheForTest();
       uos::codex::account_routing::resetCodexAccountRoutingForTest();
       uos::runtime_config::resetRuntimeConfigCacheForTest();
@@ -756,4 +761,165 @@ ASYNC_TEST("orchestrator handler: gemini_auth_rejected stays auth on a 429") {
     EXPECT(rt::getString(row, "generation").has_value());
   }
   EXPECT(saw_gemini);
+}
+
+ASYNC_TEST("orchestrator handler: Gemini context rejection falls through without cooling, ordinary 400 still cools") {
+  for (const bool context_error : {true, false}) {
+    Fixture fixture;
+    co_await fixture.seed({std::string(ASTRA), std::string(SOL), "gpt-6-luna"}, false, false, true);
+    FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+    const rt::GlobalFetchOverride fetch(upstream.fetch);
+    std::vector<std::string> dispatched;
+    orchestrator::OrchestratorOptions options;
+    options.dispatch = [context_error, &dispatched](rt::Request, const orchestrator::CandidateDefinition& candidate, std::string model,
+                                                   json::object, const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+      dispatched.push_back(model);
+      if (candidate.provider == "gemini") {
+        const auto message = context_error ? "The input token count (600000) exceeds the maximum number of tokens allowed (524288)." : "Invalid tool declaration";
+        co_return rt::Response::json(json::object{{"error", json::object{{"code", "gemini_upstream_error"}, {"message", message}}}}, {.status = 400});
+      }
+      co_return servedSse(model);
+    };
+    const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true}};
+    const auto response = co_await orchestrator::handleOrchestratorResponses(request("context-fallback", "medium"), body, nullptr, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(dispatched, (std::vector<std::string>{"gemini-4-neon", std::string(ASTRA)}));
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+              std::optional<std::string>(std::string("gemini-4-neon:") + (context_error ? "context_window," : "upstream,") + std::string(ASTRA) + ":served"));
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
+    (void)co_await response.text();
+    const auto cooldowns = co_await orchestrator::loadCooldowns();
+    if (context_error) EXPECT(cooldowns.empty());
+    else {
+      ASSERT_EQ(cooldowns.size(), std::size_t{1});
+      EXPECT_EQ(cooldowns.front().model, "gemini-4-neon");
+      EXPECT_EQ(cooldowns.front().failure_class, "upstream");
+    }
+  }
+}
+
+ASYNC_TEST("orchestrator handler: context rejection reaches a larger declared window") {
+  Fixture fixture;
+  co_await fixture.seed({}, false, true, true);
+  (void)co_await selection::storeProviderSelection(fixture.store, {"ubiquity", "claude_code", "gemini"});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  orchestrator::OrchestratorOptions options;
+  options.dispatch = [](rt::Request, const orchestrator::CandidateDefinition& candidate, std::string model, json::object,
+                        const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+    if (candidate.provider == "claude_code") {
+      co_return rt::Response::json(json::object{{"error", json::object{{"code", "claude_code_upstream_error"},
+                                                                    {"message", "prompt is too long: 250000 tokens > 200000 maximum"}}}}, {.status = 400});
+    }
+    co_return servedSse(model);
+  };
+  const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true}};
+  const auto response = co_await orchestrator::handleOrchestratorResponses(request("larger-window", "medium"), body, nullptr, options);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT(orchestrator::candidate("gemini-4-neon")->context_window > orchestrator::candidate("claude-fable-5-2")->context_window);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+            std::optional<std::string>("claude-fable-5-2:context_window,gemini-4-neon:served"));
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gemini-4-neon"));
+  (void)co_await response.text();
+  EXPECT((co_await orchestrator::loadCooldowns()).empty());
+}
+
+ASYNC_TEST("orchestrator handler: Gemini-only context rejection is a typed input error without cooldown or served candidate") {
+  for (const auto& error : std::vector<json::object>{
+         {{"stream_failure", true}, {"code", "context_length_exceeded"}, {"message", "input does not fit"}},
+         {{"code", "gemini_upstream_error"}, {"message", "The input token count (600000) exceeds the maximum number of tokens allowed (524288)."}},
+         {{"code", "context_length_exceeded"}, {"message", "input does not fit"}},
+         {{"type", "context_length_exceeded"}, {"message", "input does not fit"}}}) {
+    Fixture fixture;
+    co_await fixture.seed({}, false, false, true);
+    (void)co_await selection::storeProviderSelection(fixture.store, {"ubiquity", "gemini"});
+    const rt::GlobalFetchOverride fetch(rt::Fetch([](rt::RequestInfo, rt::RequestInit) {
+      return rt::Response("unexpected upstream request", {.status = 500});
+    }));
+    int calls = 0;
+    orchestrator::OrchestratorOptions options;
+    options.dispatch = [&error, &calls](rt::Request, const orchestrator::CandidateDefinition&, std::string, json::object,
+                                      const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+      ++calls;
+      if (rt::getBool(error, "stream_failure").value_or(false)) {
+        co_return rt::Response(event("response.failed", json::object{{"response", json::object{{"id", "resp_context"}, {"status", "failed"}, {"error", error}}}}),
+                               {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+      }
+      co_return rt::Response::json(json::object{{"error", error}}, {.status = 400});
+    };
+    const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}};
+    const auto response = co_await orchestrator::handleOrchestratorResponses(request("context-exhausted", "medium", false), body, nullptr, options);
+    EXPECT_EQ(calls, 1);
+    EXPECT_EQ(response.status(), 400);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>("gemini-4-neon:context_window"));
+    EXPECT(!response.headers().get("x-uos-orchestrator-served"));
+    EXPECT(!response.headers().get("retry-after"));
+    const auto payload = co_await response.json();
+    EXPECT_EQ(rt::getString(payload.at("error"), "code"), std::optional<std::string_view>("orchestrator_context_window_exceeded"));
+    EXPECT_EQ(rt::getString(payload.at("error"), "param"), std::optional<std::string_view>("input"));
+    EXPECT((co_await orchestrator::loadCooldowns()).empty());
+  }
+}
+
+ASYNC_TEST("orchestrator catalog: selection bounds exact-version, public, capabilities and admin snapshot windows") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, false, true);
+  const rt::env::ScopedOverride claude_environment{{{"CLAUDE_CODE_OAUTH_TOKEN", "orchestrator-catalog-fixture"}}};
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const auto generation = co_await uos::catalog::store::getAuthGeneration(*fixture.store);
+  const auto body = rt::jsonStringify(json::object{{"client_version", "0.170.0"},
+    {"models", json::array{json::object{{"slug", ASTRA}, {"context_window", 400000}, {"max_context_window", 400000}}}}});
+  const auto stored = co_await uos::catalog::store::storeCodexCatalog(*fixture.store,
+    {.clientVersion = "0.170.0", .authGeneration = generation, .body = body, .fetchedAtMs = rt::dateNow()});
+  ASSERT(stored);
+
+  struct Case {
+    std::vector<std::string> providers;
+    double window;
+    double compact;
+  };
+  const std::vector<Case> cases{
+    {{"ubiquity", "gemini"}, 524288, 471859},
+    {{"ubiquity", "codex"}, 400000, 360000},
+    {{"ubiquity", "claude_code"}, 200000, 180000},
+    {{"ubiquity", "gemini", "codex"}, 524288, 471859},
+    {{"ubiquity", "openlux"}, 0, 0},
+    {{"codex"}, 0, 0},
+  };
+  for (const auto& item : cases) {
+    (void)co_await selection::storeProviderSelection(fixture.store, item.providers);
+    const auto check = [&](const json::array& rows, bool codex) {
+      bool found = false;
+      for (const auto& row : rows) {
+        if (rt::getString(row, codex ? "slug" : "id") != std::optional<std::string_view>(orchestrator::MODEL_ID)) continue;
+        found = true;
+        EXPECT_EQ(rt::getNumber(row, codex ? "context_window" : "context_window_tokens"), std::optional<double>(item.window));
+        EXPECT_EQ(rt::getNumber(row, codex ? "max_context_window" : "max_context_window_tokens"), std::optional<double>(item.window));
+        EXPECT_EQ(rt::getNumber(row, codex ? "auto_compact_token_limit" : "auto_compact_token_limit_tokens"), std::optional<double>(item.compact));
+      }
+      EXPECT_EQ(found, item.window > 0);
+    };
+
+    const rt::Request catalog_request("https://ai.ubq.fi/v1/models?client_version=0.170.0");
+    const auto exact = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+    EXPECT_EQ(exact.status(), 200);
+    const auto exact_payload = co_await exact.json();
+    check(exact_payload.at("models").as_array(), true);
+
+    const auto public_catalog = co_await uos::models::catalog::handlePublicModelCatalog();
+    EXPECT_EQ(public_catalog.status(), 200);
+    const auto public_payload = co_await public_catalog.json();
+    check(public_payload.at("data").as_array(), false);
+
+    const auto capabilities = co_await uos::models::catalog::handleModelCapabilities();
+    EXPECT_EQ(capabilities.status(), 200);
+    const auto capabilities_payload = co_await capabilities.json();
+    check(capabilities_payload.at("data").as_array(), false);
+
+    const auto snapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+    const auto snapshot_payload = json::value_from(snapshot);
+    check(snapshot_payload.at("models").as_array(), false);
+  }
 }

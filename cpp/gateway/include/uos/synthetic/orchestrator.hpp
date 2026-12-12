@@ -183,13 +183,14 @@ namespace uos::synthetic::orchestrator {
     return result;
   }
 
-  enum class FailureClass { rate_limit, auth, model_not_found, upstream, translation, transport, stream, client };
+  enum class FailureClass { rate_limit, auth, model_not_found, context_window, upstream, translation, transport, stream, client };
 
   inline std::string failureClassName(FailureClass value) {
     switch (value) {
       case FailureClass::rate_limit: return "rate_limit";
       case FailureClass::auth: return "auth";
       case FailureClass::model_not_found: return "model_not_found";
+      case FailureClass::context_window: return "context_window";
       case FailureClass::upstream: return "upstream";
       case FailureClass::translation: return "translation";
       case FailureClass::transport: return "transport";
@@ -204,6 +205,19 @@ namespace uos::synthetic::orchestrator {
            errorCode == "gemini_invalid_messages" || errorCode == "gemini_empty_prompt";
   }
 
+  inline bool isContextWindowError(double status, std::string_view code, std::string_view message = {}) {
+    if (status != 400 && status != 413 && status != 422) return false;
+    if (code == "context_length_exceeded" || code == "context_window_exceeded" || code == "prompt_too_long" || code == "input_too_long") return true;
+    // Gemini and Claude can wrap context rejections in a generic provider code.
+    // Match context-specific diagnostics, not generic request/output size errors.
+    const auto text = rt::toLowerCase(message);
+    const auto has = [&](std::string_view value) { return text.find(value) != std::string::npos; };
+    return has("prompt is too long") || has("prompt too long") || has("maximum context length") || has("context length exceeded") ||
+           (has("context window") && (has("exceed") || has("too large") || has("too long"))) ||
+           (has("input token count") && has("exceed") && has("maximum")) ||
+           (has("input") && has("tokens") && has("too long for the model"));
+  }
+
   inline FailureClass failureClassForStatus(double status, std::string_view errorCode) {
     // The provider error code is authoritative when a provider maps a sign-in
     // or quota failure onto an HTTP status that would otherwise look generic.
@@ -214,6 +228,7 @@ namespace uos::synthetic::orchestrator {
         errorCode == "claude_code_cooling_down" || errorCode == "codex_quota_blocked" ||
         errorCode == "codex_capacity_unavailable") return FailureClass::rate_limit;
     if (status == 401 || status == 403) return FailureClass::auth;
+    if (isContextWindowError(status, errorCode)) return FailureClass::context_window;
     // A dispatch-time 404 is provider-scoped and not authoritative: the same
     // model id can be rejected by a fallback transport that does not serve it.
     // Only catalog prevalidation, which proves the provider catalog definitively
@@ -362,10 +377,12 @@ namespace uos::synthetic::orchestrator {
     std::string default_reasoning_level = std::string(DEFAULT_REASONING_LEVEL);
   };
 
-  inline CatalogContract catalogContract() {
+  inline CatalogContract catalogContract(const std::optional<provider::selection::ProviderSelection>& selection = std::nullopt) {
     CatalogContract result;
-    result.context_window = CANDIDATES.front().context_window;
-    for (const auto& value : CANDIDATES) result.context_window = std::min(result.context_window, value.context_window);
+    for (const auto& value : CANDIDATES) {
+      if (provider::selection::isProviderEnabled(value.provider, selection)) result.context_window = std::max(result.context_window, value.context_window);
+    }
+    result.context_window = std::min(1'000'000.0, result.context_window);
     for (const auto level : REASONING_LEVELS) result.reasoning_levels.emplace_back(level);
     return result;
   }

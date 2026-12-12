@@ -134,7 +134,7 @@ namespace {
     if (gemini) rows = models::withGeminiModels(std::move(rows));
     if (deepseek) rows = models::withDeepSeekOfficialModels(std::move(rows));
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
-    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows));
+    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows), selected);
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
@@ -163,7 +163,7 @@ namespace {
     const std::vector<provider::claude_code_models::ClaudeCodeModel> empty;
     auto configured = models::claudeCodeCodexModels(claude ? claude->models : empty);
     if (waterfall) configured = models::withDeepSeekWaterfallModel(std::move(configured));
-    if (orchestrator) configured = models::withOrchestratorModel(std::move(configured));
+    if (orchestrator) configured = models::withOrchestratorModel(std::move(configured), selected);
     if (gemini) configured = models::withGeminiModels(std::move(configured));
     auto append = [&](const json::array& more) { for (const auto& row : more) configured.push_back(row); };
     if (deepseek) append(models::deepSeekOfficialCodexModels());
@@ -176,7 +176,7 @@ namespace {
     for (const auto& model : paid) rows.push_back(models::meteredCodexModelRecord(model.as_object(), records.get(rt::getString(model, "id").value_or(""))));
     if (deepseek) rows = models::withDeepSeekOfficialModels(std::move(rows));
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
-    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows));
+    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows), selected);
     if (gemini) rows = models::withGeminiModels(std::move(rows));
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
