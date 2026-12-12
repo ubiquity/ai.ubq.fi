@@ -421,6 +421,42 @@ ASYNC_TEST("Responses proxy keeps first-event delivery, byte framing, and termin
   EXPECT_EQ(source.locked(), false);
 }
 
+ASYNC_TEST("Responses proxy completes EOF-flushed terminal frames before delivery") {
+  const std::string delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n";
+  const std::vector<std::string> terminals{
+    R"({"type":"response.completed","response":{"status":"completed"}})",
+    R"({"type":"response.failed","response":{"status":"failed","error":{"message":"stopped"}}})",
+    R"({"type":"response.incomplete","response":{"status":"incomplete"}})",
+    R"({"type":"error","error":{"message":"stopped"}})",
+    R"({"type":"error","code":null,"message":"stopped","param":null})",
+  };
+  for (const std::string& terminal : terminals) {
+    for (const std::string ending : {"", "\n", "\r", "\r\n"}) {
+      const std::string frame = "event: " + std::string(rt::getString(rt::jsonParse(terminal), "type").value()) + "\ndata: " + terminal + ending;
+      const double finalByte = static_cast<double>(delta.size() + frame.size() - 1);
+      const rt::ByteStream source = chunked(delta + frame, {1, static_cast<double>(delta.size() + 7), finalByte});
+      const rt::Response response(rt::BodyInit{proxyResponsesStream(source)});
+      const std::string output = co_await response.text();
+      EXPECT_EQ(output, delta + frame + "\n\n");
+    }
+  }
+}
+
+ASYNC_TEST("Responses proxy separates an EOF-flushed delta from its synthetic error") {
+  const std::string delta = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}";
+  const rt::ByteStream proxied = proxyResponsesStream(chunked(delta));
+  const auto reader = proxied.getReader();
+  const ReadResult first = co_await reader.read();
+  ASSERT(!first.done && first.value);
+  EXPECT_EQ(decode(*first.value), delta + "\n\n");
+  const ReadResult error = co_await reader.read();
+  ASSERT(!error.done && error.value);
+  EXPECT(decode(*error.value).starts_with("event: error\ndata: "));
+  EXPECT(decode(*error.value).ends_with("\n\n"));
+  const ReadResult done = co_await reader.read();
+  EXPECT(done.done);
+}
+
 ASYNC_TEST("Responses proxy emits an official error event after premature EOF") {
   const rt::ByteStream source = chunked("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n");
   const rt::ByteStream proxied = proxyResponsesStream(source);
