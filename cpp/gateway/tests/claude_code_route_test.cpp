@@ -99,7 +99,7 @@ namespace {
       const auto* body = init.body ? std::get_if<std::string>(&*init.body) : nullptr;
       captured.push_back({requestUrl(input), init.headers.value_or(rt::Headers()), rt::jsonParse(body ? *body : "{}").as_object()});
     }
-    rt::Task<std::optional<uos::openai_telemetry::RoutedResponsesUpstream>> call(json::object body, rt::Fetch fetcher = {}) {
+    rt::Task<std::optional<route::SubscriptionAttempt>> call(json::object body, rt::Fetch fetcher = {}) {
       if (!fetcher) fetcher = rt::Fetch([this](rt::RequestInfo input, rt::RequestInit init) { capture(input, init); return success(); });
       route::SubscriptionOptions options; options.model = rt::getString(body, "model").value_or(model);
       options.usageContext = &usage; options.env = env(); options.fetcher = fetcher;
@@ -126,13 +126,15 @@ namespace {
 
 ASYNC_TEST("an eligible owner request is served by the subscription with the documented headers and defaults") {
   Fixture fixture; auto request = body(); request["instructions"] = "be brief";
-  AWAIT(routed, fixture.call(request)); EXPECT(routed); EXPECT_EQ(routed->provider, "claude_code"); EXPECT(!routed->paidFallback); EXPECT(!routed->gatewayResponse);
+  AWAIT(attempt, fixture.call(request)); ASSERT(attempt); EXPECT(!attempt->mayContinueToPaid);
+  const auto& routed = attempt->routed;
+  EXPECT_EQ(routed.provider, "claude_code"); EXPECT(!routed.paidFallback); EXPECT(!routed.gatewayResponse);
   EXPECT_EQ(fixture.captured.size(), 1u); const auto& sent = fixture.captured.front();
   EXPECT_EQ(sent.url, "https://api.anthropic.com/v1/messages"); EXPECT_EQ(sent.headers.get("authorization"), std::optional<std::string>("Bearer test-token"));
   EXPECT_EQ(sent.headers.get("anthropic-version"), std::optional<std::string>("2023-06-01")); EXPECT_EQ(sent.headers.get("anthropic-beta"), std::optional<std::string>("oauth-2025-04-20")); EXPECT(!sent.headers.get("x-api-key"));
   EXPECT_EQ(systemText(sent.body).front(), "You are Claude Code, Anthropic's official CLI for Claude."); EXPECT_EQ(rt::getString(sent.body, "model"), std::optional<std::string>(model));
   EXPECT_EQ(rt::getNumber(sent.body, "max_tokens"), std::optional<double>(32000)); EXPECT_EQ(rt::getBool(sent.body, "stream"), std::optional<bool>(true));
-  AWAIT(delivered, routed->response.text()); EXPECT(delivered.find("response.completed") != std::string::npos);
+  AWAIT(delivered, routed.response.text()); EXPECT(delivered.find("response.completed") != std::string::npos);
 }
 ASYNC_TEST("a Codex TUI request omits enabled hosted web search and still serves namespaced tools with late developer context") {
   Fixture fixture;
@@ -141,29 +143,34 @@ ASYNC_TEST("a Codex TUI request omits enabled hosted web search and still serves
   const auto& sent = fixture.captured.front(); const auto expected = rt::jsonParse(R"([{"name":"clock_curr_time","input_schema":{"type":"object","properties":{},"additionalProperties":false}}])");
   EXPECT(rt::deepEqual(*rt::get(sent.body, "tools"), expected)); EXPECT(rt::jsonStringify(sent.body).find("web_search") == std::string::npos);
   const std::vector<std::string> systems{"You are Claude Code, Anthropic's official CLI for Claude.", "global instructions", "later hook reminder"}; EXPECT_EQ(systemText(sent.body), systems);
-  AWAIT(delivered, routed->response.text()); EXPECT(delivered.find("response.completed") != std::string::npos);
+  AWAIT(delivered, routed->routed.response.text()); EXPECT(delivered.find("response.completed") != std::string::npos);
 }
 ASYNC_TEST("an ineligible request never reaches the subscription transport") {
   Fixture fixture; fixture.configured = false; auto request = body();
-  AWAIT(noToken, fixture.call(request)); EXPECT(!noToken); fixture.configured = true; fixture.usage.keyId = "someone-else";
-  AWAIT(wrongPrincipal, fixture.call(request)); EXPECT(!wrongPrincipal); fixture.usage.keyId = "owner-key"; request["model"] = "gpt-5.6-sol";
+  AWAIT(noToken, fixture.call(request)); ASSERT(noToken); EXPECT_EQ(noToken->routed.response.status(), 403);
+  fixture.configured = true; fixture.usage.keyId = "someone-else";
+  AWAIT(wrongPrincipal, fixture.call(request)); ASSERT(wrongPrincipal); EXPECT_EQ(wrongPrincipal->routed.response.status(), 403);
+  fixture.usage.keyId = "owner-key"; request["model"] = "gpt-5.6-sol";
   AWAIT(nonClaude, fixture.call(request)); EXPECT(!nonClaude); EXPECT(fixture.captured.empty());
 }
-ASYNC_TEST("a durable subscription rejection falls through and blocks the tier until the reset margin") {
+ASYNC_TEST("a durable subscription rejection retains its response and permits paid continuation until reset") {
   Fixture fixture; const auto nowSeconds = rt::Math::trunc(rt::dateNow() / 1000);
   const rt::Fetch rejected([nowSeconds](rt::RequestInfo, rt::RequestInit) {
     return rt::Response::json(json::object{{"type", "error"}, {"error", json::object{{"type", "rate_limit_error"}, {"message", "limit reached"}}}},
       {.status = 429, .headers = rt::Headers{{"anthropic-ratelimit-unified-5h-status", "limited"}, {"anthropic-ratelimit-unified-5h-utilization", "1"}, {"anthropic-ratelimit-unified-5h-reset", rt::numberToString(nowSeconds + 3600)}}});
   });
-  auto request = body(); AWAIT(first, fixture.call(request, rejected)); EXPECT(!first);
+  auto request = body(); AWAIT(first, fixture.call(request, rejected)); ASSERT(first); EXPECT(first->mayContinueToPaid);
+  EXPECT_EQ(first->routed.response.status(), 429); EXPECT(first->routed.response.headers().get("Retry-After"));
   AWAIT(account, accounts::resolveClaudeCodeAccount(fixture.store)); EXPECT(account); AWAIT(state, quota::loadClaudeCodeQuotaState(fixture.store, account));
   EXPECT(state); EXPECT_EQ(state->block_window, std::optional<std::string>("5h")); EXPECT(state->blocked_until_ms && *state->blocked_until_ms > rt::dateNow() + 3600000);
-  AWAIT(second, fixture.call(request)); EXPECT(!second); EXPECT(fixture.captured.empty());
+  AWAIT(second, fixture.call(request)); ASSERT(second); EXPECT(second->mayContinueToPaid);
+  EXPECT_EQ(second->routed.response.status(), 429); EXPECT(second->routed.response.headers().get("Retry-After"));
+  EXPECT(fixture.captured.empty());
 }
 ASYNC_TEST("a local lossless-build refusal cannot authorize paid continuation or an upstream health event") {
   Fixture fixture; auto request = body(); request["previous_response_id"] = "resp_123";
-  AWAIT(rejected, fixture.call(request)); EXPECT(rejected); EXPECT_EQ(rejected->response.status(), 400);
-  AWAIT(payload, rejected->response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string>("claude_code_request_invalid"));
+  AWAIT(rejected, fixture.call(request)); ASSERT(rejected); EXPECT(!rejected->mayContinueToPaid); EXPECT_EQ(rejected->routed.response.status(), 400);
+  AWAIT(payload, rejected->routed.response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string>("claude_code_request_invalid"));
   EXPECT(fixture.captured.empty());
   for (const auto& row : fixture.store->database()->rows()) for (const auto& part : row.key)
     if (const auto* text = std::get_if<std::string>(&part.value)) EXPECT(*text != "provider_health");
@@ -171,8 +178,8 @@ ASYNC_TEST("a local lossless-build refusal cannot authorize paid continuation or
 ASYNC_TEST("a transient rate limit retains its original failure without authorizing paid continuation") {
   Fixture fixture; const json::value expected = json::object{{"type", "error"}, {"error", json::object{{"type", "rate_limit_error"}}}};
   const rt::Fetch transient([expected](rt::RequestInfo, rt::RequestInit) { return rt::Response::json(expected, {.status = 429, .headers = rt::Headers{{"retry-after", "30"}}}); });
-  auto request = body(); AWAIT(rejected, fixture.call(request, transient)); EXPECT(rejected); EXPECT_EQ(rejected->response.status(), 429);
-  AWAIT(payload, rejected->response.json()); EXPECT(rt::deepEqual(payload, expected));
+  auto request = body(); AWAIT(rejected, fixture.call(request, transient)); ASSERT(rejected); EXPECT(!rejected->mayContinueToPaid); EXPECT_EQ(rejected->routed.response.status(), 429);
+  AWAIT(payload, rejected->routed.response.json()); EXPECT(rt::deepEqual(payload, expected));
   AWAIT(account, accounts::resolveClaudeCodeAccount(fixture.store)); EXPECT(account); AWAIT(state, quota::loadClaudeCodeQuotaState(fixture.store, account));
   EXPECT(state); EXPECT(!state->blocked_until_ms); EXPECT(state->cooldown_until_ms && *state->cooldown_until_ms > rt::dateNow());
 }
@@ -211,11 +218,11 @@ ASYNC_TEST("a billing rejection becomes an operator-visible configuration state 
     fixture.capture(input, init); return rt::Response::json(json::object{{"type", "error"}, {"error", json::object{{"type", "invalid_request_error"},
       {"message", "Your credit balance is too low to access the Anthropic API. Please go to Plans & Billing to upgrade or purchase credits."}}}}, {.status = 400});
   });
-  auto request = body(); AWAIT(rejected, fixture.call(request, billing)); EXPECT(rejected); EXPECT_EQ(rejected->response.status(), 400);
+  auto request = body(); AWAIT(rejected, fixture.call(request, billing)); ASSERT(rejected); EXPECT_EQ(rejected->routed.response.status(), 400);
   AWAIT(account, accounts::resolveClaudeCodeAccount(fixture.store)); EXPECT(account); AWAIT(state, quota::loadClaudeCodeQuotaState(fixture.store, account));
   EXPECT(state && state->last_error && state->last_error->message); EXPECT_EQ(state->last_error->kind, "billing_blocked");
   EXPECT(state->last_error->message->find("credit balance") != std::string::npos); EXPECT(!state->blocked_until_ms); EXPECT(state->cooldown_until_ms && *state->cooldown_until_ms > rt::dateNow());
-  const auto calls = fixture.captured.size(); AWAIT(second, fixture.call(request, billing)); EXPECT(second); EXPECT_EQ(second->response.status(), 400); EXPECT_EQ(fixture.captured.size(), calls);
+  const auto calls = fixture.captured.size(); AWAIT(second, fixture.call(request, billing)); ASSERT(second); EXPECT_EQ(second->routed.response.status(), 400); EXPECT_EQ(fixture.captured.size(), calls);
   AWAIT(cleared, quota::clearClaudeCodeQuotaGuards(fixture.store, account)); (void)cleared;
-  AWAIT(afterClear, fixture.call(request, billing)); EXPECT(afterClear); EXPECT_EQ(afterClear->response.status(), 400); EXPECT_EQ(fixture.captured.size(), calls + 1);
+  AWAIT(afterClear, fixture.call(request, billing)); ASSERT(afterClear); EXPECT_EQ(afterClear->routed.response.status(), 400); EXPECT_EQ(fixture.captured.size(), calls + 1);
 }

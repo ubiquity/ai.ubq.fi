@@ -138,7 +138,7 @@ namespace {
       uos::paid_fallback::claude_code_route::SubscriptionOptions options; options.model = model; options.env = env(); options.usageContext = &context;
       options.fetcher = rt::Fetch([origin](rt::RequestInfo input, rt::RequestInit init) { EXPECT_EQ(urlOf(input), "https://api.anthropic.com/v1/messages"); return rt::fetch(origin, std::move(init)); });
       auto inferring = uos::paid_fallback::claude_code_route::attemptClaudeCodeSubscription(body, options); const auto routed = co_await std::move(inferring); EXPECT(routed);
-      auto reading = routed->response.text(); const auto delivered = co_await std::move(reading); (void)delivered; co_return routed->response.status();
+      auto reading = routed->routed.response.text(); const auto delivered = co_await std::move(reading); (void)delivered; co_return routed->routed.response.status();
     }
     rt::Task<uos::provider::capacity_contract::ProviderCapacityClaudeSource> view(std::optional<double> now = std::nullopt) { return capacity::claudeCapacitySource(store, now.value_or(rt::dateNow()), env()); }
     rt::Task<void> reopen() {

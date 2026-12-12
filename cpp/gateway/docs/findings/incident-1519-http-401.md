@@ -75,3 +75,12 @@ policy change is justified by this duplicate report. Further diagnosis requires
 sanitized adapter/upstream error evidence bound to the failing request and
 revision; credential recovery requires separately authorized authenticated
 inference on `/v1/responses` with the same account/credential association.
+
+## Credential-remediation reminder
+
+Before any future credential change, follow the repository's
+[credential policy](../../../../AGENTS.md#credentials-and-service-ownership).
+Confirm the exact account identity and ownership, access-token expiry, and which
+clients or sessions share the credentials, without printing secrets. Treat OAuth
+refresh or credential upload as a mutation and preserve unrelated accounts,
+synchronized auth files, and API keys.

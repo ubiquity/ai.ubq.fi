@@ -177,7 +177,7 @@ namespace {
       accounts::AccountUpdate update; update.createNew = true; update.activate = activate; update.credential = first.credential; update.credential->secret = "fixture-second";
       return accounts::updateClaudeCodeAccount(store, update);
     }
-    rt::Task<std::optional<uos::openai_telemetry::RoutedResponsesUpstream>> call(rt::Fetch fetcher, std::string model = routeModel) {
+    rt::Task<std::optional<route::SubscriptionAttempt>> call(rt::Fetch fetcher, std::string model = routeModel) {
       json::object body{{"model", model}, {"input", "fixture only"}, {"stream", false}};
       route::SubscriptionOptions options; options.model = model; options.env = accountEnv(true); options.usageContext = &usage; options.fetcher = fetcher;
       return route::attemptClaudeCodeSubscription(std::move(body), options);
@@ -363,32 +363,34 @@ ASYNC_TEST("authoritative exhaustion switches the global active once and shares 
   AccountFixture f; AWAIT(first, f.binding()); EXPECT(first); AWAIT(second, f.second(*first)); std::vector<std::string> seen; int claims = 0, starts = 0;
   f.usage.beforeProviderDispatch = [&](std::string) { ++claims; uos::api_key_policy::ApiKeyProviderDispatch dispatch; dispatch.markTransportStarted = [&] { ++starts; }; dispatch.cancelBeforeTransport = [] { return rt::fulfilledTask(); }; return rt::fulfilledTask(std::optional(dispatch)); };
   const rt::Fetch fetcher([&](rt::RequestInfo, rt::RequestInit init) { const auto bearer = init.headers->get("authorization").value_or("missing"); seen.push_back(bearer); return bearer == "Bearer " + first->credential.secret ? accountExhausted() : accountSuccess(); });
-  AWAIT(result, f.call(fetcher)); EXPECT(result); EXPECT_EQ(result->response.status(), 200); EXPECT_EQ(claims, 1); EXPECT_EQ(starts, 1); EXPECT_EQ(seen.size(), 2u);
+  AWAIT(result, f.call(fetcher)); ASSERT(result); EXPECT_EQ(result->routed.response.status(), 200); EXPECT_EQ(claims, 1); EXPECT_EQ(starts, 1); EXPECT_EQ(seen.size(), 2u);
   AWAIT(active, f.binding()); EXPECT(active); EXPECT_EQ(active->account_id, second.account_id); AWAIT(store, accounts::loadClaudeCodeAccountStore(f.store)); EXPECT_EQ(store.active_reason, "authoritative_unavailability");
   credentials::resetClaudeCodeCredentialCacheForTest(); AWAIT(reloaded, f.binding()); EXPECT(reloaded); EXPECT_EQ(reloaded->account_id, second.account_id);
 }
 ASYNC_TEST("only fresh strong proof for every selected account permits paid continuation") {
   AccountFixture f; AWAIT(first, f.binding()); EXPECT(first); AWAIT(second, f.second(*first)); (void)second; int calls = 0;
-  const rt::Fetch exhausted([&](rt::RequestInfo, rt::RequestInit) { ++calls; return accountExhausted(); }); AWAIT(result, f.call(exhausted)); EXPECT(!result); EXPECT_EQ(calls, 2);
-  const rt::Fetch success([&](rt::RequestInfo, rt::RequestInit) { ++calls; return accountSuccess(); }); AWAIT(repeated, f.call(success)); EXPECT(!repeated); EXPECT_EQ(calls, 2);
+  const rt::Fetch exhausted([&](rt::RequestInfo, rt::RequestInit) { ++calls; return accountExhausted(); }); AWAIT(result, f.call(exhausted)); ASSERT(result);
+  EXPECT(result->mayContinueToPaid); EXPECT_EQ(result->routed.response.status(), 429); EXPECT_EQ(calls, 2);
+  const rt::Fetch success([&](rt::RequestInfo, rt::RequestInit) { ++calls; return accountSuccess(); }); AWAIT(repeated, f.call(success)); ASSERT(repeated);
+  EXPECT(repeated->mayContinueToPaid); EXPECT_EQ(repeated->routed.response.status(), 429); EXPECT_EQ(calls, 2);
 }
 ASYNC_TEST("an exhausted plus transient pool retains the original failure and never claims exhaustion") {
   AccountFixture f; AWAIT(first, f.binding()); EXPECT(first); AWAIT(second, f.second(*first));
   const rt::Fetch fetcher([&](rt::RequestInfo, rt::RequestInit init) { return init.headers->get("authorization") == "Bearer " + first->credential.secret ? accountExhausted()
     : rt::Response::json(json::object{{"type", "error"}, {"error", json::object{{"type", "overloaded_error"}, {"message", "fixture transient, not capacity"}}}}, {.status = 503}); });
-  AWAIT(result, f.call(fetcher)); EXPECT(result); EXPECT_EQ(result->response.status(), 503); AWAIT(payload, result->response.json());
+  AWAIT(result, f.call(fetcher)); ASSERT(result); EXPECT(!result->mayContinueToPaid); EXPECT_EQ(result->routed.response.status(), 503); AWAIT(payload, result->routed.response.json());
   const json::value expected = json::object{{"error", json::object{{"type", "overloaded_error"}, {"message", "fixture transient, not capacity"}, {"code", "overloaded_error"}}}}; EXPECT(rt::deepEqual(payload, expected));
   AWAIT(active, f.binding()); EXPECT(active); EXPECT_EQ(active->account_id, second.account_id); AWAIT(state, quota::loadClaudeCodeQuotaState(f.store, second)); EXPECT(!quota::claudeCodePoolProofForModel(state, second, routeModel));
 }
 ASYNC_TEST("unknown/transient active state cannot switch to an otherwise available second account") {
   AccountFixture f; AWAIT(first, f.binding()); EXPECT(first); AWAIT(second, f.second(*first)); (void)second; int calls = 0;
   const rt::Fetch busy([&](rt::RequestInfo, rt::RequestInit) { ++calls; return rt::Response::json(json::object{{"error", json::object{{"type", "overloaded_error"}, {"message", "fixture busy"}}}}, {.status = 503}); });
-  AWAIT(result, f.call(busy)); EXPECT(result); EXPECT_EQ(result->response.status(), 503); EXPECT_EQ(calls, 1); AWAIT(active, f.binding()); EXPECT(active); EXPECT_EQ(active->account_id, first->account_id);
+  AWAIT(result, f.call(busy)); ASSERT(result); EXPECT(!result->mayContinueToPaid); EXPECT_EQ(result->routed.response.status(), 503); EXPECT_EQ(calls, 1); AWAIT(active, f.binding()); EXPECT(active); EXPECT_EQ(active->account_id, first->account_id);
 }
 ASYNC_TEST("a transport failure never switches active or authorizes paid continuation") {
   AccountFixture f; AWAIT(first, f.binding()); EXPECT(first); AWAIT(second, f.second(*first)); (void)second;
   const rt::Fetch failed([](rt::RequestInfo, rt::RequestInit) -> rt::Response { throw rt::TypeError("fixture disconnected"); });
-  AWAIT(result, f.call(failed)); EXPECT(result); EXPECT_EQ(result->response.status(), 502); AWAIT(payload, result->response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string_view>("claude_code_upstream_unreachable"));
+  AWAIT(result, f.call(failed)); ASSERT(result); EXPECT(!result->mayContinueToPaid); EXPECT_EQ(result->routed.response.status(), 502); AWAIT(payload, result->routed.response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string_view>("claude_code_upstream_unreachable"));
   AWAIT(active, f.binding()); EXPECT(active); EXPECT_EQ(active->account_id, first->account_id);
 }
 ASYNC_TEST("quota proof is exact-model and expires at its recorded reset boundary") {
@@ -398,7 +400,7 @@ ASYNC_TEST("quota proof is exact-model and expires at its recorded reset boundar
   const auto proof = quota::claudeCodePoolProofForModel(state, *first, routeModel, now); EXPECT(proof); EXPECT_EQ(proof->observed_at_ms, now);
   EXPECT(!quota::claudeCodePoolProofForModel(state, *first, routeModel, now - 1)); EXPECT(!quota::claudeCodePoolProofForModel(state, *first, "claude-different", now));
   EXPECT_EQ(quota::claudeCodePoolProofForModel(state, *first, routeModel, proof->expires_at_ms - 1), proof); EXPECT(!quota::claudeCodePoolProofForModel(state, *first, routeModel, proof->expires_at_ms));
-  const rt::Fetch fetcher([](rt::RequestInfo, rt::RequestInit) { return accountSuccess("claude-different"); }); AWAIT(result, f.call(fetcher, "claude-different")); EXPECT(result); EXPECT_EQ(result->response.status(), 200);
+  const rt::Fetch fetcher([](rt::RequestInfo, rt::RequestInit) { return accountSuccess("claude-different"); }); AWAIT(result, f.call(fetcher, "claude-different")); ASSERT(result); EXPECT_EQ(result->routed.response.status(), 200);
   AWAIT(active, f.binding()); EXPECT(active); EXPECT_EQ(active->account_id, first->account_id);
 }
 ASYNC_TEST("success invalidates current exact-model/credential proof but not a newer rejection") {
@@ -410,7 +412,8 @@ ASYNC_TEST("success invalidates current exact-model/credential proof but not a n
 }
 ASYNC_TEST("stored principal deny remains authoritative across an otherwise successful configured pool") {
   AccountFixture f; AWAIT(account, f.binding()); EXPECT(account); const std::vector<std::string> deny; AWAIT(stored, access::storeClaudeCodeAccessPolicy(*f.store, deny)); (void)stored; int calls = 0;
-  const rt::Fetch fetcher([&](rt::RequestInfo, rt::RequestInit) { ++calls; return accountSuccess(); }); AWAIT(result, f.call(fetcher)); EXPECT(!result); EXPECT_EQ(calls, 0);
+  const rt::Fetch fetcher([&](rt::RequestInfo, rt::RequestInit) { ++calls; return accountSuccess(); }); AWAIT(result, f.call(fetcher)); ASSERT(result);
+  EXPECT_EQ(result->routed.response.status(), 403); EXPECT_EQ(calls, 0);
   AWAIT(policy, access::loadClaudeCodeAccessPolicy(f.store, accountEnv(true))); EXPECT(policy.allowed_key_ids.empty());
 }
 ASYNC_TEST("principal revocation during admission cancels before transport and cannot become provider exhaustion") {
@@ -421,8 +424,9 @@ ASYNC_TEST("principal revocation during admission cancels before transport and c
       uos::api_key_policy::ApiKeyProviderDispatch dispatch; dispatch.markTransportStarted = [transports] { ++*transports; }; dispatch.cancelBeforeTransport = [cancellations] { ++*cancellations; return rt::fulfilledTask(); }; co_return dispatch;
     });
   };
-  const rt::Fetch fetcher([transports](rt::RequestInfo, rt::RequestInit) { ++*transports; return accountSuccess(); }); AWAIT(result, f.call(fetcher)); EXPECT(result); EXPECT_EQ(result->response.status(), 403);
-  AWAIT(payload, result->response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string_view>("claude_code_request_invalid")); EXPECT_EQ(*transports, 0); EXPECT_EQ(*cancellations, 1);
+  const rt::Fetch fetcher([transports](rt::RequestInfo, rt::RequestInit) { ++*transports; return accountSuccess(); }); AWAIT(result, f.call(fetcher)); ASSERT(result);
+  EXPECT(!result->mayContinueToPaid); EXPECT_EQ(result->routed.response.status(), 403);
+  AWAIT(payload, result->routed.response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string_view>("claude_code_access_denied")); EXPECT_EQ(*transports, 0); EXPECT_EQ(*cancellations, 1);
   AWAIT(state, quota::loadClaudeCodeQuotaState(f.store, account)); EXPECT(!quota::claudeCodePoolProofForModel(state, *account, routeModel)); AWAIT(health, providerHealth::getClaudeCodeProviderHealth(rt::dateNow, account)); EXPECT_EQ(health.state, "unknown");
 }
 ASYNC_TEST("native reasoning replay cannot cross account credential/workspace cohorts") {
@@ -433,9 +437,9 @@ ASYNC_TEST("native reasoning replay cannot cross account credential/workspace co
   json::array input{json::object{{"role", "user"}, {"content", "fixture first"}}, output.front(), json::object{{"role", "user"}, {"content", "fixture next"}}};
   json::object body{{"model", routeModel}, {"stream", false}, {"input", input}}; int transports = 0;
   route::SubscriptionOptions options; options.model = routeModel; options.env = accountEnv(true); options.usageContext = &f.usage; options.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++transports; return accountSuccess(); });
-  AWAIT(same, route::attemptClaudeCodeSubscription(body, options)); EXPECT(same); EXPECT_EQ(same->response.status(), 200); EXPECT_EQ(transports, 1);
+  AWAIT(same, route::attemptClaudeCodeSubscription(body, options)); ASSERT(same); EXPECT_EQ(same->routed.response.status(), 200); EXPECT_EQ(transports, 1);
   accounts::AccountUpdate update; update.credential = account->credential; update.credential->secret = "fixture-replay-replacement"; AWAIT(replaced, accounts::updateClaudeCodeAccount(f.store, update)); (void)replaced;
-  AWAIT(changed, route::attemptClaudeCodeSubscription(body, options)); EXPECT(changed); EXPECT_EQ(changed->response.status(), 400); AWAIT(payload, changed->response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string_view>("claude_code_request_invalid")); EXPECT_EQ(transports, 1);
+  AWAIT(changed, route::attemptClaudeCodeSubscription(body, options)); ASSERT(changed); EXPECT_EQ(changed->routed.response.status(), 400); AWAIT(payload, changed->routed.response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string_view>("claude_code_request_invalid")); EXPECT_EQ(transports, 1);
 }
 ASYNC_TEST("account discovery reads only the state needed for pristine, configured and tombstoned rosters") {
   AccountFixture f; const auto counting = std::make_shared<uos::tests::helpers::counting_kv::CountingKv>();
