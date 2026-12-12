@@ -464,6 +464,10 @@ ASYNC_TEST("orchestrator handler: a post-commit stream failure is not retried") 
 
 TEST("orchestrator catalog: tool and reasoning contract stays conservative") {
   const auto row = uos::catalog::models::buildOrchestratorCodexRecord();
+  EXPECT_EQ(rt::getNumber(row, "context_window"), std::optional<double>(1'000'000));
+  EXPECT_EQ(rt::getNumber(row, "max_context_window"), std::optional<double>(1'000'000));
+  EXPECT_EQ(rt::getNumber(row, "auto_compact_token_limit"), std::optional<double>(900'000));
+  EXPECT_EQ(rt::getNumber(row, "effective_context_window_percent"), std::optional<double>(100));
   EXPECT_EQ(rt::getString(row, "shell_type"), std::optional<std::string_view>("shell_command"));
   EXPECT(rt::get(row, "apply_patch_tool_type") && rt::get(row, "apply_patch_tool_type")->is_null());
   EXPECT_EQ(rt::getString(row, "web_search_tool_type"), std::optional<std::string_view>("text"));
