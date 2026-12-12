@@ -136,11 +136,24 @@ The helper holds the supplied `flock` lock, requires an initially healthy servic
 creates a new `launch.<release>.json` beside the current launch using exclusive
 creation and mode `0600` regardless of umask, preserves the service file owner,
 and verifies the installed file before restart. It atomically selects the sealed
-launcher and versioned launch through the drop-in, reloads systemd, restarts and
+launcher and versioned launch through the drop-in and reloads systemd. Before
+**every** restart (including rollback), it requires
+`systemctl show --property=TimeoutStopUSec --value "$service"` to return exactly
+`15s`. This checks the live manager, not just the packaged `TimeoutStopSec=15`:
+a transient `/run/systemd/system/<service>.d/*.conf` can override that unit.
+A missing, unreadable or different effective value fails closed. A refusal before
+the first restart restores the selection without restarting or replacing the
+running main PID. The helper never removes unrelated drop-ins; the owner must
+investigate and correct them separately. Do not raise the timeout to hide a slow
+drain: 15 seconds is the deliberate mobile-retry compatibility bound, below the
+client's roughly 30-second pending-steer tolerance.
+
+After this guard, the helper restarts and
 waits up to 45 seconds for both `is-active` and HTTP 200 `/health` with
 `status: available`, the exact Git SHA and `vps-<full-sha>` in body and headers.
-On failure it restores/removes only that drop-in, reloads, clears the unit's
-failed/start-limit state, restarts and checks the
+On failure it restores/removes only that drop-in and reloads. If a restart was
+attempted, it rechecks the stop-timeout guard, clears the unit's failed/start-limit
+state and restarts; otherwise it leaves the running process alone. It checks the
 previous identity within a fresh deadline. It exits unsuccessfully even after a
 healthy rollback, and alerts on failure (including an unhealthy rollback).
 Failed candidate launch files remain private for inspection; a release ID cannot
