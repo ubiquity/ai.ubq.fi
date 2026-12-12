@@ -221,3 +221,34 @@ attempt stopped before compilation or execution because the required SQLite
 3.54.0 prefix is absent. No dependencies were installed or isolation bypassed.
 This follow-up is documentation-only; C++ formatting, lint and type checks do not
 apply. No production, credential or provider-policy mutation was attempted.
+
+## Duplicate #1605
+
+Reverified offline on December 12, 2026, at supplied base
+`7b637c5e3e84cf649a759499bcab31770a618e04`. Issue #1605 repeats the incident
+ID, fingerprint, failing revision, count of two and null evidence references
+above. The unconstrained fingerprint lookup returns exactly one classification:
+the HTTP 400 classification above. Independent SHA-256 and UTC conversions
+confirm observations on September 20, 2026, from 06:09:32.661 to 06:09:48.117 UTC,
+not a new December 12 failure.
+
+Corrective commit `16a2b39ddaa42c0011ba1b55a246e34c8bbab95e` is an ancestor of
+this base. Inspection confirms the historical HTTP-failure handler recorded
+`response.failed` without observing an SSE terminal; the current native handler
+records `http.error` while retaining failed accounting settlement. The existing
+HTTP-400 and genuine-failed-SSE regressions remain present and registered.
+
+Disposition: duplicate historical report, not evidence of a post-fix recurrence.
+No additional runtime change is justified. The original upstream refusal and
+verification of the deployed release or live recovery still require the
+identity-verified private evidence described above. No production request,
+credential mutation, deployment or provider/model-policy change was attempted.
+
+Validation: fingerprint lookup, independent hash/timestamp checks, all 19
+fingerprint diagnostic tests, corrective-commit ancestry, the full
+`python3 -B cpp/gateway/tools/links.py --check` registration gate, relative-link
+checks and `git diff --check` passed. The credential-free, empty-home, fresh-temp
+`bash cpp/gateway/tools/ci-build.sh --config debug openai_compat_part11` attempt
+stopped before compilation or execution because the required SQLite 3.54.0
+prefix is absent. No dependencies were installed or confinement bypassed.
+Only this finding changed; C++ formatting, lint and type checks do not apply.
