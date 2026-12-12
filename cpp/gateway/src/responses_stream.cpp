@@ -254,6 +254,10 @@ namespace uos::responses_stream {
         if (!framer.hasPending()) return std::nullopt;
         std::optional<ResponsesStreamEvent> parsed = parseEventBlock(framer.flush());
         if (!parsed) return std::nullopt;
+        // Preserve EOF-tolerant upstream parsing, but never forward an unfinished
+        // SSE block: clients need a blank line to dispatch it, including before
+        // a synthesized error when the trailing event is not terminal.
+        parsed->raw += parsed->raw.ends_with('\n') ? "\n" : "\n\n";
         markParsedEvent(*parsed);
         return parsed;
       }
