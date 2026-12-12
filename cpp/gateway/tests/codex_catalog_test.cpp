@@ -311,6 +311,46 @@ ASYNC_TEST("codex catalog: configured Gemini Neon tiers are available to exact-v
   EXPECT_EQ(rt::getString(*neon, "default_reasoning_level"), "medium");
   EXPECT_EQ(rt::getNumber(*neon, "context_window"), 524288);
 }
+ASYNC_TEST("codex catalog: explicit whitelist projects newer Codex rows into an older exact catalog") {
+  CatalogFixture fixture; const double now = rt::dateNow();
+  const json::object snapshot{{"source", "chatgpt_codex"}, {"client_version", "0.178.0"}, {"updated_at_ms", now}, {"models", json::array{
+    json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}, {"context_window", 1050000}, {"max_context_window", 1050000}, {"auto_compact_token_limit", 945000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max", "ultra"}}},
+    json::object{{"slug", "gpt-6.3-astra"}, {"display_name", "GPT-6.3-Astra"}, {"context_window", 1050000}, {"max_context_window", 1050000}, {"auto_compact_token_limit", 945000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}}, {"minimal_client_version", "0.177.0"}}
+  }}};
+  fixture.seedSnapshot(snapshot, "gpt-6.2-sol", "medium");
+  fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY, json::object{{"model_ids", json::array{"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-astra"}}, {"updated_at_ms", now}});
+  const std::string version = "0.172.0";
+  const std::string upstream = rt::jsonStringify(json::object{{"models", json::array{json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}}}}});
+  rt::GlobalFetchOverride fetch(rt::Fetch([upstream](rt::RequestInfo, rt::RequestInit) { return catalogResponse(upstream); }));
+  AWAIT(response, catalog(version)); EXPECT_EQ(response.status(), 200);
+  AWAIT(payload, response.json()); const auto* rows = rt::getArray(payload, "models"); ASSERT(rows); EXPECT_EQ(rows->size(), 2u);
+  const auto* base = findModel(payload, "gpt-6.2-sol"); ASSERT(base);
+  const auto* astra = findModel(payload, "gpt-6.3-astra"); ASSERT(astra);
+  EXPECT_EQ(rt::getString(*astra, "display_name"), "GPT-6.3-Astra");
+  EXPECT(!rt::get(*astra, "minimal_client_version"));
+  EXPECT_EQ(rt::getNumber(*astra, "context_window"), 1050000);
+  EXPECT_EQ(rt::getNumber(*astra, "max_context_window"), 1050000);
+  EXPECT_EQ(rt::getNumber(*astra, "auto_compact_token_limit"), 945000);
+  std::size_t astraCount = 0; for (const auto& slug : fieldValues(*rows, "slug")) if (rt::getString(slug) == "gpt-6.3-astra") ++astraCount;
+  EXPECT_EQ(astraCount, 1u);
+}
+
+ASYNC_TEST("codex catalog: newer normalized Codex rows stay out of an older exact catalog without a whitelist") {
+  CatalogFixture fixture; const double now = rt::dateNow();
+  const json::object snapshot{{"source", "chatgpt_codex"}, {"client_version", "0.178.0"}, {"updated_at_ms", now}, {"models", json::array{
+    json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}},
+    json::object{{"slug", "gpt-6.3-astra"}, {"display_name", "GPT-6.3-Astra"}, {"minimal_client_version", "0.177.0"}}
+  }}};
+  fixture.seedSnapshot(snapshot, "gpt-6.2-sol", "medium");
+  const std::string version = "0.172.0";
+  const std::string upstream = rt::jsonStringify(json::object{{"models", json::array{json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}}}}});
+  rt::GlobalFetchOverride fetch(rt::Fetch([upstream](rt::RequestInfo, rt::RequestInit) { return catalogResponse(upstream); }));
+  AWAIT(response, catalog(version)); EXPECT_EQ(response.status(), 200);
+  AWAIT(payload, response.json()); const auto* rows = rt::getArray(payload, "models"); ASSERT(rows);
+  EXPECT(findModel(payload, "gpt-6.2-sol"));
+  EXPECT(!findModel(payload, "gpt-6.3-astra"));
+}
+
 ASYNC_TEST("codex catalog: malformed versions are rejected before upstream access") {
   CatalogFixture fixture; rt::GlobalFetchOverride fetch(rt::Fetch([](rt::RequestInfo, rt::RequestInit) -> rt::Response { throw rt::JsError("invalid versions must not fetch"); }));
   const std::vector<std::string> versions{"0.144", "v0.144.3", "0.144.3.1", "0.144.x", ""}; for (const auto& version : versions) { AWAIT(response, catalog(version)); EXPECT_EQ(response.status(), 400); }

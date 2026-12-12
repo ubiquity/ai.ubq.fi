@@ -120,6 +120,20 @@ namespace {
     json::value parsed(catalog->parsed);
     auto& rows = parsed.as_object().at("models").as_array();
     if (!codex) rows.clear();
+    if (codex && wl && !wl->model_ids.empty()) {
+      auto seen = models::catalogModelIds(rows);
+      auto full = co_await fetch::loadFullCodexModelsSnapshot();
+      const auto records = models::codexSnapshotRecords(full);
+      for (const auto& id : wl->model_ids) {
+        if (seen.has(id)) continue;
+        const auto* record = records.get(id);
+        if (record == nullptr) continue;
+        json::object row = *record;
+        rt::objectDelete(row, "minimal_client_version");
+        rows.push_back(json::value(std::move(row)));
+        seen.add(id);
+      }
+    }
     if (!paidRows.empty()) {
       auto seen = models::catalogModelIds(rows);
       auto full = co_await fetch::loadFullCodexModelsSnapshot();
