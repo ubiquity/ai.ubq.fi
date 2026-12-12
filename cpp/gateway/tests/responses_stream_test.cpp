@@ -421,6 +421,33 @@ ASYNC_TEST("Responses proxy keeps first-event delivery, byte framing, and termin
   EXPECT_EQ(source.locked(), false);
 }
 
+ASYNC_TEST("Responses proxy closes EOF-delimited terminal frames with a blank line") {
+  for (const std::string payload : {
+         "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}",
+         "{\"type\":\"response.incomplete\",\"response\":{\"status\":\"incomplete\"}}",
+         "{\"type\":\"response.failed\",\"response\":{\"status\":\"failed\"}}",
+         "{\"type\":\"error\",\"code\":\"provider_error\",\"message\":\"Provider stopped.\",\"param\":null}"}) {
+    for (const std::string ending : {"", "\n", "\r", "\r\n"}) {
+      const std::string raw = "data: " + payload + ending;
+      const rt::ByteStream source = chunked(raw, {5, static_cast<double>(raw.size() - 1)});
+      const rt::Response response(rt::BodyInit{proxyResponsesStream(source)});
+      const std::string output = co_await response.text();
+      EXPECT_EQ(output, raw + "\n\n");
+    }
+  }
+}
+
+ASYNC_TEST("Responses proxy separates an EOF-delimited delta from its premature EOF error") {
+  for (const std::string ending : {"", "\n", "\r", "\r\n"}) {
+    const std::string raw = "data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}" + ending;
+    const rt::Response response(rt::BodyInit{proxyResponsesStream(chunked(raw))});
+    const std::string output = co_await response.text();
+    EXPECT(output.starts_with(raw + "\n\nevent: error\ndata: "));
+    EXPECT(matches("upstream_stream_error", output));
+    EXPECT(!matches("response.completed", output));
+  }
+}
+
 ASYNC_TEST("Responses proxy emits an official error event after premature EOF") {
   const rt::ByteStream source = chunked("data: {\"type\":\"response.output_text.delta\",\"delta\":\"x\"}\n\n");
   const rt::ByteStream proxied = proxyResponsesStream(source);
