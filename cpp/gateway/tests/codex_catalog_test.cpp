@@ -311,14 +311,19 @@ ASYNC_TEST("codex catalog: configured Gemini Neon tiers are available to exact-v
   EXPECT_EQ(rt::getString(*neon, "default_reasoning_level"), "medium");
   EXPECT_EQ(rt::getNumber(*neon, "context_window"), 524288);
 }
-ASYNC_TEST("codex catalog: explicit whitelist projects newer Codex rows into an older exact catalog") {
+ASYNC_TEST("codex catalog: explicit whitelist projects rich rows from the newest stored exact catalog") {
   CatalogFixture fixture; const double now = rt::dateNow();
   const json::object snapshot{{"source", "chatgpt_codex"}, {"client_version", "0.178.0"}, {"updated_at_ms", now}, {"models", json::array{
-    json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}, {"context_window", 1050000}, {"max_context_window", 1050000}, {"auto_compact_token_limit", 945000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max", "ultra"}}},
-    json::object{{"slug", "gpt-6.3-astra"}, {"display_name", "GPT-6.3-Astra"}, {"context_window", 1050000}, {"max_context_window", 1050000}, {"auto_compact_token_limit", 945000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max", "ultra", "persistent"}}, {"minimal_client_version", "0.177.0"}}
+    json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}},
+    json::object{{"slug", "gpt-6.3-astra"}, {"display_name", "GPT-6.3-Astra"}, {"context_window", 272000}, {"max_context_window", 872000}}
   }}};
   fixture.seedSnapshot(snapshot, "gpt-6.2-sol", "medium");
   fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY, json::object{{"model_ids", json::array{"gpt-6.2-sol", "gpt-6.3-astra", "gpt-6.3-astra"}}, {"updated_at_ms", now}});
+  const json::object richSnapshot{{"models", json::array{
+    json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}, {"context_window", 1050000}, {"max_context_window", 1050000}, {"auto_compact_token_limit", 945000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max", "ultra"}}},
+    json::object{{"slug", "gpt-6.3-astra"}, {"display_name", "GPT-6.3-Astra"}, {"context_window", 1050000}, {"max_context_window", 1050000}, {"auto_compact_token_limit", 945000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{json::object{{"effort", "medium"}, {"description", "Balances speed and reasoning depth"}}}}, {"minimal_client_version", "0.177.0"}}
+  }}};
+  AWAIT(stored, fixture.store("0.178.0", rt::jsonStringify(richSnapshot))); EXPECT(stored);
   const std::string version = "0.172.0";
   const std::string upstream = rt::jsonStringify(json::object{{"models", json::array{json::object{{"slug", "gpt-6.2-sol"}, {"display_name", "GPT-6.2-Sol"}}}}});
   rt::GlobalFetchOverride fetch(rt::Fetch([upstream](rt::RequestInfo, rt::RequestInit) { return catalogResponse(upstream); }));
