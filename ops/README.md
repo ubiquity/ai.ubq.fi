@@ -89,7 +89,7 @@ Only one tab may use a given URL. Reusing it is a `state` mismatch; get a fresh 
 python3 -m unittest ops.test_gemini_antigravity_auth
 ```
 
-Covers URL recovery from the wrapping stream, expiry parsing forms, credential handoff, admin-token lookup and keychain decoding. The pty harness itself needs a live CLI, so a real sign-in is the end-to-end check.
+Covers URL recovery from the wrapping stream, expiry parsing forms, credential handoff, admin-token lookup and keychain decoding. A fake CLI and keychain cover pty session detection, including keychain-only sign-in; a real sign-in remains the end-to-end check.
 
 ### Cleanup
 

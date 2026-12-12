@@ -3,8 +3,8 @@
 
 Covers the two pieces that are easy to break and hard to notice: recovering the
 auth URL from the wrapping TUI stream, and the shell script's credential and
-token-file handling. The pty harness itself needs a live CLI and is exercised by
-a real sign-in, not here.
+token-file handling. A fake CLI and keychain exercise the real pty harness;
+a real sign-in remains the end-to-end check.
 """
 
 import base64
@@ -16,9 +16,11 @@ import re
 import shutil
 import stat
 import subprocess
+import sys
 import tempfile
 import time
 import unittest
+from unittest.mock import patch
 
 
 HERE = Path(__file__).resolve().parent
@@ -67,6 +69,110 @@ class ExtractUrlTest(unittest.TestCase):
 
     def test_absent_url_returns_none(self):
         self.assertIsNone(self.helper.extract(b"Welcome to the Antigravity CLI"))
+
+
+class PtyLoginTest(unittest.TestCase):
+    """Exercise session detection over a real pty without real credentials."""
+
+    def setUp(self):
+        scratch = tempfile.TemporaryDirectory(prefix="agy-pty test ")
+        self.addCleanup(scratch.cleanup)
+        self.root = Path(scratch.name)
+        self.home = self.root / "home"
+        self.real_home = self.root / "real-home"
+        self.bin = self.root / "bin"
+        self.tmp = self.root / "tmp"
+        for directory in (self.home, self.real_home, self.bin, self.tmp):
+            directory.mkdir()
+        self.token = self.home / "token"
+        self.keychain = self.real_home / "keychain-entry"
+        self.cli = self.bin / "agy"
+        self.security = self.bin / "security"
+        self.write_script(self.security, """
+import os
+from pathlib import Path
+import sys
+if sys.argv[1:] != ["find-generic-password", "-s", "gemini", "-a", "antigravity"]:
+    sys.exit(1)
+entry = Path(os.environ["HOME"]) / "keychain-entry"
+if not entry.exists():
+    sys.exit(44)
+sys.stdout.write(entry.read_text())
+""")
+        self.env = {"PATH": str(self.bin), "HOME": str(self.home),
+                    "REAL_HOME": str(self.real_home), "TMPDIR": str(self.tmp),
+                    "PYTHONDONTWRITEBYTECODE": "1", "LC_ALL": "C"}
+
+    def write_script(self, path, body):
+        path.write_text(f"#!{sys.executable}\n" + body)
+        path.chmod(0o755)
+
+    def run_helper(self, action="pass", *, wait=5, exit_after=False):
+        self.write_script(self.cli, f"""
+import os
+from pathlib import Path
+import time
+print("Sign-in started", flush=True)
+time.sleep(0.2)
+keychain = Path(os.environ["REAL_HOME"]) / "keychain-entry"
+{action}
+{"" if exit_after else "time.sleep(30)"}
+""")
+        started = time.monotonic()
+        out = subprocess.run(
+            [sys.executable, "-B", str(PY_HELPER), str(self.cli), str(self.token),
+             str(self.root / "raw.log"), str(wait)],
+            stdin=subprocess.DEVNULL, capture_output=True, text=True,
+            env=self.env, timeout=10)
+        return out, time.monotonic() - started
+
+    def test_keychain_only_login_is_prompt_and_honours_real_home(self):
+        out, elapsed = self.run_helper("keychain.write_text('new item attributes')")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertLess(elapsed, 4)
+        self.assertFalse(self.token.exists())
+        self.assertFalse((self.home / "keychain-entry").exists())
+        self.assertNotIn("new item attributes", (self.root / "raw.log").read_text())
+
+    def test_changed_existing_keychain_entry_completes_login(self):
+        self.keychain.write_text("old item attributes")
+        out, _ = self.run_helper("keychain.write_text('updated item attributes')")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_unchanged_keychain_entry_does_not_complete_login(self):
+        self.keychain.write_text("old item attributes")
+        out, _ = self.run_helper(wait=0.3)
+        self.assertEqual(out.returncode, 2, out.stderr)
+
+    def test_keychain_login_is_detected_when_cli_exits(self):
+        out, _ = self.run_helper("keychain.write_text('new item attributes')", exit_after=True)
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_cli_exit_without_session_is_not_success(self):
+        out, _ = self.run_helper(exit_after=True)
+        self.assertEqual(out.returncode, 3, out.stderr)
+
+    def test_token_file_still_completes_without_security(self):
+        self.security.unlink()
+        out, _ = self.run_helper(f"Path({str(self.token)!r}).write_text('test session')")
+        self.assertEqual(out.returncode, 0, out.stderr)
+
+    def test_no_session_without_security_times_out(self):
+        self.security.unlink()
+        out, _ = self.run_helper(wait=0.3)
+        self.assertEqual(out.returncode, 2, out.stderr)
+
+    def test_keychain_probe_errors_are_not_sessions(self):
+        helper = load_helper()
+        failures = (FileNotFoundError(), subprocess.TimeoutExpired("security", 1))
+        for failure in failures:
+            with self.subTest(failure=type(failure).__name__):
+                with patch.object(helper.subprocess, "run", side_effect=failure) as run:
+                    self.assertIsNone(helper.keychain_entry())
+                    self.assertEqual(run.call_args.kwargs["timeout"], 1.0)
+        with patch.object(helper.subprocess, "run", return_value=subprocess.CompletedProcess(
+                [], 1, stdout=b"not an entry")):
+            self.assertIsNone(helper.keychain_entry())
 
 
 class ShellTest(unittest.TestCase):
