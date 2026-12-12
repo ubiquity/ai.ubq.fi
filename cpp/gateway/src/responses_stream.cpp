@@ -252,7 +252,9 @@ namespace uos::responses_stream {
       /** Trailing event of a stream that ended without a closing boundary. */
       std::optional<ResponsesStreamEvent> takeTrailingEvent() {
         if (!framer.hasPending()) return std::nullopt;
-        std::optional<ResponsesStreamEvent> parsed = parseEventBlock(framer.flush());
+        // EOF is accepted as an upstream boundary, but downstream SSE consumers
+        // still need a blank line before dispatching this event or the next error.
+        std::optional<ResponsesStreamEvent> parsed = parseEventBlock(framer.flush() + "\n\n");
         if (!parsed) return std::nullopt;
         markParsedEvent(*parsed);
         return parsed;
