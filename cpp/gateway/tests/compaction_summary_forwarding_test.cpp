@@ -80,7 +80,9 @@ TEST("forwarded payload: an image above the message limit is forwarded as a nati
   bool forwarded = false;
   if (parts) for (const auto& part : *parts) {
     const auto* image = rt::getObject(part, "image_url");
-    if (image && rt::getString(*image, "url") == url) forwarded = true;
+    std::optional<std::string_view> forwardedUrl;
+    if (image) forwardedUrl = rt::getString(*image, "url");
+    if (forwardedUrl && *forwardedUrl == url) forwarded = true;
   }
   EXPECT(forwarded);
   EXPECT(elisions.empty());
