@@ -1,5 +1,11 @@
 # Gateway decisions
 
+## 2026-12-14 — Mac LAN Passport uses the Cloudflare development binding
+
+The owner-local C++ Mac service may serve the admin console on `http://m1.local:7999` and other HTTP loopback/LAN hosts. Those requests use the Cloudflare Passport development client `ai-lan` with audience `ai-lan`, the exact request origin, and `/auth/callback`. The service stores the short-lived Passport JWT directly in a port-scoped, host-only `uos_ai_passport_7999_session` cookie without `Secure`; state and verifier cookies use the same scope. It does not create a persistent app session for this binding.
+
+Production remains fixed to client `ai`, audience `ai`, origin `https://ai.ubq.fi`, callback `https://ai.ubq.fi/auth/callback`, `__Host-` cookies with `Secure`, and persistent app sessions. The LAN binding is available only on HTTP port 7999 for `m1.local`, `localhost`, or a loopback address. It adds no production client, issuer, wildcard, environment variable, or Passport store.
+
 ## 2026-12-11 — Orchestrator availability classification stays provider-authoritative
 
 A production `codex exec` turn at 03:53 UTC showed `claude-fable-5-2:model_not_found` while Fable was present in the Claude catalog. The Claude subscription had returned a real `429` with unified 7d quota evidence; the route treated the durable exhaustion as a paid-continuation transition, the orchestrator's paid fallback was disabled, and the ordinary tail sent the Claude model id to Codex, whose `404` became a false 24-hour `model_not_found` cooldown. The same request's Gemini attempt was recorded as `rate_limit`.

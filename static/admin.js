@@ -811,8 +811,10 @@ const restoreSettings = () => {
   if (remember) tokenInput.value = storage.get(STORAGE_KEYS.token) ?? "";
   passkeyHandleInput.value = storage.get(STORAGE_KEYS.passkeyHandle) ?? "";
   keyExpiresSelect.value = storage.get(STORAGE_KEYS.expiresPreset) ?? "quarter";
-  baseSelect.value = isRemoteRelayOrigin() ? "ai" : (storage.get(STORAGE_KEYS.base) ?? "local");
+  const localHttpOrigin = globalThis.location.protocol === "http:";
+  baseSelect.value = isRemoteRelayOrigin() ? "ai" : localHttpOrigin ? "local" : (storage.get(STORAGE_KEYS.base) ?? "local");
   if (isRemoteRelayOrigin()) storage.set(STORAGE_KEYS.base, "ai");
+  else if (localHttpOrigin) storage.set(STORAGE_KEYS.base, "local");
   applyLocalDevelopmentAuth();
   updateBasePreview();
 };
