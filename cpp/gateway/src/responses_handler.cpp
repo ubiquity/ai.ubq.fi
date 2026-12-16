@@ -34,12 +34,12 @@
 #include "uos/rt/text_codec.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/env.hpp"
-#include "uos/subscription/gemini.hpp"
 #include "uos/provider/claude_code_access.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/models/codex_models_fetch.hpp"
+#include "uos/models/codex_models_whitelist.hpp"
 #include "uos/request_policy.hpp"
 #include "uos/kv.hpp"
 #include "uos/codex/auth.hpp"
@@ -551,6 +551,7 @@ namespace {
         if (const auto mapped = aliasGatewayId(rt::trim(*slug))) result.scores[*mapped] = *score;
       }
     }
+    if (!result.scores.empty()) result.source = "kv";
     return result;
   }
 
@@ -569,7 +570,7 @@ namespace {
       std::string slug;
       for (const auto& candidate : CANDIDATES) {
         if (candidate.id != gateway) continue;
-        if (candidate.id == "gpt-6.2-astra") slug = "gpt-6-2-astra";
+        if (candidate.id == "gpt-6.3-astra") slug = "gpt-6-3-astra";
         else if (candidate.id == "gpt-6.2-sol") slug = "gpt-6-2-sol";
         else slug = std::string(candidate.id);
         break;
@@ -616,7 +617,7 @@ namespace {
     if (scores.empty()) co_return previous;
     const double generated_at_ms = rt::dateNow();
     co_await storeRanking(kv, scores, generated_at_ms);
-    co_return Ranking{generated_at_ms, std::move(scores)};
+    co_return Ranking{generated_at_ms, std::move(scores), std::string("artificial_analysis")};
   }
 }
 
@@ -640,6 +641,10 @@ rt::Task<Ranking> loadRanking() {
   co_return *rankingMemo;
 }
 
+void resetRankingForTest() {
+  rankingMemo.reset();
+}
+
 bool isCooldownFailureClass(std::string_view value) {
   static constexpr std::array<std::string_view, 7> classes{
     "rate_limit", "auth", "model_not_found", "upstream", "translation", "transport", "stream"};
@@ -657,7 +662,10 @@ std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_m
     const auto failure = rt::getString(row, "failure_class");
     const auto until = rt::getNumber(row, "until_ms");
     if (!model || !failure || !until || !rt::Number::isFinite(*until) || *until <= now_ms) continue;
-    if (!candidate(*model) || !isCooldownFailureClass(*failure)) continue;
+    const auto* definition = candidate(*model);
+    if (!definition || !isCooldownFailureClass(*failure)) continue;
+    // Legacy global Claude rate limits can outlive the account or its model-specific proof.
+    if (definition->provider == "claude_code" && *failure == "rate_limit") continue;
     std::optional<std::string> generation;
     if (const auto generation_value = rt::getString(row, "generation"); generation_value && generation_value->size() <= 512) generation = std::string(*generation_value);
     result.push_back(ModelCooldown{std::string(*model), std::string(*failure), *until, std::move(generation)});
@@ -715,12 +723,17 @@ rt::Task<void> storeCooldown(ModelCooldown cooldown) {
   }
 }
 
-rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready,
-                                                 const openai_telemetry::UsageContext* usageContext) {
+rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan,
+                                           const openai_telemetry::UsageContext* usageContext,
+                                           std::map<std::string, std::string>* skipped_reasons) {
   const auto has = [&plan](std::string_view provider) {
     return std::any_of(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; });
   };
-  const auto erase = [&plan](std::string_view provider) {
+  const auto erase = [&plan, &skipped_reasons](std::string_view provider, std::string_view reason) {
+    for (const auto* value : plan) {
+      if (value->provider != provider) continue;
+      if (skipped_reasons) skipped_reasons->insert_or_assign(std::string(value->id), std::string(reason));
+    }
     plan.erase(std::remove_if(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; }), plan.end());
   };
   const auto now_ms = rt::dateNow();
@@ -741,7 +754,7 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
     } catch (...) {
     }
     if (accountIds.empty()) {
-      erase("codex");
+      erase("codex", "codex_accounts_unavailable");
     } else {
       // The ordinary tail validates a Codex model against this same full
       // snapshot before it opens any upstream request. Match that rule here so
@@ -773,12 +786,14 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
         const auto* value = *it;
         if (value->provider == "codex") {
           if (!listedInCatalog(value->id) && !request_policy::isAdditionalTrustedCodexModel(std::string(value->id))) {
+            if (skipped_reasons) skipped_reasons->insert_or_assign(std::string(value->id), "codex_catalog_missing");
             co_await record_missing(*value);
             it = plan.erase(it);
             continue;
           }
           const auto unavailable = models::codex_models_availability::codexModelUnavailableAccounts(std::string(value->id), accountIds);
           if (unavailable.size() >= accountIds.size()) {
+            if (skipped_reasons) skipped_reasons->insert_or_assign(std::string(value->id), "codex_model_unavailable");
             it = plan.erase(it);
             continue;
           }
@@ -790,6 +805,7 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
 
   if (has("claude_code")) {
     bool claude_configured = true;
+    std::string claude_unavailable_reason = "claude_accounts_unavailable";
     try {
       auto kvPromise = kv::getKv();
       std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
@@ -800,15 +816,18 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
         claude_configured = std::any_of(store.accounts.begin(), store.accounts.end(), [](const auto& account) { return !account.disabled; });
         if (claude_configured && usageContext && usageContext->keyId && !usageContext->keyId->empty()) {
           const auto policy = co_await provider::claude_code_access::loadClaudeCodeAccessPolicy(kv);
-          claude_configured = std::find(policy.allowed_key_ids.begin(), policy.allowed_key_ids.end(), *usageContext->keyId) !=
-                              policy.allowed_key_ids.end();
+          if (std::find(policy.allowed_key_ids.begin(), policy.allowed_key_ids.end(), *usageContext->keyId) ==
+              policy.allowed_key_ids.end()) {
+            claude_configured = false;
+            claude_unavailable_reason = "claude_key_not_allowed";
+          }
         }
       }
     } catch (...) {
       claude_configured = false;
     }
     if (!claude_configured) {
-      erase("claude_code");
+      erase("claude_code", claude_unavailable_reason);
     } else {
       std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> catalog;
       try {
@@ -824,6 +843,7 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
         };
         for (auto it = plan.begin(); it != plan.end();) {
           if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
+            if (skipped_reasons) skipped_reasons->insert_or_assign(std::string((*it)->id), "claude_catalog_missing");
             co_await record_missing(**it);
             it = plan.erase(it);
             continue;
@@ -834,7 +854,6 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
     }
   }
 
-  if (has("gemini") && !gemini_ready) erase("gemini");
 }
 
 rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate_value) {
@@ -859,11 +878,6 @@ rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinitio
       }
       co_return std::string("claude:") + rt::numberToString(store->updated_at_ms);
     }
-    if (candidate_value.provider == "gemini") {
-      auto reading = kv->get(uos::subscription::gemini::geminiSubscriptionRosterKey());
-      const auto entry = co_await std::move(reading);
-      if (entry.versionstamp) co_return std::string("gemini:") + *entry.versionstamp;
-    }
   } catch (...) {
   }
   co_return std::nullopt;
@@ -879,7 +893,6 @@ namespace {
   std::string providerRoute(std::string_view provider) {
     if (provider == "codex") return "chatgpt_codex";
     if (provider == "claude_code") return "claude_code";
-    if (provider == "gemini") return "gemini";
     return std::string(provider);
   }
 
@@ -989,12 +1002,9 @@ namespace {
     co_return Gated{true, replayPreparedResponses(std::move(response), *prepared)};
   }
 
-  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition& candidate_value, std::string model,
+  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition&, std::string model,
                                          json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
     rawRecord["model"] = model;
-    if (candidate_value.provider == "gemini") {
-      co_return co_await provider::gemini::handleGeminiResponses(req, rawRecord, model, usageContext);
-    }
     openai_telemetry::UsageContext context;
     if (usageContext) context = *usageContext;
     // Even a direct handler call with no telemetry context must disable the
@@ -1043,6 +1053,8 @@ namespace {
 
   rt::Task<void> suppressCandidate(const CandidateDefinition& candidate_value, FailureClass failure_class, const rt::Headers& headers,
                                    double now_ms, std::optional<std::string> generation) {
+    // The Claude pool already enforces Retry-After and exact-model exhaustion for eligible accounts.
+    if (candidate_value.provider == "claude_code" && failure_class == FailureClass::rate_limit) co_return;
     double until_ms = now_ms + cooldownDurationMs(failure_class);
     if (failure_class == FailureClass::rate_limit) {
       if (const auto retry = retryAfterMs(headers, now_ms)) until_ms = now_ms + *retry;
@@ -1051,6 +1063,20 @@ namespace {
     }
     if (until_ms <= now_ms) co_return;
     co_await storeCooldown(ModelCooldown{std::string(candidate_value.id), failureClassName(failure_class), until_ms, std::move(generation)});
+  }
+
+  // Load the admin selection once per orchestrator request. The catalog helper
+  // keeps its absent/empty-as-unfiltered semantics; isStrictlySelectedModel
+  // above turns this selection into explicit-only consent for the orchestrator.
+  rt::Task<std::optional<models::codex_models_whitelist::CodexModelsWhitelist>> loadRequestWhitelist() {
+    try {
+      auto kvPromise = kv::getKv();
+      std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+      if (!kv) co_return std::nullopt;
+      co_return co_await models::codex_models_whitelist::loadCodexModelsWhitelist(kv);
+    } catch (...) {
+      co_return std::nullopt;
+    }
   }
 }
 
@@ -1061,35 +1087,139 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   const auto raw_effort = requestedEffort(rawRecord);
   if (!isSupportedEffort(raw_effort)) co_return unsupportedEffortResponse(raw_effort);
   const auto requested_effort = normalizeEffort(raw_effort);
-  if (usageContext && usageContext->responseTelemetry) {
-    usageContext->responseTelemetry->model = std::string(MODEL_ID);
-    usageContext->responseTelemetry->reasoning = requested_effort;
+  const std::shared_ptr<openai_telemetry::ResponseTelemetryState> telemetry = usageContext ? usageContext->responseTelemetry : nullptr;
+  if (telemetry) {
+    telemetry->model = std::string(MODEL_ID);
+    telemetry->reasoning = requested_effort;
   }
 
   auto selectionPromise = provider::selection::loadProviderSelectionCached();
   const auto selection = co_await std::move(selectionPromise);
-  if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return unavailableResponse("The ubiquity gateway identity is disabled.");
-  bool gemini_ready = false;
-  if (provider::selection::isProviderEnabled("gemini", selection)) gemini_ready = co_await provider::gemini::geminiSubscriptionReady();
-
+  const auto candidate_entry = [](const CandidateDefinition& value, std::string outcome, std::string reason) {
+    openai_telemetry::OrchestratorCandidateTelemetry entry;
+    entry.model = std::string(value.id);
+    entry.provider = std::string(value.provider);
+    entry.outcome = std::move(outcome);
+    entry.reason = std::move(reason);
+    return entry;
+  };
+  const auto denied_decision = [&](auto&& reason_for) {
+    if (!telemetry) return;
+    openai_telemetry::OrchestratorDecisionTelemetry decision;
+    decision.rankingSource = "builtin";
+    decision.rankingScored = 0;
+    decision.pinState = "not_evaluated";
+    for (const auto& value : CANDIDATES) decision.candidates.push_back(candidate_entry(value, "skipped", reason_for(value)));
+    telemetry->orchestratorDecision = std::move(decision);
+  };
+  if (!provider::selection::isProviderEnabled("ubiquity", selection)) {
+    denied_decision([](const CandidateDefinition&) { return std::string("orchestrator_route_disabled"); });
+    co_return unavailableResponse("The ubiquity gateway identity is disabled.");
+  }
+  const auto whitelist = co_await loadRequestWhitelist();
+  if (!whitelist) {
+    denied_decision([](const CandidateDefinition&) { return std::string("whitelist_unavailable"); });
+    co_return unavailableResponse("The effective model whitelist is unavailable, absent or invalid; no orchestrator candidate is approved.");
+  }
+  if (whitelist->model_ids.empty()) {
+    denied_decision([](const CandidateDefinition&) { return std::string("whitelist_empty"); });
+    co_return unavailableResponse("The model whitelist selects no orchestrator candidate.");
+  }
+  bool selects_any_enabled_candidate = false;
+  for (const auto& value : CANDIDATES) {
+    if (!isStrictlySelectedModel(whitelist, value.id)) continue;
+    if (!provider::selection::isProviderEnabled(value.provider, selection)) continue;
+    selects_any_enabled_candidate = true;
+  }
+  // Deny before ranking, pin evaluation or any provider readiness probe when
+  // the effective whitelist cannot select an enabled candidate. The trace
+  // keeps each candidate's specific skip reason.
+  if (!selects_any_enabled_candidate) {
+    denied_decision([&](const CandidateDefinition& value) {
+      return provider::selection::isProviderEnabled(value.provider, selection) ? std::string("whitelist_excluded")
+                                                                              : std::string("provider_disabled");
+    });
+    co_return unavailableResponse("The model whitelist selects no eligible orchestrator candidate.");
+  }
   auto ranking = co_await loadRanking();
   auto order = candidateOrder(ranking.scores);
+  // Only whitelisted, enabled candidates enter the plan. Pins can reorder
+  // this approved set, so retries and fallbacks cannot reintroduce an
+  // excluded model.
   std::vector<const CandidateDefinition*> plan;
+  std::map<std::string, std::string> skipped_reasons;
   for (const auto& id : order) {
     const auto* value = candidate(id);
     if (!value) continue;
-    if (!provider::selection::isProviderEnabled(value->provider, selection)) continue;
-    if (value->provider == "gemini" && !gemini_ready) continue;
+    if (!provider::selection::isProviderEnabled(value->provider, selection)) {
+      skipped_reasons[id] = "provider_disabled";
+      continue;
+    }
+    if (!isStrictlySelectedModel(whitelist, value->id)) {
+      skipped_reasons[id] = "whitelist_excluded";
+      continue;
+    }
     plan.push_back(value);
   }
-  co_await filterUnavailableCandidates(plan, gemini_ready, usageContext);
-  if (plan.empty()) co_return unavailableResponse();
+  const auto fill_decision = [&](openai_telemetry::OrchestratorDecisionTelemetry& decision, std::string_view pin_state,
+                                 const std::optional<std::string>& pinned, std::optional<double> pin_previous_index) {
+    decision.rankingSource = ranking.source;
+    decision.rankingScored = ranking.scores.size();
+    decision.pinState = std::string(pin_state);
+    decision.pinModel = pinned;
+    decision.pinPreviousIndex = pin_previous_index;
+    // The executable decision order comes first. Candidates removed before the
+    // loop follow in ranking order so every skip carries its distinct reason.
+    for (const auto* value : plan) decision.candidates.push_back(candidate_entry(*value, "not_reached", ""));
+    for (const auto& id : order) {
+      const bool in_plan = std::any_of(plan.begin(), plan.end(), [&](const auto* value) { return value->id == id; });
+      if (in_plan) continue;
+      const auto* value = candidate(id);
+      if (!value) continue;
+      const auto reason = skipped_reasons.find(id);
+      decision.candidates.push_back(candidate_entry(*value, "skipped", reason == skipped_reasons.end() ? "unavailable" : reason->second));
+    }
+  };
+  if (plan.empty()) {
+    if (telemetry) {
+      openai_telemetry::OrchestratorDecisionTelemetry decision;
+      fill_decision(decision, "not_evaluated", std::nullopt, std::nullopt);
+      telemetry->orchestratorDecision = std::move(decision);
+    }
+    co_return unavailableResponse("The model whitelist selects no eligible orchestrator candidate.");
+  }
+  co_await filterUnavailableCandidates(plan, usageContext, &skipped_reasons);
+  if (plan.empty()) {
+    if (telemetry) {
+      openai_telemetry::OrchestratorDecisionTelemetry decision;
+      fill_decision(decision, "not_evaluated", std::nullopt, std::nullopt);
+      telemetry->orchestratorDecision = std::move(decision);
+    }
+    co_return unavailableResponse();
+  }
 
   const auto key = conversationKey(req, rawRecord);
   const auto pinned = conversationPin(key, rt::dateNow());
+  std::string pin_state = "none";
+  std::optional<double> pin_previous_index;
   if (pinned) {
     const auto found = std::find_if(plan.begin(), plan.end(), [&](const auto* value) { return value->id == std::string_view(*pinned); });
-    if (found != plan.end()) std::rotate(plan.begin(), found, found + 1);
+    if (found != plan.end()) {
+      pin_previous_index = static_cast<double>(std::distance(plan.begin(), found));
+      if (found != plan.begin()) {
+        std::rotate(plan.begin(), found, found + 1);
+        pin_state = "applied";
+      } else {
+        pin_state = "already_first";
+      }
+    } else {
+      pin_state = "not_in_plan";
+    }
+  }
+  if (telemetry) {
+    openai_telemetry::OrchestratorDecisionTelemetry decision;
+    fill_decision(decision, pin_state, pinned, pin_previous_index);
+    telemetry->orchestratorDecision = std::move(decision);
   }
 
   auto cooldowns = co_await loadCooldowns();
@@ -1099,9 +1229,19 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   std::optional<rt::Response> final_response;
   double earliest_retry_ms = 0;
   bool first_attempt = true;
+  const auto mark_candidate = [&](std::size_t index, std::string_view outcome, std::string_view reason) {
+    if (!telemetry || !telemetry->orchestratorDecision || index >= telemetry->orchestratorDecision->candidates.size()) return;
+    auto& entry = telemetry->orchestratorDecision->candidates[index];
+    entry.outcome = std::string(outcome);
+    entry.reason = std::string(reason);
+  };
 
-  for (const auto* candidate_value : plan) {
-    if (req.signal().aborted()) break;
+  for (std::size_t plan_index = 0; plan_index < plan.size(); ++plan_index) {
+    const auto* candidate_value = plan[plan_index];
+    if (req.signal().aborted()) {
+      for (std::size_t remaining = plan_index; remaining < plan.size(); ++remaining) mark_candidate(remaining, "skipped", "request_aborted");
+      break;
+    }
     bool suppressed = false;
     std::optional<std::string> active_generation;
     for (const auto& cooldown : cooldowns) {
@@ -1113,7 +1253,10 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       }
       break;
     }
-    if (suppressed) continue;
+    if (suppressed) {
+      mark_candidate(plan_index, "skipped", "cooldown");
+      continue;
+    }
 
     const auto model = std::string(candidate_value->id);
     // Without a pin we cannot prove the stored response and reasoning items
@@ -1123,24 +1266,35 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     const bool strip = !first_attempt || !pinned || *pinned != model;
     auto record = strip ? withoutProviderState(rawRecord) : rawRecord;
     record = withCandidateEffort(std::move(record), effortForCandidate(*candidate_value, requested_effort));
-    auto attempt = co_await attemptCandidate(options, req, *candidate_value, record, usageContext);
+    std::optional<Attempt> attempt_value;
+    try {
+      auto task = attemptCandidate(options, req, *candidate_value, record, usageContext);
+      attempt_value.emplace(co_await std::move(task));
+    } catch (...) {
+      mark_candidate(plan_index, "attempted", req.signal().aborted() ? "request_aborted" : "transport");
+      throw;
+    }
+    Attempt& attempt = *attempt_value;
     final_response = std::move(attempt.response);
 
     std::string token;
     if (attempt.disposition != AttemptDisposition::delivered) {
       token = model + ":" + failureClassName(attempt.failure_class);
       attempts.push_back(token);
+      mark_candidate(plan_index, "attempted", failureClassName(attempt.failure_class));
       openai_telemetry::recordAttemptedProvider(usageContext, token);
     }
 
     if (attempt.disposition == AttemptDisposition::delivered) {
       const auto served_token = model + ":served";
       attempts.push_back(served_token);
+      mark_candidate(plan_index, "served", "");
       openai_telemetry::recordAttemptedProvider(usageContext, served_token);
       recordConversationPin(key, model, rt::dateNow());
-      if (usageContext && usageContext->responseTelemetry) {
-        usageContext->responseTelemetry->provider = providerRoute(candidate_value->provider);
-        if (fallback_reason) usageContext->responseTelemetry->fallbackReason = fallback_reason;
+      if (telemetry) {
+        telemetry->provider = providerRoute(candidate_value->provider);
+        if (fallback_reason) telemetry->fallbackReason = fallback_reason;
+        if (telemetry->orchestratorDecision) telemetry->orchestratorDecision->servedModel = model;
       }
       co_return decorate(std::move(*final_response), MODEL_ID, model, attempts, providerRoute(candidate_value->provider));
     }
@@ -1157,7 +1311,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     first_attempt = false;
   }
 
-  if (fallback_reason && usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->fallbackReason = fallback_reason;
+  if (fallback_reason && telemetry) telemetry->fallbackReason = fallback_reason;
   if (final_response) co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, "");
   if (earliest_retry_ms > rt::dateNow()) co_return coolingDownResponse(earliest_retry_ms);
   co_return decorate(unavailableResponse(), MODEL_ID, "", attempts, "");

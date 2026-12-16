@@ -1,5 +1,25 @@
 # Gateway decisions
 
+## 2026-12-16 — Orchestrator 1M pool and Gemini removal
+
+The synthetic `ubiquity/orchestrator` route now advertises the minimum context window of its eligible pool, 1,000,000 tokens, with the existing 95 percent effective context setting (950,000 effective tokens) and the normal derived 900,000-token compaction threshold. The pool is `claude-fable-5-2` (1,000,000 tokens), `gpt-6.3-astra` (1,050,000), `claude-opus-5-5` (1,000,000), `gpt-6.2-sol` (1,050,000) and `gpt-6-luna` (1,050,000), following the verified Codex model catalog.
+
+Google/Gemini is removed from the orchestrator candidate pool, ranking aliases, readiness checks, fallback plan, cooldown generation and telemetry. The explicit admin whitelist remains required and cannot reintroduce a candidate outside this pool. Direct Gemini catalog and inference routes are unchanged.
+
+`gpt-6.2-astra` remains directly addressable but is excluded from the orchestrator pool because its 400,000-token capacity is unverified and the model is deselected. Conversation pins for removed models cannot restore them.
+
+## 2026-12-15 — Orchestrator candidates require explicit admin whitelist approval
+
+The synthetic `ubiquity/orchestrator` route now attempts only models selected in the effective admin model whitelist stored at `uos_ai/codex_models_whitelist`. The route reads that whitelist on every request with strong consistency, so narrowing the selection takes effect on the next request. For the orchestrator the whitelist is explicit-only: an absent, null, empty, malformed or unreadable whitelist fails closed with HTTP 503 before any upstream attempt. Provider enablement, Artificial Analysis ranking, a stale conversation pin, fallback order, defaults and retries cannot add an unapproved candidate. The whitelist remains a catalog visibility filter for direct model requests and does not gate them; this change is scoped to the orchestrator route.
+
+The orchestrator carries both `gpt-6.3-astra` (Artificial Analysis slug `gpt-6-3-astra`, 1,050,000-token context) and `gpt-6.2-astra` (slug `gpt-6-2-astra`, 400,000-token context), with 6.3 before 6.2 in the static fallback order. Ranking aliases map both slugs exactly. Either model remains a candidate only when explicitly selected in the admin whitelist and still must exist in the provider catalog, so availability filtering can skip it without inventing upstream support. Direct requests retain the catalog filter semantics, and this change does not write the admin whitelist.
+
+## 2026-12-15 — Orchestrator decision telemetry reuses request_terminal
+
+`ubiquity/orchestrator` now records its decision trace in the existing `request_terminal` record under `orchestrator` instead of emitting a separate log event. The object exposes the effective ranking source (`artificial_analysis`, `kv` or `builtin`), the ranked score count, pin influence (`state`, pinned model and previous plan index), the ordered candidate plan followed by filtered candidates, a distinct per-candidate outcome and reason, and the served model. Outcomes distinguish `served`, `attempted`, `skipped` and `not_reached`; failed attempts keep the provider-authoritative failure classes already used by `attempted_providers`, while skips use distinct reasons (`provider_disabled`, `gemini_not_ready`, `whitelist_excluded`, `whitelist_unavailable`, `whitelist_empty`, provider account/catalog/access skips, `cooldown` and `request_aborted`). The record never includes credentials, `prompt_cache_key`, thread or session ids or other conversation keys, adds no response header, and emits the `orchestrator` field only for orchestrator requests. `attempted_providers`, `fallback_reason`, `provider`, `model` and the existing `x-uos-orchestrator-*` headers remain unchanged.
+
+A fail-closed whitelist denial before ranking still records the static seven-candidate decision as `skipped` with `whitelist_unavailable` or `whitelist_empty`, `ranking_source` `builtin`, `ranking_scored` zero and `pin.state` `not_evaluated`; a valid whitelist that leaves no eligible candidate also returns HTTP 503 with `pin.state` `not_evaluated` and each candidate's explicit filter reason (including `whitelist_excluded` for deselected models, which never fall through to a generic `unavailable` reason). Neither path dispatches upstream, adds a response header, or introduces a new log event.
+
 ## 2026-12-11 — Orchestrator availability classification stays provider-authoritative
 
 A production `codex exec` turn at 03:53 UTC showed `claude-fable-5-2:model_not_found` while Fable was present in the Claude catalog. The Claude subscription had returned a real `429` with unified 7d quota evidence; the route treated the durable exhaustion as a paid-continuation transition, the orchestrator's paid fallback was disabled, and the ordinary tail sent the Claude model id to Codex, whose `404` became a false 24-hour `model_not_found` cooldown. The same request's Gemini attempt was recorded as `rate_limit`.
@@ -71,3 +91,7 @@ The Apple Silicon package is a serviceable gateway, not only an offline version 
 ## 2026-12-08 — Retain complete bounded upstream traces
 
 A Sentinel upstream trace retains up to 16,384 chunks within the existing 4 MiB byte cap, so streams with many small SSE chunks remain complete and replayable without increasing the encrypted capture size bound. OpenRouter decision dispatches record the same bounded upstream attempt metadata as text dispatches.
+
+## 2026-12-15 — Claude rate limits follow current subscription evidence
+
+A Claude 429 with an allowed warning and partial usage cannot establish exhaustion through the weekly reset. Only an explicitly rejected window or full utilization on a 429 establishes window exhaustion. The Claude account pool owns transient backoff and model-specific exhaustion. Orchestration skips legacy global Claude rate-limit entries and no longer writes them because they carry no account generation and can mask an eligible account after a switch. Auth and other failures retain their existing handling.

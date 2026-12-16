@@ -510,7 +510,8 @@ namespace uos::provider::claude_code_quota {
     for (const std::string_view window : CLAUDE_CODE_WINDOWS) {
       const ClaudeCodeQuotaWindow* observed = observation->windows.get(window);
       if (observed == nullptr) continue;
-      const bool statusLimited = observed->status && rt::toLowerCase(rt::trim(*observed->status)) != "allowed";
+      // A 429 can be transient even when a longer window carries an allowed_warning and a reset date.
+      const bool statusLimited = observed->status && rt::toLowerCase(rt::trim(*observed->status)) == "rejected";
       const bool utilizationLimited = observed->utilization && *observed->utilization >= 1;
       if (statusLimited || utilizationLimited) return ClaudeCodeQuotaExhaustion{.window = std::string(window), .reset_at_ms = observed->reset_at_ms};
     }

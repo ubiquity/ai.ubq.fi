@@ -86,6 +86,7 @@ namespace uos::openai_telemetry {
       .removedProviderSemanticCommitment = std::nullopt,
       .removedProviderLatencyMs = std::nullopt,
       .removedProviderTerminalStatus = std::nullopt,
+      .orchestratorDecision = std::nullopt,
     });
   }
 
@@ -226,6 +227,19 @@ namespace uos::openai_telemetry {
       }
       return values;
     }
+
+    // An aggregate carries an orchestrator decision only when every source
+    // response contributed telemetry with the identical decision. A missing
+    // source state, missing decision or differing decision is ambiguous and
+    // therefore omitted.
+    std::optional<OrchestratorDecisionTelemetry> commonOrchestratorDecision(const TelemetryStates& states, std::size_t sourceCount) {
+      if (sourceCount == 0 || states.size() != sourceCount || !states.front()->orchestratorDecision) return std::nullopt;
+      const OrchestratorDecisionTelemetry& first = *states.front()->orchestratorDecision;
+      for (const std::shared_ptr<ResponseTelemetryState>& state : states) {
+        if (!state->orchestratorDecision || !(*state->orchestratorDecision == first)) return std::nullopt;
+      }
+      return first;
+    }
   }
 
   rt::Response aggregateResponseTelemetry(const std::vector<rt::Response>& sources, rt::Response target) {
@@ -342,6 +356,7 @@ namespace uos::openai_telemetry {
     aggregate->removedProviderLatencyMs =
       !removedProviderLatencies.empty() ? std::optional<double>(rt::Math::max(std::span<const double>(removedProviderLatencies))) : std::nullopt;
     aggregate->removedProviderTerminalStatus = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::removedProviderTerminalStatus));
+    aggregate->orchestratorDecision = commonOrchestratorDecision(states, sources.size());
     return attachResponseTelemetry(std::move(target), std::move(aggregate));
   }
 
@@ -399,6 +414,7 @@ namespace uos::openai_telemetry {
       .inStreamRetries = state.inStreamRetries,
       .upstreamFailureEvents = state.upstreamFailureEvents,
       .upstreamAuthFollowerStale = state.upstreamAuthFollowerStale,
+      .orchestratorDecision = state.orchestratorDecision,
     };
   }
 
