@@ -574,10 +574,11 @@ ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the mil
     co_await fixture.seed({std::string(CURRENT_ASTRA)}, std::vector<std::string>{"ubiquity/orchestrator", std::string(CURRENT_ASTRA)});
     co_await fixture.start();
     rt::RequestInit init;
-    init.headers = rt::Headers{{"authorization", "Bearer " + fixture.token}};
+    init.method = "GET";
+    init.headers = rt::Headers{{"authorization", "Bearer " + fixture.token}, {"user-agent", "codex_cli_rs/0.177.4"}};
     auto response = co_await rt::fetch(fixture.gatewayOrigin + "/v1/models?client_version=0.177.4", std::move(init));
-    ASSERT(response.status() == 200);
     const auto body = co_await response.json();
+    if (response.status() != 200) throw rt::JsError("catalog HTTP " + std::to_string(response.status()) + ": " + rt::jsonStringify(body));
     const auto* models = rt::getArray(body, "models");
     ASSERT(models);
     const auto found = std::find_if(models->begin(), models->end(), [](const auto& row) {

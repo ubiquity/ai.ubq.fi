@@ -56,15 +56,11 @@ namespace uos::paid_fallback::claude_code_route {
 
     std::optional<double> claudeRetryAtMs(const quota::ClaudeCodeQuotaState& state, const accounts::ClaudeCodeAccountBinding& account,
                                           const std::string& model, double nowMs) {
-      double until = 0;
-      if (state.blocked_until_ms && *state.blocked_until_ms > nowMs) until = std::max(until, *state.blocked_until_ms);
-      if (state.cooldown_until_ms && *state.cooldown_until_ms > nowMs) until = std::max(until, *state.cooldown_until_ms);
-      if (const auto proof = quota::claudeCodePoolProofForModel(state, account, model, nowMs)) until = std::max(until, proof->expires_at_ms);
-      for (const auto* window : state.windows.values())
-        if (window->reset_at_ms && *window->reset_at_ms > nowMs) until = std::max(until, *window->reset_at_ms);
-      for (const auto* window : state.standard.values())
-        if (window->reset_at_ms && *window->reset_at_ms > nowMs) until = std::max(until, *window->reset_at_ms);
-      return until > nowMs ? std::optional<double>(until) : std::nullopt;
+      // Window reset times alone do not establish a block for this account and model.
+      if (const auto proof = quota::claudeCodePoolProofForModel(state, account, model, nowMs);
+          proof && proof->kind == "quota_exhausted") return proof->expires_at_ms;
+      if (state.cooldown_until_ms && *state.cooldown_until_ms > nowMs) return state.cooldown_until_ms;
+      return std::nullopt;
     }
 
     void setRetryAfter(rt::Response& response, std::optional<double> retryAtMs) {
@@ -273,7 +269,7 @@ namespace uos::paid_fallback::claude_code_route {
       for (const auto& state : view.states) {
         if (!accountEligible(selection, state) || !state.quota) continue;
         const auto candidate = claudeRetryAtMs(*state.quota, state.account, options.model, nowMs);
-        if (candidate) until = std::max(until.value_or(0), *candidate);
+        if (candidate) until = std::min(until.value_or(*candidate), *candidate);
       }
       return until;
     }
@@ -419,7 +415,12 @@ namespace uos::paid_fallback::claude_code_route {
     rt::Promise<access::ClaudeCodeAccessPolicy> loading(access::loadClaudeCodeAccessPolicy(store, options.env));
     const auto policy = co_await loading.wait();
     const auto keyId = options.usageContext ? options.usageContext->keyId : std::nullopt;
-    if (!keyId || keyId->empty() || std::find(policy.allowed_key_ids.begin(), policy.allowed_key_ids.end(), *keyId) == policy.allowed_key_ids.end()) co_return std::nullopt;
+    if (!keyId || keyId->empty() || std::find(policy.allowed_key_ids.begin(), policy.allowed_key_ids.end(), *keyId) == policy.allowed_key_ids.end()) {
+      // A subscription-only Claude attempt must never fall through to Codex.
+      if (paidFallbackDisabled(options))
+        co_return claudeLocalError(claude::ClaudeCodeError("This API key is not allowed to use the Claude subscription.", "claude_code_access_denied", 403));
+      co_return std::nullopt;
+    }
     rt::Promise<std::optional<telemetry::RoutedResponsesUpstream>> serving(runClaudePool(store, body, options, *keyId, selection));
     const auto result = co_await serving.wait();
     co_return result;
