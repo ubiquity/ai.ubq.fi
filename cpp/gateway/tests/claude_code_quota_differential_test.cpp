@@ -228,6 +228,22 @@ namespace {
   }
 }
 
+TEST("Claude: a warning on a partially used window cannot turn a transient 429 into weekly exhaustion") {
+  for (const auto* status : {"allowed_warning", "unknown"}) {
+    const auto warning = observed({{"anthropic-ratelimit-unified-7d-status", status},
+                                   {"anthropic-ratelimit-unified-7d-utilization", "0.09"},
+                                   {"anthropic-ratelimit-unified-7d-reset", "1700086400"}}, NOW);
+    ASSERT(warning.has_value());
+    EXPECT(!quota::claudeCodeExhaustionFromResponse(429, warning));
+  }
+  const auto mixed = observed({{"anthropic-ratelimit-unified-5h-status", "allowed_warning"},
+                               {"anthropic-ratelimit-unified-7d-status", "rejected"},
+                               {"anthropic-ratelimit-unified-7d-reset", "1700086400"}}, NOW);
+  const auto blocked = quota::claudeCodeExhaustionFromResponse(429, mixed);
+  ASSERT(blocked.has_value());
+  EXPECT_EQ(blocked->window, std::string("7d"));
+}
+
 TEST("pure quota helpers match the TS") {
   for (const json::value& item : pureCases("observe")) {
     const json::value& input = item.at("input");

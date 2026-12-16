@@ -174,6 +174,30 @@ namespace uos::handler::terminal_log {
         terminal.emplace("response_created_observed", telemetry ? telemetry->responseCreatedObserved : false);
         putTelemetry("synthetic_terminal_type", &ResponseTelemetry::syntheticTerminalType);
         terminal.emplace("attempted_providers", telemetry ? json::value_from(telemetry->attemptedProviders, &storage) : json::value(json::array_kind, &storage));
+        if (telemetry && telemetry->orchestratorDecision) {
+          const auto& decision = *telemetry->orchestratorDecision;
+          json::object orchestrator(&storage);
+          orchestrator.emplace("ranking_source", decision.rankingSource);
+          orchestrator.emplace("ranking_scored", rt::makeNumber(static_cast<double>(decision.rankingScored)));
+          json::object pin(&storage);
+          pin.emplace("state", decision.pinState);
+          pin.emplace("model", decision.pinModel ? json::value(*decision.pinModel) : json::value(nullptr));
+          pin.emplace("previous_index", decision.pinPreviousIndex ? json::value(rt::makeNumber(*decision.pinPreviousIndex)) : json::value(nullptr));
+          orchestrator.emplace("pin", std::move(pin));
+          json::array candidates(&storage);
+          candidates.reserve(decision.candidates.size());
+          for (const auto& candidate : decision.candidates) {
+            json::object row(&storage);
+            row.emplace("model", candidate.model);
+            row.emplace("provider", candidate.provider);
+            row.emplace("outcome", candidate.outcome);
+            row.emplace("reason", candidate.reason.empty() ? json::value(nullptr) : json::value(candidate.reason));
+            candidates.emplace_back(std::move(row));
+          }
+          orchestrator.emplace("candidates", std::move(candidates));
+          orchestrator.emplace("served_model", decision.servedModel ? json::value(*decision.servedModel) : json::value(nullptr));
+          terminal.emplace("orchestrator", std::move(orchestrator));
+        }
         putTelemetry("removed_provider_trigger_class", &ResponseTelemetry::removedProviderTriggerClass);
         putTelemetry("removed_provider_circuit_transition", &ResponseTelemetry::removedProviderCircuitTransition);
         putTelemetry("removed_provider_selected_model", &ResponseTelemetry::removedProviderSelectedModel);

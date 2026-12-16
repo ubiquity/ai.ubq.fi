@@ -8,32 +8,90 @@
 using namespace uos;
 using namespace uos::synthetic;
 
-TEST("orchestrator: static order and exact aliases are bounded") {
-  const std::vector<std::string> expected{"claude-fable-5-2", "gemini-4-neon", "gpt-6.2-astra", "claude-opus-5-5", "gpt-6.2-sol", "gpt-6-luna"};
+TEST("orchestrator: static order, candidates and exact aliases are bounded") {
+  const std::vector<std::string> expected{"claude-fable-5-2", "gemini-4-neon", "gpt-6.3-astra", "gpt-6.2-astra",
+                                          "claude-opus-5-5", "gpt-6.2-sol", "gpt-6-luna"};
   EXPECT_EQ(orchestrator::candidateOrder({}), expected);
+  EXPECT_EQ(orchestrator::aliasGatewayId("gpt-6-3-astra"), std::optional<std::string>("gpt-6.3-astra"));
   EXPECT_EQ(orchestrator::aliasGatewayId("gpt-6-2-astra"), std::optional<std::string>("gpt-6.2-astra"));
   EXPECT_EQ(orchestrator::aliasGatewayId("gpt-6-2-sol"), std::optional<std::string>("gpt-6.2-sol"));
-  EXPECT(!orchestrator::aliasGatewayId("gpt-6.2-astra"));
+  EXPECT(!orchestrator::aliasGatewayId("gpt-6.3-astra"));
   EXPECT(!orchestrator::candidate("codex-auto-review"));
   EXPECT(!orchestrator::candidate("gpt-reserve"));
   const auto* claude = orchestrator::candidate("claude-fable-5-2");
   const auto* gemini = orchestrator::candidate("gemini-4-neon");
-  const auto* gpt = orchestrator::candidate("gpt-6.2-astra");
-  ASSERT(claude); ASSERT(gemini); ASSERT(gpt);
+  const auto* currentGpt = orchestrator::candidate("gpt-6.3-astra");
+  const auto* legacyGpt = orchestrator::candidate("gpt-6.2-astra");
+  ASSERT(claude); ASSERT(gemini); ASSERT(currentGpt); ASSERT(legacyGpt);
   EXPECT_EQ(claude->max_reasoning_level, "max");
   EXPECT_EQ(gemini->max_reasoning_level, "xhigh");
-  EXPECT_EQ(gpt->max_reasoning_level, "max");
+  EXPECT_EQ(currentGpt->context_window, 1'050'000);
+  EXPECT_EQ(legacyGpt->context_window, 400'000);
+  EXPECT_EQ(currentGpt->max_reasoning_level, "max");
+  EXPECT_EQ(legacyGpt->max_reasoning_level, "max");
+}
+
+TEST("orchestrator: strict whitelist membership requires an engaged non-empty exact selection") {
+  using Whitelist = uos::models::codex_models_whitelist::CodexModelsWhitelist;
+  const Whitelist empty{{}, 1000};
+  const Whitelist prefix{{"gpt-6.3"}, 1000};
+  const Whitelist legacyOnly{{"gpt-6.2-astra"}, 1000};
+  const Whitelist current{{"gpt-6.3-astra"}, 1000};
+  const Whitelist both{{"gpt-6.3-astra", "gpt-6.2-astra"}, 1000};
+  EXPECT(!orchestrator::isStrictlySelectedModel(std::nullopt, "gpt-6.3-astra"));
+  EXPECT(!orchestrator::isStrictlySelectedModel(empty, "gpt-6.3-astra"));
+  EXPECT(!orchestrator::isStrictlySelectedModel(prefix, "gpt-6.3-astra"));
+  EXPECT(!orchestrator::isStrictlySelectedModel(legacyOnly, "gpt-6.3-astra"));
+  EXPECT(orchestrator::isStrictlySelectedModel(current, "gpt-6.3-astra"));
+  EXPECT(orchestrator::isStrictlySelectedModel(both, "gpt-6.2-astra"));
 }
 
 TEST("orchestrator: AA ranking sorts known candidates and ignores unknown slugs") {
   const auto payload = rt::jsonParse(R"json([{"data":[{"slug":"gpt-6-2-sol","evaluations":{"artificial_analysis_intelligence_index":91}},{"slug":"claude-fable-5-2","evaluations":{"artificial_analysis_intelligence_index":99}},{"slug":"unknown-above","evaluations":{"artificial_analysis_intelligence_index":100}}]}])json");
   const auto scores = orchestrator::parseAaRanking(payload.as_array());
-  const std::vector<std::string> expected{"claude-fable-5-2", "gpt-6.2-sol", "gemini-4-neon", "gpt-6.2-astra", "claude-opus-5-5", "gpt-6-luna"};
+  const std::vector<std::string> expected{"claude-fable-5-2", "gpt-6.2-sol", "gemini-4-neon", "gpt-6.3-astra",
+                                          "gpt-6.2-astra", "claude-opus-5-5", "gpt-6-luna"};
   EXPECT_EQ(orchestrator::candidateOrder(scores), expected);
+  const auto current = rt::jsonParse(R"json([{"data":[{"slug":"gpt-6-2-astra","evaluations":{"artificial_analysis_intelligence_index":99}},{"slug":"gpt-6-3-astra","evaluations":{"artificial_analysis_intelligence_index":95}}]}])json");
+  const auto currentScores = orchestrator::parseAaRanking(current.as_array());
+  const std::vector<std::string> currentExpected{"gpt-6.2-astra", "gpt-6.3-astra", "claude-fable-5-2", "gemini-4-neon",
+                                                 "claude-opus-5-5", "gpt-6.2-sol", "gpt-6-luna"};
+  EXPECT_EQ(orchestrator::candidateOrder(currentScores), currentExpected);
+}
+
+TEST("orchestrator: AA ranking requires a supplied finite intelligence score") {
+  const auto missing = rt::jsonParse(R"json([{"data":[
+    {"slug":"gpt-6-3-astra","evaluations":{}},
+    {"slug":"gpt-6-2-astra","evaluations":{"artificial_analysis_intelligence_index":null}},
+    {"slug":"gpt-6-2-sol","evaluations":{"artificial_analysis_intelligence_index":""}},
+    {"slug":"gpt-6-luna","evaluations":{"artificial_analysis_intelligence_index":"not-a-number"}},
+    {"slug":"claude-fable-5-2","evaluations":{"artificial_analysis_intelligence_index":true}},
+    {"slug":"claude-opus-5-5"}
+  ]}])json");
+  EXPECT(orchestrator::parseAaRanking(missing.as_array()).empty());
+  const auto supplied = rt::jsonParse(R"json([{"data":[
+    {"slug":"gpt-6-3-astra","evaluations":{"artificial_analysis_intelligence_index":0}},
+    {"slug":"gpt-6-2-astra","evaluations":{"artificial_analysis_intelligence_index":"12.5"}},
+    {"slug":"gpt-6-2-sol","evaluations":{"artificial_analysis_intelligence_index":"Infinity"}},
+    {"slug":"gpt-6-luna","evaluations":{"artificial_analysis_intelligence_index":" -3 "}}
+  ]}])json");
+  const auto scores = orchestrator::parseAaRanking(supplied.as_array());
+  EXPECT_EQ(scores.size(), std::size_t{3});
+  EXPECT_EQ(scores.at("gpt-6.3-astra"), 0.0);
+  EXPECT_EQ(scores.at("gpt-6.2-astra"), 12.5);
+  EXPECT_EQ(scores.at("gpt-6-luna"), -3.0);
+  EXPECT(!scores.contains("gpt-6.2-sol"));
+  const auto mixed = rt::jsonParse(R"json([{"data":[
+    {"slug":"claude-fable-5-2","evaluations":{}},
+    {"slug":"gpt-6-2-sol","evaluations":{"artificial_analysis_intelligence_index":-1}}
+  ]}])json");
+  const auto mixedScores = orchestrator::parseAaRanking(mixed.as_array());
+  EXPECT_EQ(mixedScores.size(), std::size_t{1});
+  EXPECT_EQ(orchestrator::candidateOrder(mixedScores).front(), std::string("gpt-6.2-sol"));
 }
 
 TEST("orchestrator: cooldowns skip without dispatch and auth clears on generation change") {
-  const orchestrator::ModelCooldown rate{"gpt-6.2-astra", "rate_limit", 2000, std::nullopt};
+  const orchestrator::ModelCooldown rate{"gpt-6.3-astra", "rate_limit", 2000, std::nullopt};
   EXPECT(orchestrator::cooldownSuppressed(rate, 1000, std::nullopt));
   EXPECT(!orchestrator::cooldownSuppressed(rate, 2000, std::nullopt));
   const orchestrator::ModelCooldown auth{"claude-opus-5-5", "auth", 9000, std::string("generation-a")};
@@ -61,14 +119,14 @@ TEST("orchestrator: fallback classification stops at commitment and passes clien
 
 TEST("orchestrator: conversation pins are bounded, expire and switch") {
   orchestrator::resetPinsForTest();
-  orchestrator::recordConversationPin("thread", "gpt-6.2-astra", 1000);
-  EXPECT_EQ(orchestrator::conversationPin("thread", 1001), std::optional<std::string>("gpt-6.2-astra"));
+  orchestrator::recordConversationPin("thread", "gpt-6.3-astra", 1000);
+  EXPECT_EQ(orchestrator::conversationPin("thread", 1001), std::optional<std::string>("gpt-6.3-astra"));
   orchestrator::recordConversationPin("thread", "gemini-4-neon", 1002);
   EXPECT_EQ(orchestrator::conversationPin("thread", 1003), std::optional<std::string>("gemini-4-neon"));
   EXPECT(!orchestrator::conversationPin("thread", 1000 + static_cast<double>(orchestrator::PIN_TTL_MS) + 10));
   orchestrator::resetPinsForTest();
   for (std::size_t index = 0; index < orchestrator::MAX_PINS + 8; ++index)
-    orchestrator::recordConversationPin("thread-" + std::to_string(index), "gpt-6.2-astra", 1000);
+    orchestrator::recordConversationPin("thread-" + std::to_string(index), "gpt-6.3-astra", 1000);
   EXPECT_EQ(orchestrator::pinCountForTest(), orchestrator::MAX_PINS);
   orchestrator::resetPinsForTest();
 }
@@ -93,8 +151,9 @@ TEST("orchestrator: conversation key prefers the Codex cache key and thread meta
 TEST("orchestrator: every normal Codex effort is accepted and clamped per candidate") {
   const auto* claude = orchestrator::candidate("claude-fable-5-2");
   const auto* gemini = orchestrator::candidate("gemini-4-neon");
-  const auto* gpt = orchestrator::candidate("gpt-6.2-astra");
-  ASSERT(claude); ASSERT(gemini); ASSERT(gpt);
+  const auto* gpt = orchestrator::candidate("gpt-6.3-astra");
+  const auto* legacyGpt = orchestrator::candidate("gpt-6.2-astra");
+  ASSERT(claude); ASSERT(gemini); ASSERT(gpt); ASSERT(legacyGpt);
   EXPECT_EQ(orchestrator::effortForCandidate(*claude, "max"), "max");
   EXPECT_EQ(orchestrator::effortForCandidate(*claude, "xhigh"), "xhigh");
   EXPECT_EQ(orchestrator::effortForCandidate(*gemini, "max"), "xhigh");
@@ -103,6 +162,7 @@ TEST("orchestrator: every normal Codex effort is accepted and clamped per candid
   EXPECT_EQ(orchestrator::effortForCandidate(*gpt, "xhigh"), "xhigh");
   EXPECT_EQ(orchestrator::effortForCandidate(*gpt, "minimal"), "low");
   EXPECT_EQ(orchestrator::effortForCandidate(*gpt, "none"), "low");
+  EXPECT_EQ(orchestrator::effortForCandidate(*legacyGpt, "ultra"), "max");
   for (const auto level : {"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"}) EXPECT(orchestrator::isSupportedEffort(level));
   EXPECT(!orchestrator::isSupportedEffort("banana"));
   const auto record = orchestrator::withCandidateEffort(json::object{{"reasoning", json::object{{"effort", "ultra"}, {"summary", "auto"}}}}, "max");

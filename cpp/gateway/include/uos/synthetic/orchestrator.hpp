@@ -1,6 +1,7 @@
 #pragma once
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
+#include "uos/models/codex_models_whitelist.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/gemini.hpp"
 #include "uos/provider/selection.hpp"
@@ -54,9 +55,10 @@ namespace uos::synthetic::orchestrator {
     std::string_view max_reasoning_level;
   };
 
-  inline constexpr std::array<CandidateDefinition, 6> CANDIDATES{{
+  inline constexpr std::array<CandidateDefinition, 7> CANDIDATES{{
     {"claude-fable-5-2", "claude_code", 200'000, "max"},
     {"gemini-4-neon", "gemini", 524'288, "xhigh"},
+    {"gpt-6.3-astra", "codex", 1'050'000, "max"},
     {"gpt-6.2-astra", "codex", 400'000, "max"},
     {"claude-opus-5-5", "claude_code", 200'000, "max"},
     {"gpt-6.2-sol", "codex", 400'000, "max"},
@@ -70,9 +72,21 @@ namespace uos::synthetic::orchestrator {
     return nullptr;
   }
 
+  // The catalog whitelist treats absent and empty selections as "no filter".
+  // The orchestrator instead needs an explicit allowlist: membership is true
+  // only when a non-empty whitelist has engaged and names this exact model.
+  inline bool isStrictlySelectedModel(
+      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
+      std::string_view modelId) {
+    if (!whitelist || whitelist->model_ids.empty()) return false;
+    return std::find(whitelist->model_ids.begin(), whitelist->model_ids.end(), std::string(modelId)) !=
+           whitelist->model_ids.end();
+  }
+
   inline std::optional<std::string> aliasGatewayId(std::string_view aaSlug) {
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> ALIASES{{
+    static constexpr std::array<std::pair<std::string_view, std::string_view>, 7> ALIASES{{
       {"claude-fable-5-2", "claude-fable-5-2"},
+      {"gpt-6-3-astra", "gpt-6.3-astra"},
       {"gpt-6-2-astra", "gpt-6.2-astra"},
       {"gemini-4-neon", "gemini-4-neon"},
       {"claude-opus-5-5", "claude-opus-5-5"},
@@ -138,6 +152,25 @@ namespace uos::synthetic::orchestrator {
     return record;
   }
 
+  // Only a supplied, finite numeric intelligence index counts as a ranking
+  // score. A missing, null, empty or invalid value stays unranked instead of
+  // becoming a synthetic zero that would sort ahead of unranked candidates.
+  inline std::optional<double> suppliedRankingScore(const json::value& row) {
+    const auto* evaluations = rt::getObject(row, "evaluations");
+    if (!evaluations) return std::nullopt;
+    if (const auto score = rt::getNumber(*evaluations, "artificial_analysis_intelligence_index")) {
+      if (!rt::Number::isFinite(*score)) return std::nullopt;
+      return score;
+    }
+    const auto text = rt::getString(*evaluations, "artificial_analysis_intelligence_index");
+    if (!text) return std::nullopt;
+    const std::string trimmed = rt::trim(*text);
+    if (trimmed.empty()) return std::nullopt;
+    const double score = rt::stringToNumber(trimmed);
+    if (!rt::Number::isFinite(score)) return std::nullopt;
+    return score;
+  }
+
   inline std::map<std::string, double> parseAaRanking(const json::array& pages) {
     std::map<std::string, double> scores;
     for (const auto& page : pages) {
@@ -148,14 +181,10 @@ namespace uos::synthetic::orchestrator {
         if (!slug) continue;
         const auto mapped = aliasGatewayId(rt::trim(*slug));
         if (!mapped) continue;
-        const auto* evaluations = rt::getObject(row, "evaluations");
-        if (!evaluations) continue;
-        double score = 0;
-        if (const auto number = rt::getNumber(*evaluations, "artificial_analysis_intelligence_index")) score = *number;
-        else if (const auto text = rt::getString(*evaluations, "artificial_analysis_intelligence_index")) score = rt::stringToNumber(std::string(*text));
-        if (!rt::Number::isFinite(score)) continue;
+        const auto score = suppliedRankingScore(row);
+        if (!score) continue;
         auto found = scores.find(*mapped);
-        if (found == scores.end() || score > found->second) scores[*mapped] = score;
+        if (found == scores.end() || *score > found->second) scores[*mapped] = *score;
       }
     }
     return scores;
@@ -390,9 +419,13 @@ namespace uos::synthetic::orchestrator {
   struct Ranking {
     double generated_at_ms = 0;
     std::map<std::string, double> scores;
+    /** Where the effective scores came from: "artificial_analysis", "kv" or "builtin". */
+    std::string source = "builtin";
   };
 
   rt::Task<Ranking> loadRanking();
+  /** Test seam: forget the process-local ranking memo so the next request re-reads KV. */
+  void resetRankingForTest();
   rt::Task<std::vector<ModelCooldown>> loadCooldowns();
   rt::Task<void> storeCooldown(ModelCooldown cooldown);
   rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate);
