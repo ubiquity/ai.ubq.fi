@@ -576,9 +576,12 @@ ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the mil
     rt::RequestInit init;
     init.method = "GET";
     init.headers = rt::Headers{{"authorization", "Bearer " + fixture.token}, {"user-agent", "codex_cli_rs/0.177.4"}};
-    auto response = co_await rt::fetch(fixture.gatewayOrigin + "/v1/models?client_version=0.177.4", std::move(init));
-    const auto body = co_await response.json();
-    if (response.status() != 200) throw rt::JsError("catalog HTTP " + std::to_string(response.status()) + ": " + rt::jsonStringify(body));
+    auto fetching = rt::fetch(fixture.gatewayOrigin + "/v1/models?client_version=0.177.4", std::move(init));
+    auto response = co_await std::move(fetching);
+    auto reading = response.text();
+    const auto text = co_await std::move(reading);
+    if (response.status() != 200) throw rt::JsError("catalog HTTP " + std::to_string(response.status()) + ": " + text.substr(0, 300));
+    const auto body = rt::jsonParse(text);
     const auto* models = rt::getArray(body, "models");
     ASSERT(models);
     const auto found = std::find_if(models->begin(), models->end(), [](const auto& row) {
