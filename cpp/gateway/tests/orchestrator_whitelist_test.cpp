@@ -3,6 +3,7 @@
 // the current Astra candidate, using the loopback HTTP fixture and the OS
 // sandbox supplied by tools/macos-build.sh or the portable test driver.
 #include "tests/helpers/loopback_http.hpp"
+#include "tests/helpers/responses_conformance_client.hpp"
 #include "uos/codex/account_routing.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
@@ -570,6 +571,7 @@ ASYNC_TEST("orchestrator whitelist: a nonempty candidate-less list rejects befor
 }
 
 ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the million-token contract") {
+  uos::tests::helpers::responses_conformance_client::stageGatewayAssets();
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
     co_await fixture.seed({std::string(CURRENT_ASTRA)}, std::vector<std::string>{"ubiquity/orchestrator", std::string(CURRENT_ASTRA)});
     co_await fixture.start();
