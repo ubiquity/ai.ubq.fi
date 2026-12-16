@@ -1,5 +1,13 @@
 # Gateway decisions
 
+## 2026-12-16 — Orchestrator 1M pool and Gemini removal
+
+The synthetic `ubiquity/orchestrator` route now advertises the minimum context window of its eligible pool, 1,000,000 tokens, with the existing 95 percent effective context setting (950,000 effective tokens) and the normal derived 900,000-token compaction threshold. The pool is `claude-fable-5-2` (1,000,000 tokens), `gpt-6.3-astra` (1,050,000), `claude-opus-5-5` (1,000,000), `gpt-6.2-sol` (1,050,000) and `gpt-6-luna` (1,050,000), following the verified Codex model catalog.
+
+Google/Gemini is removed from the orchestrator candidate pool, ranking aliases, readiness checks, fallback plan, cooldown generation and telemetry. The explicit admin whitelist remains required and cannot reintroduce a candidate outside this pool. Direct Gemini catalog and inference routes are unchanged.
+
+`gpt-6.2-astra` remains directly addressable but is excluded from the orchestrator pool because its 400,000-token capacity is unverified and the model is deselected. Conversation pins for removed models cannot restore them.
+
 ## 2026-12-15 — Orchestrator candidates require explicit admin whitelist approval
 
 The synthetic `ubiquity/orchestrator` route now attempts only models selected in the effective admin model whitelist stored at `uos_ai/codex_models_whitelist`. The route reads that whitelist on every request with strong consistency, so narrowing the selection takes effect on the next request. For the orchestrator the whitelist is explicit-only: an absent, null, empty, malformed or unreadable whitelist fails closed with HTTP 503 before any upstream attempt. Provider enablement, Artificial Analysis ranking, a stale conversation pin, fallback order, defaults and retries cannot add an unapproved candidate. The whitelist remains a catalog visibility filter for direct model requests and does not gate them; this change is scoped to the orchestrator route.

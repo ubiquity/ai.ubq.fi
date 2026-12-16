@@ -35,7 +35,6 @@
 #include "uos/rt/text_codec.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/env.hpp"
-#include "uos/subscription/gemini.hpp"
 #include "uos/provider/claude_code_access.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
@@ -577,7 +576,6 @@ namespace {
       for (const auto& candidate : CANDIDATES) {
         if (candidate.id != gateway) continue;
         if (candidate.id == "gpt-6.3-astra") slug = "gpt-6-3-astra";
-        else if (candidate.id == "gpt-6.2-astra") slug = "gpt-6-2-astra";
         else if (candidate.id == "gpt-6.2-sol") slug = "gpt-6-2-sol";
         else slug = std::string(candidate.id);
         break;
@@ -730,9 +728,9 @@ rt::Task<void> storeCooldown(ModelCooldown cooldown) {
   }
 }
 
-rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan, bool gemini_ready,
-                                                 const openai_telemetry::UsageContext* usageContext,
-                                                 std::map<std::string, std::string>* skipped_reasons) {
+rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan,
+                                           const openai_telemetry::UsageContext* usageContext,
+                                           std::map<std::string, std::string>* skipped_reasons) {
   const auto has = [&plan](std::string_view provider) {
     return std::any_of(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; });
   };
@@ -861,7 +859,6 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
     }
   }
 
-  if (has("gemini") && !gemini_ready) erase("gemini", "gemini_not_ready");
 }
 
 rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate_value) {
@@ -886,11 +883,6 @@ rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinitio
       }
       co_return std::string("claude:") + rt::numberToString(store->updated_at_ms);
     }
-    if (candidate_value.provider == "gemini") {
-      auto reading = kv->get(uos::subscription::gemini::geminiSubscriptionRosterKey());
-      const auto entry = co_await std::move(reading);
-      if (entry.versionstamp) co_return std::string("gemini:") + *entry.versionstamp;
-    }
   } catch (...) {
   }
   co_return std::nullopt;
@@ -906,7 +898,6 @@ namespace {
   std::string providerRoute(std::string_view provider) {
     if (provider == "codex") return "chatgpt_codex";
     if (provider == "claude_code") return "claude_code";
-    if (provider == "gemini") return "gemini";
     return std::string(provider);
   }
 
@@ -1016,12 +1007,9 @@ namespace {
     co_return Gated{true, replayPreparedResponses(std::move(response), *prepared)};
   }
 
-  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition& candidate_value, std::string model,
+  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition&, std::string model,
                                          json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
     rawRecord["model"] = model;
-    if (candidate_value.provider == "gemini") {
-      co_return co_await provider::gemini::handleGeminiResponses(req, rawRecord, model, usageContext);
-    }
     openai_telemetry::UsageContext context;
     if (usageContext) context = *usageContext;
     // Even a direct handler call with no telemetry context must disable the
@@ -1143,12 +1131,10 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     co_return unavailableResponse("The model whitelist selects no orchestrator candidate.");
   }
   bool selects_any_enabled_candidate = false;
-  bool selects_enabled_gemini = false;
   for (const auto& value : CANDIDATES) {
     if (!isStrictlySelectedModel(whitelist, value.id)) continue;
     if (!provider::selection::isProviderEnabled(value.provider, selection)) continue;
     selects_any_enabled_candidate = true;
-    if (value.provider == "gemini") selects_enabled_gemini = true;
   }
   // Deny before ranking, pin evaluation or any provider readiness probe when
   // the effective whitelist cannot select an enabled candidate. The trace
@@ -1160,12 +1146,6 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     });
     co_return unavailableResponse("The model whitelist selects no eligible orchestrator candidate.");
   }
-  // Probe Gemini readiness only when a selected candidate actually belongs to
-  // the Gemini provider; readiness can adopt CLI credentials and write the
-  // durable roster. A Codex-only request must leave that unrelated state alone.
-  bool gemini_ready = false;
-  if (selects_enabled_gemini) gemini_ready = co_await provider::gemini::geminiSubscriptionReady();
-
   auto ranking = co_await loadRanking();
   auto order = candidateOrder(ranking.scores);
   // Only whitelisted, enabled candidates enter the plan. Pins can reorder
@@ -1182,10 +1162,6 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     }
     if (!isStrictlySelectedModel(whitelist, value->id)) {
       skipped_reasons[id] = "whitelist_excluded";
-      continue;
-    }
-    if (value->provider == "gemini" && !gemini_ready) {
-      skipped_reasons[id] = "gemini_not_ready";
       continue;
     }
     plan.push_back(value);
@@ -1217,7 +1193,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     }
     co_return unavailableResponse("The model whitelist selects no eligible orchestrator candidate.");
   }
-  co_await filterUnavailableCandidates(plan, gemini_ready, usageContext, &skipped_reasons);
+  co_await filterUnavailableCandidates(plan, usageContext, &skipped_reasons);
   if (plan.empty()) {
     if (telemetry) {
       openai_telemetry::OrchestratorDecisionTelemetry decision;
