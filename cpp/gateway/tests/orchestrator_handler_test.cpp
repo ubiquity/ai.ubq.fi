@@ -8,6 +8,7 @@
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
 #include "uos/openai_telemetry.hpp"
+#include "uos/provider/anthropic_responses.hpp"
 #include "uos/provider/claude_code_access.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_credentials.hpp"
@@ -2211,5 +2212,171 @@ ASYNC_TEST("orchestrator handler: reasoning replay coalesces only contiguous ide
   EXPECT_EQ(tokens, expected);
   EXPECT_EQ(numbered, std::size_t{14});
   EXPECT_EQ(events.back().type, std::string("response.completed"));
+  co_await rt::sleep(1);
+}
+
+
+namespace {
+  rt::Task<std::vector<ResponsesEvent>> collectResponsesEvents(rt::Response response) {
+    const std::optional<rt::ByteStream> body = response.body();
+    ASSERT(body.has_value());
+    auto iterator = uos::responses_stream::readResponsesStream(*body);
+    std::vector<ResponsesEvent> events;
+    for (;;) {
+      ScriptedNext next = co_await iterator.next();
+      if (next.done) break;
+      ASSERT(next.value.has_value());
+      events.push_back(std::move(*next.value));
+    }
+    co_return events;
+  }
+}
+
+ASYNC_TEST("orchestrator handler: real Claude translated thinking delta frames coalesce after response id inheritance") {
+  constexpr std::string_view CLAUDE_MODEL = "claude-fable-5-2";
+  constexpr std::string_view CLAUDE_RESPONSE_ID = "resp_msgclaudethink";
+  constexpr std::size_t THINKING_DELTAS = 64;
+
+  std::vector<std::string> chunks;
+  chunks.reserve(THINKING_DELTAS);
+  for (std::size_t index = 0; index < THINKING_DELTAS; ++index) {
+    if (index == 0) chunks.emplace_back("思考é");
+    else if (index + 1 == THINKING_DELTAS) chunks.emplace_back("🧠 end");
+    else chunks.emplace_back("思" + std::to_string(index) + "é ");
+  }
+  std::string expectedReasoning;
+  for (const std::string& chunk : chunks) expectedReasoning += chunk;
+  const std::string visibleText = "VISIBLE_ANSWER";
+
+  std::string anthropicSse;
+  const auto emit = [&anthropicSse](std::string_view type, json::object fields) {
+    fields["type"] = std::string(type);
+    anthropicSse += "event: " + std::string(type) + "\ndata: " + rt::jsonStringify(json::value(fields)) + "\n\n";
+  };
+  emit("message_start", json::object{{"message", json::object{{"id", "msg_claude_think"}, {"type", "message"}, {"role", "assistant"},
+      {"model", std::string(CLAUDE_MODEL)}, {"content", json::array{}},
+      {"usage", json::object{{"input_tokens", 15}, {"output_tokens", 0}}}}}});
+  emit("content_block_start", json::object{{"index", 0}, {"content_block", json::object{{"type", "thinking"}, {"thinking", ""}}}});
+  for (const std::string& chunk : chunks)
+    emit("content_block_delta", json::object{{"index", 0}, {"delta", json::object{{"type", "thinking_delta"}, {"thinking", chunk}}}});
+  emit("content_block_stop", json::object{{"index", 0}});
+  emit("content_block_start", json::object{{"index", 1}, {"content_block", json::object{{"type", "text"}, {"text", ""}}}});
+  emit("content_block_delta", json::object{{"index", 1}, {"delta", json::object{{"type", "text_delta"}, {"text", "VISIBLE_"}}}});
+  emit("content_block_delta", json::object{{"index", 1}, {"delta", json::object{{"type", "text_delta"}, {"text", "ANSWER"}}}});
+  emit("content_block_stop", json::object{{"index", 1}});
+  emit("message_delta", json::object{{"delta", json::object{{"stop_reason", "end_turn"}, {"stop_sequence", nullptr}}}, {"usage", json::object{{"output_tokens", 42}}}});
+  emit("message_stop", json::object{});
+
+  // Observe the real translator output before the orchestrator replay coalesces it.
+  uos::provider::anthropic_responses::AnthropicResponsesOptions probeOptions;
+  probeOptions.model = std::string(CLAUDE_MODEL);
+  rt::Response probeInput(anthropicSse, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  const rt::Response translated = co_await uos::provider::anthropic_responses::normalizeAnthropicResponsesResponse(std::move(probeInput), std::move(probeOptions));
+  const std::vector<ResponsesEvent> translatedEvents = co_await collectResponsesEvents(translated);
+  std::size_t reasoningDeltasBefore = 0;
+  std::size_t reasoningDeltasWithResponseId = 0;
+  std::string translatedReasoning;
+  for (const ResponsesEvent& event : translatedEvents) {
+    if (event.type == "response.created") {
+      const auto* responseValue = rt::getObject(event.value, "response");
+      ASSERT(responseValue);
+      EXPECT_EQ(rt::getString(*responseValue, "id"), std::optional<std::string_view>(CLAUDE_RESPONSE_ID));
+    }
+    if (event.type != "response.reasoning_summary_text.delta") continue;
+    ++reasoningDeltasBefore;
+    if (rt::hasOwn(event.value, "response_id")) ++reasoningDeltasWithResponseId;
+    translatedReasoning += rt::getString(event.value, "delta").value_or("");
+  }
+  EXPECT_EQ(reasoningDeltasBefore, THINKING_DELTAS);
+  EXPECT_EQ(reasoningDeltasWithResponseId, std::size_t{0});
+  EXPECT_EQ(translatedReasoning, expectedReasoning);
+
+  // Replay the same Anthropic Messages SSE through the real Claude Code provider and orchestrator.
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == ASTRA) return servedSse(model);
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  upstream.claude_models = {std::string(CLAUDE_MODEL), "claude-opus-5-5"};
+  int claudeCalls = 0;
+  upstream.claude_handler = [&](const json::object& body) {
+    ++claudeCalls;
+    EXPECT_EQ(rt::getString(body, "model"), std::optional<std::string_view>(CLAUDE_MODEL));
+    return rt::Response(anthropicSse, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  auto context = paid_context("orchestrator-claude-thinking");
+  const rt::Response response = co_await uos::responses_handler::handleResponses(request("orchestrator-claude-thinking", "high"), &context);
+  ASSERT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(CLAUDE_MODEL)));
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(std::string(CLAUDE_MODEL) + ":served"));
+  EXPECT_EQ(claudeCalls, 1);
+  EXPECT(upstream.models.empty());
+  EXPECT(upstream.paid.empty());
+
+  const std::vector<ResponsesEvent> events = co_await collectResponsesEvents(response);
+  std::size_t reasoningDeltasAfter = 0;
+  std::size_t visibleDeltas = 0;
+  std::size_t terminals = 0;
+  std::string mergedReasoning;
+  std::string visible;
+  std::optional<std::string_view> createdId;
+  std::optional<std::string_view> completedId;
+  for (std::size_t index = 0; index < events.size(); ++index) {
+    const ResponsesEvent& event = events[index];
+    EXPECT_EQ(rt::getNumber(event.value, "sequence_number"), std::optional<double>(static_cast<double>(index)));
+    if (event.type == "response.created") {
+      const auto* responseValue = rt::getObject(event.value, "response");
+      ASSERT(responseValue);
+      createdId = rt::getString(*responseValue, "id");
+    }
+    if (event.type == "response.reasoning_summary_text.delta") {
+      ++reasoningDeltasAfter;
+      mergedReasoning += rt::getString(event.value, "delta").value_or("");
+      EXPECT(!rt::hasOwn(event.value, "response_id"));
+      EXPECT_EQ(rt::getString(event.value, "item_id"), std::optional<std::string_view>("rs_resp_msgclaudethink_0"));
+      EXPECT_EQ(rt::getNumber(event.value, "output_index"), std::optional<double>(0));
+      EXPECT_EQ(rt::getNumber(event.value, "summary_index"), std::optional<double>(0));
+    }
+    if (event.type == "response.reasoning_summary_text.done")
+      EXPECT_EQ(rt::getString(event.value, "text"), std::optional<std::string_view>(expectedReasoning));
+    if (event.type == "response.output_text.delta") {
+      ++visibleDeltas;
+      visible += rt::getString(event.value, "delta").value_or("");
+    }
+    if (event.type == "response.output_text.done")
+      EXPECT_EQ(rt::getString(event.value, "text"), std::optional<std::string_view>(visibleText));
+    if (event.terminal) {
+      ++terminals;
+      EXPECT_EQ(event.type, std::string("response.completed"));
+      EXPECT_EQ(index + 1, events.size());
+      const auto* responseValue = rt::getObject(event.value, "response");
+      ASSERT(responseValue);
+      completedId = rt::getString(*responseValue, "id");
+      EXPECT_EQ(rt::getString(*responseValue, "status"), std::optional<std::string_view>("completed"));
+      EXPECT_EQ(rt::getString(*responseValue, "model"), std::optional<std::string_view>(CLAUDE_MODEL));
+      const auto* output = rt::getArray(*responseValue, "output");
+      ASSERT(output);
+      ASSERT_EQ(output->size(), std::size_t{2});
+      const auto* summary = rt::getArray((*output)[0], "summary");
+      ASSERT(summary);
+      ASSERT_EQ(summary->size(), std::size_t{1});
+      EXPECT_EQ(rt::getString((*summary)[0], "text"), std::optional<std::string_view>(expectedReasoning));
+      const auto* content = rt::getArray((*output)[1], "content");
+      ASSERT(content);
+      ASSERT_EQ(content->size(), std::size_t{1});
+      EXPECT_EQ(rt::getString((*content)[0], "text"), std::optional<std::string_view>(visibleText));
+    }
+  }
+  EXPECT_EQ(events.size(), std::size_t{17});
+  EXPECT_EQ(reasoningDeltasBefore, std::size_t{64});
+  EXPECT_EQ(reasoningDeltasAfter, std::size_t{1});
+  EXPECT_EQ(mergedReasoning, expectedReasoning);
+  EXPECT_EQ(visibleDeltas, std::size_t{2});
+  EXPECT_EQ(visible, visibleText);
+  EXPECT_EQ(terminals, std::size_t{1});
+  EXPECT_EQ(createdId, std::optional<std::string_view>(CLAUDE_RESPONSE_ID));
+  EXPECT_EQ(completedId, std::optional<std::string_view>(CLAUDE_RESPONSE_ID));
   co_await rt::sleep(1);
 }
