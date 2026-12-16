@@ -19,6 +19,7 @@
 #include "uos/provider/selection.hpp"
 #include "uos/provider/surplus.hpp"
 #include "uos/responses_handler.hpp"
+#include "uos/responses_stream.hpp"
 #include "uos/runtime_config.hpp"
 #include "uos/subscription/gemini.hpp"
 #include "uos/synthetic/orchestrator.hpp"
@@ -30,8 +31,10 @@
 #include "uos/rt/kv.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/test_async.hpp"
+#include "uos/rt/text_codec.hpp"
 
 #include <algorithm>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -303,8 +306,8 @@ namespace {
           })) {}
   };
 
-  rt::Request request(std::string prompt_key, std::string effort, bool stream = true) {
-    const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", stream},
+  rt::Request request(std::string prompt_key, std::string effort, bool stream = true, std::string model = "ubiquity/orchestrator") {
+    const json::object body{{"model", std::move(model)}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", stream},
                             {"prompt_cache_key", std::move(prompt_key)}, {"reasoning", json::object{{"effort", std::move(effort)}}}};
     return rt::Request("https://ai.ubq.fi/v1/responses",
                        {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
@@ -324,6 +327,223 @@ namespace {
     for (const auto& [slug, score] : scores) rows.push_back(json::object{{"slug", slug}, {"score", score}});
     co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
                          json::object{{"generated_at_ms", generated_at_ms}, {"rows", std::move(rows)}});
+  }
+
+  using ResponsesEvent = uos::responses_stream::ResponsesStreamEvent;
+  using ScriptedNext = rt::IteratorResult<ResponsesEvent>;
+
+  struct ScriptedSse {
+    std::vector<std::string> frames;
+    std::size_t next = 0;
+    std::size_t pulled = 0;
+    std::size_t cancelled = 0;
+    std::optional<std::size_t> semanticIndex;
+    std::optional<std::size_t> postSemanticIndex;
+    std::size_t delayedFrom = 0;
+    std::size_t delayedTo = 0;
+    double delayedMs = 0;
+    bool semanticReached = false;
+    bool postSemanticReached = false;
+    rt::Resolvers<void> semanticGate = rt::withResolvers<void>();
+    rt::Resolvers<void> postSemanticGate = rt::withResolvers<void>();
+    rt::Resolvers<void> semanticHit = rt::withResolvers<void>();
+    rt::Resolvers<void> postSemanticHit = rt::withResolvers<void>();
+  };
+
+  rt::ByteStream scriptedSseStream(std::shared_ptr<ScriptedSse> state) {
+    rt::UnderlyingSource<rt::ByteChunk> source;
+    source.pull = [state](rt::ReadableStreamDefaultController<rt::ByteChunk> controller) -> rt::Task<void> {
+      if (state->semanticIndex && state->next == *state->semanticIndex && !state->semanticReached) {
+        state->semanticReached = true;
+        state->semanticHit.resolve();
+        co_await state->semanticGate.promise.wait();
+      }
+      if (state->postSemanticIndex && state->next == *state->postSemanticIndex && !state->postSemanticReached) {
+        state->postSemanticReached = true;
+        state->postSemanticHit.resolve();
+        co_await state->postSemanticGate.promise.wait();
+      }
+      if (state->delayedMs > 0 && state->next >= state->delayedFrom && state->next < state->delayedTo) co_await rt::sleep(state->delayedMs);
+      if (state->next >= state->frames.size()) {
+        controller.close();
+        co_return;
+      }
+      controller.enqueue(rt::encodeUtf8(state->frames[state->next]));
+      state->next += 1;
+      state->pulled += 1;
+    };
+    source.cancel = [state](rt::Reason) { ++state->cancelled; };
+    return rt::ByteStream(std::move(source));
+  }
+
+  struct DelayedStreamFrames {
+    std::vector<std::string> frames;
+    std::vector<std::string> types;
+    std::size_t semanticIndex = 0;
+    std::size_t postSemanticIndex = 0;
+    std::size_t precommitEvents = 0;
+    std::size_t bufferedAtCommit = 0;
+    std::size_t totalEvents = 0;
+    std::size_t reasoningDeltaCount = 1000;
+    std::string reasoningText;
+    std::string visibleText = "VISIBLE_DONE";
+  };
+
+  DelayedStreamFrames buildDelayedReasoningFrames(std::string_view model, std::string_view responseId, bool failPresemantic = false) {
+    DelayedStreamFrames output;
+    output.reasoningText = std::string(output.reasoningDeltaCount, 'r');
+    const std::string id(responseId);
+    const std::string modelName(model);
+    double sequence = 0;
+    const auto add = [&](std::string_view type, json::object body) {
+      body["type"] = std::string(type);
+      body["sequence_number"] = rt::makeNumber(sequence);
+      sequence += 1;
+      output.types.emplace_back(std::string(type));
+      output.frames.push_back("data: " + rt::jsonStringify(json::value(body)) + "\n\n");
+    };
+    add("response.created", json::object{{"response", json::object{{"id", id}, {"object", "response"}, {"created_at", 0}, {"model", modelName}}}});
+    add("response.output_item.added", json::object{{"response_id", id}, {"output_index", 0},
+        {"item", json::object{{"id", "rs_1"}, {"type", "reasoning"}, {"summary", json::array{}}}}});
+    add("response.reasoning_summary_part.added", json::object{{"response_id", id}, {"item_id", "rs_1"}, {"output_index", 0},
+        {"summary_index", 0}, {"part", json::object{{"type", "summary_text"}, {"text", ""}}}});
+    for (std::size_t index = 0; index < output.reasoningDeltaCount; ++index) {
+      add("response.reasoning_summary_text.delta", json::object{{"response_id", id}, {"item_id", "rs_1"}, {"output_index", 0},
+          {"summary_index", 0}, {"delta", "r"}});
+    }
+    add("response.reasoning_summary_text.done", json::object{{"response_id", id}, {"item_id", "rs_1"}, {"output_index", 0},
+        {"summary_index", 0}, {"text", output.reasoningText}});
+    add("response.reasoning_summary_part.done", json::object{{"response_id", id}, {"item_id", "rs_1"}, {"output_index", 0},
+        {"summary_index", 0}, {"part", json::object{{"type", "summary_text"}, {"text", output.reasoningText}}}});
+    const json::object reasoningItem{{"id", "rs_1"}, {"type", "reasoning"},
+                                     {"summary", json::array{json::object{{"type", "summary_text"}, {"text", output.reasoningText}}}}};
+    add("response.output_item.done", json::object{{"response_id", id}, {"output_index", 0}, {"item", reasoningItem}});
+    if (failPresemantic) {
+      add("response.failed", json::object{{"response", json::object{{"id", id}, {"object", "response"}, {"status", "failed"},
+          {"error", json::object{{"code", "upstream_error"}, {"message", "failed before semantic output"}}}}}});
+      output.totalEvents = output.frames.size();
+      output.precommitEvents = output.totalEvents;
+      output.bufferedAtCommit = 0;
+      return output;
+    }
+    add("response.output_item.added", json::object{{"response_id", id}, {"output_index", 1},
+        {"item", json::object{{"id", "msg_1"}, {"type", "message"}, {"status", "in_progress"}, {"role", "assistant"}, {"content", json::array{}}}}});
+    add("response.content_part.added", json::object{{"response_id", id}, {"item_id", "msg_1"}, {"output_index", 1}, {"content_index", 0},
+        {"part", json::object{{"type", "output_text"}, {"text", ""}, {"annotations", json::array{}}}}});
+    output.semanticIndex = output.frames.size();
+    add("response.output_text.delta", json::object{{"response_id", id}, {"item_id", "msg_1"}, {"output_index", 1}, {"content_index", 0}, {"delta", "VISIBLE"}});
+    output.postSemanticIndex = output.frames.size();
+    add("response.output_text.delta", json::object{{"response_id", id}, {"item_id", "msg_1"}, {"output_index", 1}, {"content_index", 0}, {"delta", "_DONE"}});
+    add("response.output_text.done", json::object{{"response_id", id}, {"item_id", "msg_1"}, {"output_index", 1}, {"content_index", 0}, {"text", output.visibleText}});
+    const json::object messagePart{{"type", "output_text"}, {"text", output.visibleText}, {"annotations", json::array{}}};
+    add("response.content_part.done", json::object{{"response_id", id}, {"item_id", "msg_1"}, {"output_index", 1}, {"content_index", 0}, {"part", messagePart}});
+    const json::object messageItem{{"id", "msg_1"}, {"type", "message"}, {"status", "completed"}, {"role", "assistant"}, {"content", json::array{messagePart}}};
+    add("response.output_item.done", json::object{{"response_id", id}, {"output_index", 1}, {"item", messageItem}});
+    add("response.completed", json::object{{"response", json::object{{"id", id}, {"object", "response"}, {"status", "completed"}, {"model", modelName},
+        {"output", json::array{reasoningItem, messageItem}}, {"usage", json::object{{"input_tokens", 1}, {"output_tokens", 2}, {"total_tokens", 3}}}}}});
+    output.totalEvents = output.frames.size();
+    output.precommitEvents = output.semanticIndex;
+    output.bufferedAtCommit = output.semanticIndex + 1;
+    return output;
+  }
+
+  void verifyDelayedReasoningEvents(const std::vector<ResponsesEvent>& events, const DelayedStreamFrames& scripted, std::string_view model,
+                                    std::string_view responseId, bool coalesced) {
+    const std::size_t expectedReasoningDeltas = coalesced ? std::size_t{1} : scripted.reasoningDeltaCount;
+    std::vector<std::string> expectedTypes;
+    if (coalesced) {
+      expectedTypes.insert(expectedTypes.end(), scripted.types.begin(), scripted.types.begin() + 3);
+      expectedTypes.emplace_back("response.reasoning_summary_text.delta");
+      expectedTypes.insert(expectedTypes.end(), scripted.types.begin() + static_cast<std::ptrdiff_t>(3 + scripted.reasoningDeltaCount), scripted.types.end());
+    } else {
+      expectedTypes = scripted.types;
+    }
+    ASSERT_EQ(events.size(), expectedTypes.size());
+    ASSERT_EQ(expectedTypes.size(), scripted.totalEvents - scripted.reasoningDeltaCount + expectedReasoningDeltas);
+    ASSERT_EQ(scripted.totalEvents, std::size_t{1014});
+    ASSERT_EQ(scripted.precommitEvents, std::size_t{1008});
+    ASSERT_EQ(scripted.bufferedAtCommit, std::size_t{1009});
+    std::string visibleText;
+    std::string reasoningText;
+    std::size_t reasoningDeltas = 0;
+    std::size_t visibleDeltas = 0;
+    std::size_t terminals = 0;
+    for (std::size_t index = 0; index < events.size(); ++index) {
+      const ResponsesEvent& item = events[index];
+      EXPECT_EQ(item.type, expectedTypes[index]);
+      EXPECT_EQ(rt::getNumber(item.value, "sequence_number"), std::optional<double>(static_cast<double>(index)));
+      EXPECT_EQ(item.terminal, item.type == "response.completed");
+      if (item.terminal) {
+        terminals += 1;
+        EXPECT_EQ(index + 1, events.size());
+      }
+      if (item.type == "response.reasoning_summary_text.delta") {
+        reasoningDeltas += 1;
+        const auto delta = rt::getString(item.value, "delta");
+        ASSERT(delta.has_value());
+        reasoningText += *delta;
+        if (coalesced) EXPECT_EQ(delta, std::optional<std::string_view>(scripted.reasoningText));
+        else EXPECT_EQ(delta, std::optional<std::string_view>("r"));
+        EXPECT_EQ(rt::getString(item.value, "response_id"), std::optional<std::string_view>(responseId));
+        EXPECT_EQ(rt::getString(item.value, "item_id"), std::optional<std::string_view>("rs_1"));
+        EXPECT_EQ(rt::getNumber(item.value, "output_index"), std::optional<double>(0));
+        EXPECT_EQ(rt::getNumber(item.value, "summary_index"), std::optional<double>(0));
+      }
+      if (item.type == "response.reasoning_summary_text.done") {
+        EXPECT_EQ(rt::getString(item.value, "text"), std::optional<std::string_view>(scripted.reasoningText));
+        EXPECT_EQ(rt::getNumber(item.value, "output_index"), std::optional<double>(0));
+      }
+      if (item.type == "response.output_text.delta") {
+        visibleDeltas += 1;
+        visibleText += rt::getString(item.value, "delta").value_or("");
+        EXPECT_EQ(rt::getString(item.value, "item_id"), std::optional<std::string_view>("msg_1"));
+        EXPECT_EQ(rt::getNumber(item.value, "output_index"), std::optional<double>(1));
+        EXPECT_EQ(rt::getNumber(item.value, "content_index"), std::optional<double>(0));
+      }
+      if (item.type == "response.output_text.done") {
+        EXPECT_EQ(rt::getString(item.value, "text"), std::optional<std::string_view>(scripted.visibleText));
+        EXPECT_EQ(rt::getNumber(item.value, "output_index"), std::optional<double>(1));
+      }
+      if (item.type == "response.output_item.done") {
+        const auto* outputItem = rt::getObject(item.value, "item");
+        ASSERT(outputItem);
+        const std::string_view outputItemId = rt::getString(*outputItem, "id").value_or("");
+        if (outputItemId == "rs_1") EXPECT_EQ(rt::getNumber(item.value, "output_index"), std::optional<double>(0));
+        if (outputItemId == "msg_1") {
+          EXPECT_EQ(rt::getNumber(item.value, "output_index"), std::optional<double>(1));
+          EXPECT_EQ(rt::getString(*outputItem, "status"), std::optional<std::string_view>("completed"));
+        }
+      }
+    }
+    EXPECT_EQ(reasoningDeltas, expectedReasoningDeltas);
+    EXPECT_EQ(reasoningText, scripted.reasoningText);
+    EXPECT_EQ(visibleDeltas, std::size_t{2});
+    EXPECT_EQ(visibleText, scripted.visibleText);
+    EXPECT_EQ(terminals, std::size_t{1});
+    const ResponsesEvent& completed = events.back();
+    EXPECT_EQ(completed.type, std::string("response.completed"));
+    const auto* responseValue = rt::getObject(completed.value, "response");
+    ASSERT(responseValue);
+    EXPECT_EQ(rt::getString(*responseValue, "id"), std::optional<std::string_view>(responseId));
+    EXPECT_EQ(rt::getString(*responseValue, "status"), std::optional<std::string_view>("completed"));
+    EXPECT_EQ(rt::getString(*responseValue, "model"), std::optional<std::string_view>(model));
+    const auto* outputItems = rt::getArray(*responseValue, "output");
+    ASSERT(outputItems);
+    ASSERT_EQ(outputItems->size(), std::size_t{2});
+    const auto* reasoningSummary = rt::getArray((*outputItems)[0], "summary");
+    ASSERT(reasoningSummary);
+    ASSERT_EQ(reasoningSummary->size(), std::size_t{1});
+    EXPECT_EQ(rt::getString((*reasoningSummary)[0], "text"), std::optional<std::string_view>(scripted.reasoningText));
+    const auto* messageContent = rt::getArray((*outputItems)[1], "content");
+    ASSERT(messageContent);
+    ASSERT_EQ(messageContent->size(), std::size_t{1});
+    EXPECT_EQ(rt::getString((*messageContent)[0], "text"), std::optional<std::string_view>(scripted.visibleText));
+    EXPECT_EQ(rt::getString((*outputItems)[1], "id"), std::optional<std::string_view>("msg_1"));
+    const auto* usage = rt::getObject(*responseValue, "usage");
+    ASSERT(usage);
+    EXPECT_EQ(rt::getNumber(*usage, "input_tokens"), std::optional<double>(1));
+    EXPECT_EQ(rt::getNumber(*usage, "output_tokens"), std::optional<double>(2));
+    EXPECT_EQ(rt::getNumber(*usage, "total_tokens"), std::optional<double>(3));
   }
 }
 
@@ -1597,4 +1817,399 @@ ASYNC_TEST("orchestrator handler: a disabled ubiquity route records a pre-rankin
   }));
   const auto body = co_await response.text();
   EXPECT(body.find("The ubiquity gateway identity is disabled.") != std::string::npos);
+}
+
+
+ASYNC_TEST("orchestrator handler: 1000 reasoning summary deltas drain at semantic commit after a delayed stream") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  const auto scripted = buildDelayedReasoningFrames(ASTRA, "resp_ios_stall");
+  auto state = std::make_shared<ScriptedSse>();
+  state->frames = scripted.frames;
+  state->semanticIndex = scripted.semanticIndex;
+  state->postSemanticIndex = scripted.postSemanticIndex;
+  state->delayedFrom = 3;
+  state->delayedTo = 3 + scripted.reasoningDeltaCount;
+  state->delayedMs = 1;
+  FakeUpstream upstream([state](const std::string& model, const json::object&) {
+    if (model == ASTRA) return rt::Response(rt::BodyInit{scriptedSseStream(state)}, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("orchestrator-ios-stall");
+  auto responseResolvers = rt::withResolvers<rt::Response>();
+  rt::spawn(rt::async([&context, responseResolvers, req = request("orchestrator-ios-stall", "high")]() mutable -> rt::Task<void> {
+    try {
+      responseResolvers.resolve(co_await uos::responses_handler::handleResponses(std::move(req), &context));
+    } catch (...) {
+      responseResolvers.reject(std::current_exception());
+    }
+  }));
+
+  co_await state->semanticHit.promise.wait();
+  const double semanticGateHitAt = rt::performanceNow();
+  EXPECT(responseResolvers.promise.pending());
+  EXPECT_EQ(state->pulled, scripted.precommitEvents);
+  EXPECT(semanticGateHitAt >= 1000.0);
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA)}));
+  EXPECT(upstream.paid.empty());
+
+  state->semanticGate.resolve();
+  rt::Response response = co_await responseResolvers.promise.wait();
+  const double responseResolvedAt = rt::performanceNow();
+  EXPECT(responseResolvedAt >= semanticGateHitAt);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(std::string(ASTRA) + ":served"));
+
+  auto body = response.body();
+  ASSERT(body.has_value());
+  auto iterator = uos::responses_stream::readResponsesStream(*body);
+  const std::size_t replayBufferedEvents = scripted.bufferedAtCommit - scripted.reasoningDeltaCount + 1;
+  const std::size_t replayTotalEvents = scripted.totalEvents - scripted.reasoningDeltaCount + 1;
+  std::vector<ResponsesEvent> events;
+  for (std::size_t index = 0; index < replayBufferedEvents; ++index) {
+    ScriptedNext next = co_await iterator.next();
+    ASSERT(!next.done && next.value.has_value());
+    events.push_back(std::move(*next.value));
+  }
+  EXPECT_EQ(events.size(), replayBufferedEvents);
+  EXPECT_EQ(state->pulled, scripted.bufferedAtCommit);
+
+  rt::Promise<ScriptedNext> pendingTail(iterator.next());
+  co_await state->postSemanticHit.promise.wait();
+  EXPECT_EQ(state->pulled, scripted.bufferedAtCommit);
+  EXPECT(pendingTail.pending());
+  state->postSemanticGate.resolve();
+  ScriptedNext firstTail = co_await pendingTail.wait();
+  ASSERT(!firstTail.done && firstTail.value.has_value());
+  events.push_back(std::move(*firstTail.value));
+  while (events.size() < replayTotalEvents) {
+    ScriptedNext next = co_await iterator.next();
+    ASSERT(!next.done && next.value.has_value());
+    events.push_back(std::move(*next.value));
+  }
+  ScriptedNext end = co_await iterator.next();
+  EXPECT(end.done);
+  verifyDelayedReasoningEvents(events, scripted, ASTRA, "resp_ios_stall", true);
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: reader cancellation during buffered replay tail settles without trailing output") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  const auto scripted = buildDelayedReasoningFrames(ASTRA, "resp_ios_cancel");
+  auto state = std::make_shared<ScriptedSse>();
+  state->frames = scripted.frames;
+  state->semanticIndex = scripted.semanticIndex;
+  state->postSemanticIndex = scripted.postSemanticIndex;
+  FakeUpstream upstream([state](const std::string& model, const json::object&) {
+    if (model == ASTRA) return rt::Response(rt::BodyInit{scriptedSseStream(state)}, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("orchestrator-ios-cancel");
+  auto responseResolvers = rt::withResolvers<rt::Response>();
+  rt::spawn(rt::async([&context, responseResolvers, req = request("orchestrator-ios-cancel", "high")]() mutable -> rt::Task<void> {
+    try {
+      responseResolvers.resolve(co_await uos::responses_handler::handleResponses(std::move(req), &context));
+    } catch (...) {
+      responseResolvers.reject(std::current_exception());
+    }
+  }));
+
+  co_await state->semanticHit.promise.wait();
+  state->semanticGate.resolve();
+  rt::Response response = co_await responseResolvers.promise.wait();
+  EXPECT_EQ(response.status(), 200);
+
+  auto body = response.body();
+  ASSERT(body.has_value());
+  const auto reader = body->getReader();
+  const std::size_t replayBufferedFrames = scripted.bufferedAtCommit - scripted.reasoningDeltaCount + 1;
+  for (std::size_t index = 0; index < replayBufferedFrames; ++index) {
+    auto read = co_await reader.read();
+    ASSERT(!read.done && read.value.has_value());
+  }
+  co_await state->postSemanticHit.promise.wait();
+  EXPECT(state->postSemanticReached);
+  EXPECT_EQ(state->pulled, scripted.postSemanticIndex);
+
+  auto pendingRead = reader.readPromise();
+  EXPECT(pendingRead.pending());
+  co_await reader.cancel();
+  auto cancelledRead = co_await pendingRead.wait();
+  EXPECT(cancelledRead.done);
+  EXPECT(!cancelledRead.value.has_value());
+  co_await reader.closed().wait();
+
+  state->postSemanticGate.resolve();
+  co_await rt::sleep(1);
+  const std::size_t pulledAfterCancel = state->pulled;
+  co_await rt::sleep(1);
+  auto afterCancel = co_await reader.read();
+  EXPECT(afterCancel.done);
+  EXPECT(!afterCancel.value.has_value());
+  EXPECT_EQ(state->pulled, pulledAfterCancel);
+  EXPECT(state->pulled < scripted.totalEvents);
+  EXPECT_EQ(state->cancelled, std::size_t{1});
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("orchestrator handler: 1000 precommit reasoning deltas still fail over before semantic output") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  const auto failing = buildDelayedReasoningFrames(ASTRA, "resp_astra_precommit_failover", true);
+  std::string failingBody;
+  for (const std::string& frame : failing.frames) failingBody += frame;
+  FakeUpstream upstream([&failingBody](const std::string& model, const json::object&) {
+    if (model == ASTRA) return rt::Response(failingBody, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+    if (model == SOL) return servedSse(model);
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("orchestrator-ios-precommit-failover");
+  auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-ios-precommit-failover", "high"), &context);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(std::string(ASTRA) + ":stream," + std::string(SOL) + ":served"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA), std::string(SOL)}));
+  const std::string text = co_await response.text();
+  EXPECT(text.find("SOL_SERVED") != std::string::npos);
+  EXPECT(text.find("resp_astra_precommit_failover") == std::string::npos);
+  EXPECT(text.find("response.reasoning_summary_text.delta") == std::string::npos);
+  EXPECT(text.find("response.completed") != std::string::npos);
+  EXPECT(upstream.paid.empty());
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("ordinary responses control: 1000 reasoning summary deltas stream before delayed visible output") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  const auto scripted = buildDelayedReasoningFrames(ASTRA, "resp_ios_stall");
+  auto state = std::make_shared<ScriptedSse>();
+  state->frames = scripted.frames;
+  state->semanticIndex = scripted.semanticIndex;
+  state->postSemanticIndex = scripted.postSemanticIndex;
+  state->delayedFrom = 3;
+  state->delayedTo = 3 + scripted.reasoningDeltaCount;
+  state->delayedMs = 1;
+  FakeUpstream upstream([state](const std::string& model, const json::object&) {
+    if (model == ASTRA) return rt::Response(rt::BodyInit{scriptedSseStream(state)}, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("ios-stall-direct-control");
+  context.paidFallbackEnabled = false;
+  auto responseResolvers = rt::withResolvers<rt::Response>();
+  rt::spawn(rt::async([&context, responseResolvers, req = request("ios-stall-direct-control", "high", true, std::string(ASTRA))]() mutable -> rt::Task<void> {
+    try {
+      responseResolvers.resolve(co_await uos::responses_handler::handleResponses(std::move(req), &context));
+    } catch (...) {
+      responseResolvers.reject(std::current_exception());
+    }
+  }));
+
+  rt::Response response = co_await responseResolvers.promise.wait();
+  const double responseResolvedAt = rt::performanceNow();
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA)}));
+  EXPECT(upstream.paid.empty());
+  EXPECT(!response.headers().get("x-uos-orchestrator-served").has_value());
+  EXPECT(!state->semanticReached);
+  EXPECT(responseResolvedAt < 100.0);
+
+  auto body = response.body();
+  ASSERT(body.has_value());
+  auto iterator = uos::responses_stream::readResponsesStream(*body);
+  std::vector<ResponsesEvent> events;
+  for (std::size_t index = 0; index < scripted.precommitEvents; ++index) {
+    ScriptedNext next = co_await iterator.next();
+    ASSERT(!next.done && next.value.has_value());
+    events.push_back(std::move(*next.value));
+  }
+  EXPECT_EQ(events.size(), scripted.precommitEvents);
+  EXPECT_EQ(state->pulled, scripted.precommitEvents);
+  // The reader may prefetch the gated semantic frame to fill its queue; no semantic event is delivered before the gate opens.
+
+  rt::Promise<ScriptedNext> pendingNext(iterator.next());
+  co_await state->semanticHit.promise.wait();
+  const double semanticGateHitAt = rt::performanceNow();
+  EXPECT(state->semanticReached);
+  EXPECT(semanticGateHitAt >= 1000.0);
+  EXPECT(semanticGateHitAt > responseResolvedAt);
+  EXPECT(pendingNext.pending());
+  state->semanticGate.resolve();
+  ScriptedNext semantic = co_await pendingNext.wait();
+  ASSERT(!semantic.done && semantic.value.has_value());
+  EXPECT_EQ(semantic.value->type, std::string("response.output_text.delta"));
+  EXPECT_EQ(rt::getString(semantic.value->value, "delta"), std::optional<std::string_view>("VISIBLE"));
+  events.push_back(std::move(*semantic.value));
+
+  rt::Promise<ScriptedNext> pendingTail(iterator.next());
+  co_await state->postSemanticHit.promise.wait();
+  EXPECT(pendingTail.pending());
+  state->postSemanticGate.resolve();
+  ScriptedNext firstTail = co_await pendingTail.wait();
+  ASSERT(!firstTail.done && firstTail.value.has_value());
+  events.push_back(std::move(*firstTail.value));
+  while (events.size() < scripted.totalEvents) {
+    ScriptedNext next = co_await iterator.next();
+    ASSERT(!next.done && next.value.has_value());
+    events.push_back(std::move(*next.value));
+  }
+  ScriptedNext end = co_await iterator.next();
+  EXPECT(end.done);
+  verifyDelayedReasoningEvents(events, scripted, ASTRA, "resp_ios_stall", false);
+  co_await rt::sleep(1);
+}
+
+
+namespace {
+  struct SimpleSse {
+    std::string body;
+    double sequence = 0;
+    void add(std::string_view type, json::object fields, bool numbered = true) {
+      fields["type"] = std::string(type);
+      if (numbered) fields["sequence_number"] = rt::makeNumber(sequence++);
+      body += "data: " + rt::jsonStringify(json::value(fields)) + "\n\n";
+    }
+  };
+
+  json::object reasoningDeltaFields(std::string_view responseId, std::string_view delta, std::string_view itemId = "rs_1", double summaryIndex = 0,
+                                    std::optional<json::object> extension = std::nullopt) {
+    json::object fields{{"response_id", std::string(responseId)},
+                        {"item_id", std::string(itemId)},
+                        {"output_index", rt::makeNumber(0.0)},
+                        {"summary_index", rt::makeNumber(summaryIndex)},
+                        {"delta", std::string(delta)}};
+    if (extension) rt::objectDefine(fields, "extra", json::value(std::move(*extension)));
+    return fields;
+  }
+
+  rt::Task<void> collectOrchestratorSse(Fixture& fixture, std::string requestId, std::string sse, std::vector<ResponsesEvent>& events) {
+    co_await fixture.seed({std::string(ASTRA)});
+    FakeUpstream upstream([&sse](const std::string& model, const json::object&) {
+      if (model == ASTRA) return rt::Response(sse, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+      return rt::Response("unexpected model", {.status = 400});
+    });
+    const rt::GlobalFetchOverride fetch(upstream.fetch);
+    auto context = paid_context(requestId);
+    rt::Response response = co_await uos::responses_handler::handleResponses(request(requestId, "high"), &context);
+    ASSERT_EQ(response.status(), 200);
+    auto body = response.body();
+    ASSERT(body.has_value());
+    auto iterator = uos::responses_stream::readResponsesStream(*body);
+    for (;;) {
+      ScriptedNext next = co_await iterator.next();
+      if (next.done) break;
+      ASSERT(next.value.has_value());
+      events.push_back(std::move(*next.value));
+    }
+  }
+
+}
+
+ASYNC_TEST("orchestrator handler: coalesced reasoning replay stays bounded to 8KiB") {
+  Fixture fixture;
+  const std::string id = "resp_replay_bound";
+  SimpleSse sse;
+  sse.add("response.created", json::object{{"response", json::object{{"id", id}, {"object", "response"}, {"model", std::string(ASTRA)}}}});
+  sse.add("response.output_item.added", json::object{{"response_id", id}, {"output_index", 0},
+      {"item", json::object{{"id", "rs_1"}, {"type", "reasoning"}, {"summary", json::array{}}}}});
+  sse.add("response.reasoning_summary_part.added", json::object{{"response_id", id}, {"item_id", "rs_1"}, {"output_index", 0},
+      {"summary_index", 0}, {"part", json::object{{"type", "summary_text"}, {"text", ""}}}});
+  const std::string first(4096, 'a');
+  const std::string second(4096, 'b');
+  const std::string oversized(8193, 'd');
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, first));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, second));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "c"));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, oversized));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "e"));
+  sse.add("response.output_text.delta", json::object{{"response_id", id}, {"item_id", "msg_1"}, {"output_index", 1},
+      {"content_index", 0}, {"delta", "OK"}});
+  sse.add("response.completed", json::object{{"response", json::object{{"id", id}, {"object", "response"}, {"status", "completed"},
+      {"model", std::string(ASTRA)}, {"output", json::array{}}}}});
+
+  std::vector<ResponsesEvent> events;
+  co_await collectOrchestratorSse(fixture, "orchestrator-replay-bound", std::move(sse.body), events);
+  std::vector<std::string> deltas;
+  for (std::size_t index = 0; index < events.size(); ++index) {
+    EXPECT_EQ(rt::getNumber(events[index].value, "sequence_number"), std::optional<double>(static_cast<double>(index)));
+    if (events[index].type == "response.reasoning_summary_text.delta")
+      deltas.emplace_back(rt::getString(events[index].value, "delta").value_or(""));
+  }
+  ASSERT_EQ(deltas.size(), std::size_t{4});
+  EXPECT_EQ(deltas[0], first + second);
+  EXPECT_EQ(deltas[1], std::string("c"));
+  EXPECT_EQ(deltas[2], oversized);
+  EXPECT_EQ(deltas[3], std::string("e"));
+  EXPECT_EQ(events.back().type, std::string("response.completed"));
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: reasoning replay coalesces only contiguous identical chunks") {
+  Fixture fixture;
+  const std::string id = "resp_replay_negative";
+  SimpleSse sse;
+  sse.add("response.created", json::object{{"response", json::object{{"id", id}, {"object", "response"}, {"model", std::string(ASTRA)}}}});
+  sse.add("response.output_item.added", json::object{{"response_id", id}, {"output_index", 0},
+      {"item", json::object{{"id", "rs_1"}, {"type", "reasoning"}, {"summary", json::array{}}}}});
+  sse.add("response.reasoning_summary_part.added", json::object{{"response_id", id}, {"item_id", "rs_1"}, {"output_index", 0},
+      {"summary_index", 0}, {"part", json::object{{"type", "summary_text"}, {"text", ""}}}});
+  const json::object groupOne{{"group", 1}};
+  const json::object groupTwo{{"group", 2}};
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "A", "rs_1", 0, groupOne));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "B", "rs_1", 0, groupOne));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "C", "rs_1", 0, groupTwo));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "D", "rs_1", 0, groupTwo));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "E", "rs_2", 0, groupOne));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "F", "rs_2", 0, groupOne));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "G", "rs_1", 1));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "H", "rs_1", 1));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "I", "rs_1", 0), false);
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "J", "rs_1", 0), false);
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, ""));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, ""));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "K"));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "L"));
+  sse.add("response.reasoning_summary_part.done", json::object{{"response_id", id}, {"item_id", "rs_1"}, {"output_index", 0},
+      {"summary_index", 0}, {"part", json::object{{"type", "summary_text"}, {"text", "KL"}}}});
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "M"));
+  sse.add("response.reasoning_summary_text.delta", reasoningDeltaFields(id, "N"));
+  sse.add("response.output_text.delta", json::object{{"response_id", id}, {"item_id", "msg_1"}, {"output_index", 1},
+      {"content_index", 0}, {"delta", "OK"}});
+  sse.add("response.completed", json::object{{"response", json::object{{"id", id}, {"object", "response"}, {"status", "completed"},
+      {"model", std::string(ASTRA)}, {"output", json::array{}}}}});
+
+  std::vector<ResponsesEvent> events;
+  co_await collectOrchestratorSse(fixture, "orchestrator-replay-negative", std::move(sse.body), events);
+  std::vector<std::string> tokens;
+  double expectedSequence = 0;
+  std::size_t numbered = 0;
+  for (const ResponsesEvent& event : events) {
+    if (event.type == "response.reasoning_summary_text.delta") {
+      const std::string delta(rt::getString(event.value, "delta").value_or(""));
+      tokens.push_back("delta:" + delta);
+      if (delta == "IJ") EXPECT(!rt::hasOwn(event.value, "sequence_number"));
+      if (delta == "AB") EXPECT(rt::getObject(event.value, "extra") && rt::getNumber(*rt::getObject(event.value, "extra"), "group") == std::optional<double>(1));
+      if (delta == "CD") EXPECT(rt::getObject(event.value, "extra") && rt::getNumber(*rt::getObject(event.value, "extra"), "group") == std::optional<double>(2));
+    }
+    if (event.type == "response.reasoning_summary_part.done") tokens.emplace_back("part.done");
+    if (rt::hasOwn(event.value, "sequence_number")) {
+      EXPECT_EQ(rt::getNumber(event.value, "sequence_number"), std::optional<double>(expectedSequence));
+      expectedSequence += 1;
+      numbered += 1;
+    }
+  }
+  const std::vector<std::string> expected{"delta:AB", "delta:CD", "delta:EF", "delta:GH", "delta:IJ", "delta:", "delta:", "delta:KL", "part.done", "delta:MN"};
+  EXPECT_EQ(tokens, expected);
+  EXPECT_EQ(numbered, std::size_t{14});
+  EXPECT_EQ(events.back().type, std::string("response.completed"));
+  co_await rt::sleep(1);
 }

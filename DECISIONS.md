@@ -1,5 +1,11 @@
 # Gateway decisions
 
+## 2026-12-16 — Orchestrator buffered reasoning replay is coalesced and pull-driven
+
+`ubiquity/orchestrator` still buffers every candidate event until semantic commitment so a failed precommit attempt cannot leak provisional reasoning or break fallback. When replaying that already-buffered SSE, contiguous `response.reasoning_summary_text.delta` events are coalesced only when they have a known matching response identity, the same item, output and summary indexes, identical other metadata including extensions, and nonempty string deltas. The exact concatenated text is preserved, up to 8 KiB per outgoing coalesced frame; non-delta events, event order, the Responses wire schema and any sentinel bytes remain untouched.
+
+When any frames are merged, numbered events from the first merge onward are restamped sequentially so sequence numbers never duplicate or reverse; earlier frames keep their original numbers, missing sequence numbers stay missing, and events without numeric sequence numbers do not consume a number. Replay is pull-driven instead of enqueuing the entire buffer at start, the live tail is never coalesced, direct non-orchestrator responses are unchanged, and cancellation still returns the prepared iterator. This does not fix precommit streaming silence, which is required by the failover gate, and it is not evidence that the separate iOS invalidation issue is resolved.
+
 ## 2026-12-16 — Orchestrator 1M pool and Gemini removal
 
 The synthetic `ubiquity/orchestrator` route now advertises the minimum context window of its eligible pool, 1,000,000 tokens, with the existing 95 percent effective context setting (950,000 effective tokens) and the normal derived 900,000-token compaction threshold. The pool is `claude-fable-5-2` (1,000,000 tokens), `gpt-6.3-astra` (1,050,000), `claude-opus-5-5` (1,000,000), `gpt-6.2-sol` (1,050,000) and `gpt-6-luna` (1,050,000), following the verified Codex model catalog.
