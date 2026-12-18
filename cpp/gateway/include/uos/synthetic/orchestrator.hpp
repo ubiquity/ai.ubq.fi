@@ -2,6 +2,7 @@
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
+#include "uos/models/family_latest.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/rt/async.hpp"
@@ -21,6 +22,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -33,7 +35,9 @@ namespace uos::synthetic::orchestrator {
     "Most intelligent currently available subscription-backed frontier model, with availability-aware waterfall fallback.";
   inline constexpr double CREATED = 1'796'860'800;
   inline constexpr double EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95;
+  inline constexpr double MINIMUM_VERIFIED_CONTEXT_WINDOW = 1'000'000;
   inline constexpr double RANKING_TTL_MS = 24 * 60 * 60'000;
+  inline constexpr std::size_t MAX_RANKING_ROWS = 64;
   inline constexpr std::size_t MAX_COOLDOWNS = 64;
   inline constexpr std::size_t MAX_PINS = 4096;
   inline constexpr std::size_t MAX_COOLDOWN_CAS_ATTEMPTS = 4;
@@ -52,7 +56,18 @@ namespace uos::synthetic::orchestrator {
     std::string_view provider;  // codex | claude_code
     double context_window;
     std::string_view max_reasoning_level;
+    // Exact advertised tiers for a runtime-resolved candidate. Empty keeps the
+    // historical low..max clamp for static cold fallbacks and legacy callers.
+    std::span<const std::string_view> reasoning_levels{};
   };
+
+  // Removed models stay out of both the orchestrator pool and its ranking.
+  inline constexpr std::array<std::string_view, 1> REMOVED_ORCHESTRATOR_FAMILY_MODELS{"gpt-6.2-astra"};
+
+  inline bool isRemovedOrchestratorFamilyModel(std::string_view id) {
+    return std::find(REMOVED_ORCHESTRATOR_FAMILY_MODELS.begin(), REMOVED_ORCHESTRATOR_FAMILY_MODELS.end(), id) !=
+           REMOVED_ORCHESTRATOR_FAMILY_MODELS.end();
+  }
 
   // Only subscription candidates verified to support the one-million-token contract belong here.
   inline constexpr std::array<CandidateDefinition, 5> CANDIDATES{{
@@ -82,15 +97,9 @@ namespace uos::synthetic::orchestrator {
   }
 
   inline std::optional<std::string> aliasGatewayId(std::string_view aaSlug) {
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 5> ALIASES{{
-      {"claude-fable-5-2", "claude-fable-5-2"},
-      {"gpt-6-3-astra", "gpt-6.3-astra"},
-      {"claude-opus-5-5", "claude-opus-5-5"},
-      {"gpt-6-2-sol", "gpt-6.2-sol"},
-      {"gpt-6-luna", "gpt-6-luna"},
-    }};
-    for (const auto& alias : ALIASES) if (alias.first == aaSlug) return std::string(alias.second);
-    return std::nullopt;
+    auto mapped = models::family_latest::gatewayModelIdFromAaSlug(aaSlug);
+    if (!mapped || isRemovedOrchestratorFamilyModel(*mapped)) return std::nullopt;
+    return mapped;
   }
 
   inline std::string requestedEffort(const json::object& rawRecord) {
@@ -125,6 +134,23 @@ namespace uos::synthetic::orchestrator {
   inline std::string effortForCandidate(const CandidateDefinition& candidate, std::string_view requested) {
     const auto normalized = normalizeEffort(requested);
     const int requested_rank = reasoningLevelRank(normalized);
+    if (!candidate.reasoning_levels.empty()) {
+      std::string best;
+      int best_rank = -1;
+      int best_distance = 0;
+      for (const auto level : candidate.reasoning_levels) {
+        const std::string candidate_level = rt::toLowerCase(rt::trim(level));
+        const int rank = reasoningLevelRank(candidate_level);
+        if (rank < 0) continue;
+        const int distance = requested_rank < 0 ? rank : (rank > requested_rank ? rank - requested_rank : requested_rank - rank);
+        if (best_rank < 0 || distance < best_distance || (distance == best_distance && rank < best_rank)) {
+          best = candidate_level;
+          best_rank = rank;
+          best_distance = distance;
+        }
+      }
+      if (best_rank >= 0) return best;
+    }
     const int lowest_rank = reasoningLevelRank("low");
     const int highest_rank = reasoningLevelRank(candidate.max_reasoning_level);
     if (requested_rank < lowest_rank) return "low";
@@ -167,23 +193,69 @@ namespace uos::synthetic::orchestrator {
     return score;
   }
 
+  // Keep at most MAX_RANKING_ROWS entries. The retained set is the highest
+  // scores, tie-broken by key, so pagination and KV writes stay bounded and
+  // deterministic while a dropped lower score still sorts after every
+  // retained score.
+  inline void insertBoundedRankingScore(std::map<std::string, double>& scores, std::string key, double score) {
+    const auto existing = scores.find(key);
+    if (existing != scores.end()) {
+      if (score > existing->second) existing->second = score;
+      return;
+    }
+    if (scores.size() < MAX_RANKING_ROWS) {
+      scores.emplace(std::move(key), score);
+      return;
+    }
+    auto weakest = scores.begin();
+    for (auto it = std::next(scores.begin()); it != scores.end(); ++it) {
+      if (it->second < weakest->second || (it->second == weakest->second && it->first > weakest->first)) weakest = it;
+    }
+    if (score > weakest->second || (score == weakest->second && key < weakest->first)) {
+      scores.erase(weakest);
+      scores.emplace(std::move(key), score);
+    }
+  }
+
   inline std::map<std::string, double> parseAaRanking(const json::array& pages) {
-    std::map<std::string, double> scores;
+    std::map<std::string, double> slugScores;
     for (const auto& page : pages) {
       const auto* rows = rt::getArray(page, "data");
       if (!rows) continue;
       for (const auto& row : *rows) {
         const auto slug = rt::getString(row, "slug");
         if (!slug) continue;
-        const auto mapped = aliasGatewayId(rt::trim(*slug));
-        if (!mapped) continue;
+        const std::string trimmed = rt::trim(*slug);
+        if (!aliasGatewayId(trimmed)) continue;
         const auto score = suppliedRankingScore(row);
         if (!score) continue;
-        auto found = scores.find(*mapped);
-        if (found == scores.end() || *score > found->second) scores[*mapped] = *score;
+        insertBoundedRankingScore(slugScores, trimmed, *score);
       }
     }
+    std::map<std::string, double> scores;
+    for (const auto& [slug, score] : slugScores) {
+      const auto mapped = aliasGatewayId(slug);
+      if (!mapped) continue;
+      auto found = scores.find(*mapped);
+      if (found == scores.end() || score > found->second) scores[*mapped] = score;
+    }
     return scores;
+  }
+
+  // Resolve a concrete candidate id to its exact score. Exact matches win;
+  // otherwise compare canonical family ids so dotted and dashed gateway ids
+  // for the same version share a score without crossing versions or families.
+  inline std::optional<double> rankingScoreFor(const std::map<std::string, double>& ranking, std::string_view modelId) {
+    if (const auto exact = ranking.find(std::string(modelId)); exact != ranking.end()) return exact->second;
+    const auto canonical = models::family_latest::canonicalGatewayModelId(modelId, true);
+    if (!canonical) return std::nullopt;
+    std::optional<double> best;
+    for (const auto& [key, score] : ranking) {
+      const auto candidate_key = models::family_latest::canonicalGatewayModelId(key, true);
+      if (!candidate_key || *candidate_key != *canonical) continue;
+      if (!best || score > *best) best = score;
+    }
+    return best;
   }
 
   inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking,
@@ -193,9 +265,9 @@ namespace uos::synthetic::orchestrator {
     for (std::size_t index = 0; index < candidates.size(); ++index) {
       const auto* value = candidates[index];
       if (!value) continue;
-      const auto found = ranking.find(std::string(value->id));
-      if (found == ranking.end()) unranked.push_back(index);
-      else ranked.emplace_back(index, found->second);
+      const auto found = rankingScoreFor(ranking, value->id);
+      if (!found) unranked.push_back(index);
+      else ranked.emplace_back(index, *found);
     }
     std::stable_sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right) {
       if (left.second != right.second) return left.second > right.second;

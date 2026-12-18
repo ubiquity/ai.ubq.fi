@@ -47,6 +47,7 @@
 
 #include <array>
 #include <memory>
+#include <span>
 #include <unordered_set>
 
 namespace uos::responses_handler {
@@ -569,11 +570,20 @@ namespace {
     if (!raw.is_object()) return result;
     result.generated_at_ms = rt::getNumber(raw, "generated_at_ms").value_or(0);
     if (const auto* rows = rt::getArray(raw, "rows")) {
+      std::map<std::string, double> slugScores;
       for (const auto& row : *rows) {
         const auto slug = rt::getString(row, "slug");
         const auto score = rt::getNumber(row, "score");
         if (!slug || !score || !rt::Number::isFinite(*score)) continue;
-        if (const auto mapped = aliasGatewayId(rt::trim(*slug))) result.scores[*mapped] = *score;
+        const std::string trimmed = rt::trim(*slug);
+        if (!aliasGatewayId(trimmed)) continue;
+        insertBoundedRankingScore(slugScores, trimmed, *score);
+      }
+      for (const auto& [slug, score] : slugScores) {
+        const auto mapped = aliasGatewayId(slug);
+        if (!mapped) continue;
+        auto found = result.scores.find(*mapped);
+        if (found == result.scores.end() || score > found->second) result.scores[*mapped] = score;
       }
     }
     if (!result.scores.empty()) result.source = "kv";
@@ -590,18 +600,15 @@ namespace {
 
   rt::Task<void> storeRanking(std::shared_ptr<rt::Kv> kv, const std::map<std::string, double>& scores, double generated_at_ms) {
     if (!kv) co_return;
-    json::array rows;
+    std::map<std::string, double> slugScores;
     for (const auto& [gateway, score] : scores) {
-      std::string slug;
-      for (const auto& candidate : CANDIDATES) {
-        if (candidate.id != gateway) continue;
-        if (candidate.id == "gpt-6.3-astra") slug = "gpt-6-3-astra";
-        else if (candidate.id == "gpt-6.2-sol") slug = "gpt-6-2-sol";
-        else slug = std::string(candidate.id);
-        break;
-      }
-      if (!slug.empty()) rows.push_back(json::object{{"slug", slug}, {"score", score}});
+      if (!rt::Number::isFinite(score)) continue;
+      const auto slug = models::family_latest::aaSlugForGatewayModelId(gateway);
+      if (!slug) continue;
+      insertBoundedRankingScore(slugScores, *slug, score);
     }
+    json::array rows;
+    for (const auto& [slug, score] : slugScores) rows.push_back(json::object{{"slug", slug}, {"score", score}});
     const rt::KvValue value(json::object{{"generated_at_ms", generated_at_ms}, {"rows", std::move(rows)}});
     (void)co_await kv->set(RANKING_KV_KEY, value);
   }
@@ -635,7 +642,6 @@ namespace {
       }
       const auto* data = rt::getArray(*value, "data");
       if (!data || data->empty()) break;
-      if (parseAaRanking(pages).size() >= CANDIDATES.size()) break;
     }
     if (pages.empty()) co_return previous;
     auto scores = parseAaRanking(pages);
@@ -1133,10 +1139,19 @@ namespace {
     std::string id;
     std::string provider;
     std::string max_reasoning_level;
+    std::vector<std::string> reasoning_levels;
+    std::vector<std::string_view> reasoning_level_views;
     CandidateDefinition definition;
-    RuntimeCandidate(std::string id_value, std::string provider_value, double context_window, std::string max_level)
+    RuntimeCandidate(std::string id_value, std::string provider_value, double context_window, std::string max_level,
+                     std::vector<std::string> advertised_levels)
         : id(std::move(id_value)), provider(std::move(provider_value)), max_reasoning_level(std::move(max_level)),
-          definition{std::string_view(id), std::string_view(provider), context_window, std::string_view(max_reasoning_level)} {}
+          reasoning_levels(std::move(advertised_levels)) {
+      reasoning_level_views.reserve(reasoning_levels.size());
+      for (const auto& level : reasoning_levels) reasoning_level_views.emplace_back(level);
+      definition = CandidateDefinition{std::string_view(id), std::string_view(provider), context_window,
+                                       std::string_view(max_reasoning_level),
+                                       std::span<const std::string_view>(reasoning_level_views)};
+    }
   };
 
   struct RuntimeCandidates {
@@ -1145,15 +1160,28 @@ namespace {
     std::map<std::string, const CandidateDefinition*> byId;
   };
 
-  std::string highestCandidateEffort(const std::vector<std::string>& levels, std::string fallback) {
-    int best_rank = -1;
-    std::string best;
+  std::vector<std::string> normalizedReasoningLevels(const std::vector<std::string>& levels) {
+    std::vector<std::pair<int, std::string>> ranked;
     for (const auto& level : levels) {
-      const auto normalized = rt::toLowerCase(rt::trim(level));
+      const std::string normalized = rt::toLowerCase(rt::trim(level));
       const int rank = reasoningLevelRank(normalized);
-      if (rank > best_rank) { best_rank = rank; best = normalized; }
+      if (rank < 0) continue;
+      if (std::any_of(ranked.begin(), ranked.end(), [rank](const auto& entry) { return entry.first == rank; })) continue;
+      ranked.emplace_back(rank, normalized);
     }
-    return best_rank >= 0 ? best : fallback;
+    std::sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right) { return left.first < right.first; });
+    std::vector<std::string> result;
+    result.reserve(ranked.size());
+    for (auto& [rank, level] : ranked) {
+      (void)rank;
+      result.push_back(std::move(level));
+    }
+    return result;
+  }
+
+  std::string highestCandidateEffort(const std::vector<std::string>& levels, std::string fallback) {
+    if (!levels.empty()) return levels.back();
+    return fallback;
   }
 
   std::optional<double> positiveContextWindow(const json::object& record) {
@@ -1161,6 +1189,18 @@ namespace {
       if (const auto value = rt::getNumber(record, key); value && rt::Number::isFinite(*value) && *value > 0) return *value;
     }
     return std::nullopt;
+  }
+
+  std::optional<double> verifiedContextWindow(const json::object& record) {
+    const auto window = positiveContextWindow(record);
+    if (!window || *window < MINIMUM_VERIFIED_CONTEXT_WINDOW) return std::nullopt;
+    return window;
+  }
+
+  std::optional<double> verifiedClaudeContextWindow(const provider::claude_code_models::ClaudeCodeModel& model) {
+    if (!model.context_window_tokens || !rt::Number::isFinite(*model.context_window_tokens) ||
+        *model.context_window_tokens < MINIMUM_VERIFIED_CONTEXT_WINDOW) return std::nullopt;
+    return model.context_window_tokens;
   }
 
   const json::object* findCodexRuntimeRecord(const std::optional<models::codex_models::CodexModelsSnapshot>& snapshot, std::string_view id) {
@@ -1184,13 +1224,6 @@ namespace {
     return nullptr;
   }
 
-  constexpr std::array<std::string_view, 1> REMOVED_ORCHESTRATOR_FAMILY_MODELS{"gpt-6.2-astra"};
-
-  bool isRemovedOrchestratorFamilyModel(std::string_view id) {
-    return std::find(REMOVED_ORCHESTRATOR_FAMILY_MODELS.begin(), REMOVED_ORCHESTRATOR_FAMILY_MODELS.end(), id) !=
-           REMOVED_ORCHESTRATOR_FAMILY_MODELS.end();
-  }
-
   rt::Task<RuntimeCandidates> resolveRuntimeCandidates(
       const std::optional<provider::selection::ProviderSelection>& selection,
       const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
@@ -1211,6 +1244,7 @@ namespace {
       if (!fallback) return;
       std::string id(fallback->id), provider(fallback->provider), max_effort(fallback->max_reasoning_level);
       double context_window = fallback->context_window;
+      std::vector<std::string> advertised_levels;
       if (family && provider::selection::isProviderEnabled(provider, selection)) {
         const auto& ids = provider == "codex" ? catalogIds.codex : catalogIds.claudeCode;
         std::vector<std::string> eligibleIds;
@@ -1218,12 +1252,11 @@ namespace {
         for (const auto& candidateId : ids) {
           if (isRemovedOrchestratorFamilyModel(candidateId)) continue;
           if (provider == "codex") {
-            if (const auto* record = findCodexRuntimeRecord(codex, candidateId)) {
-              if (const auto window = positiveContextWindow(*record); window && *window < 1'000'000.0) continue;
-            }
-          } else if (const auto* model = findClaudeRuntimeModel(claude, candidateId)) {
-            if (model->context_window_tokens && rt::Number::isFinite(*model->context_window_tokens) &&
-                *model->context_window_tokens > 0 && *model->context_window_tokens < 1'000'000.0) continue;
+            const auto* record = findCodexRuntimeRecord(codex, candidateId);
+            if (!record || !verifiedContextWindow(*record)) continue;
+          } else {
+            const auto* model = findClaudeRuntimeModel(claude, candidateId);
+            if (!model || !verifiedClaudeContextWindow(*model)) continue;
           }
           eligibleIds.push_back(candidateId);
         }
@@ -1236,14 +1269,20 @@ namespace {
         if (resolved) {
           id = *resolved;
           if (provider == "codex") {
-            if (const auto* record = findCodexRuntimeRecord(codex, id)) {
-              if (const auto window = positiveContextWindow(*record)) context_window = *window;
-              const auto reasoning = request_policy::getCodexModelReasoning(std::optional<json::object>(*record));
-              max_effort = highestCandidateEffort(reasoning.levels, max_effort);
-            }
-          } else if (const auto* model = findClaudeRuntimeModel(claude, id)) {
-            if (model->context_window_tokens && rt::Number::isFinite(*model->context_window_tokens) && *model->context_window_tokens > 0) context_window = *model->context_window_tokens;
-            max_effort = highestCandidateEffort(provider::claude_code_models::claudeCodeReasoningLevels(*model), max_effort);
+            const auto* record = findCodexRuntimeRecord(codex, id);
+            const auto window = record ? verifiedContextWindow(*record) : std::nullopt;
+            if (!window) return;
+            context_window = *window;
+            const auto reasoning = request_policy::getCodexModelReasoning(std::optional<json::object>(*record));
+            advertised_levels = normalizedReasoningLevels(reasoning.levels);
+            max_effort = highestCandidateEffort(advertised_levels, max_effort);
+          } else {
+            const auto* model = findClaudeRuntimeModel(claude, id);
+            const auto window = model ? verifiedClaudeContextWindow(*model) : std::nullopt;
+            if (!window) return;
+            context_window = *window;
+            advertised_levels = normalizedReasoningLevels(provider::claude_code_models::claudeCodeReasoningLevels(*model));
+            max_effort = highestCandidateEffort(advertised_levels, max_effort);
           }
         } else if (std::find(ids.begin(), ids.end(), fallback->id) != ids.end() &&
                    std::find(eligibleIds.begin(), eligibleIds.end(), fallback->id) == eligibleIds.end()) {
@@ -1252,7 +1291,8 @@ namespace {
           return;
         }
       }
-      result.owned.push_back(std::make_unique<RuntimeCandidate>(std::move(id), std::move(provider), context_window, std::move(max_effort)));
+      result.owned.push_back(std::make_unique<RuntimeCandidate>(std::move(id), std::move(provider), context_window,
+                                                                std::move(max_effort), std::move(advertised_levels)));
     };
     add("claude-fable-5-2", models::family_latest::Family::claude_fable);
     add("gpt-6.3-astra", models::family_latest::Family::gpt_astra);
@@ -1366,7 +1406,11 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   const auto fill_decision = [&](openai_telemetry::OrchestratorDecisionTelemetry& decision, std::string_view pin_state,
                                  const std::optional<std::string>& pinned, std::optional<double> pin_previous_index) {
     decision.rankingSource = ranking.source;
-    decision.rankingScored = ranking.scores.size();
+    std::size_t ranked_candidates = 0;
+    for (const auto* value : candidates) {
+      if (value && rankingScoreFor(ranking.scores, value->id)) ++ranked_candidates;
+    }
+    decision.rankingScored = ranked_candidates;
     decision.pinState = std::string(pin_state);
     decision.pinModel = pinned;
     decision.pinPreviousIndex = pin_previous_index;

@@ -117,6 +117,77 @@ namespace uos::models::family_latest {
     return std::nullopt;
   }
 
+  // Exact numeric version components for canonical model-id and slug matching.
+  // Unlike parseNumericVersion, this preserves every component verbatim so two
+  // different version strings can never share one ranking key.
+  inline std::optional<std::vector<std::string>> exactNumericComponents(std::string_view text, bool allow_dots) {
+    if (text.empty()) return std::nullopt;
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (true) {
+      std::size_t end = start;
+      while (end < text.size() && text[end] != '-' && !(allow_dots && text[end] == '.')) ++end;
+      const auto part = text.substr(start, end - start);
+      if (part.empty()) return std::nullopt;
+      for (const char value : part) if (value < '0' || value > '9') return std::nullopt;
+      parts.emplace_back(part);
+      if (end >= text.size()) break;
+      start = end + 1;
+    }
+    return parts;
+  }
+
+  // Canonical concrete gateway id for the four stable families and the exact
+  // legacy Luna row. `allow_dots` accepts gateway model ids such as
+  // `gpt-6.10-astra`; Artificial Analysis slugs only allow dash-separated
+  // numeric components.
+  inline std::optional<std::string> canonicalGatewayModelId(std::string_view modelId, bool allow_dots) {
+    const std::string model = rt::trim(modelId);
+    if (model == "gpt-6-luna") return model;
+    if (model.starts_with("claude-opus-") || model.starts_with("claude-fable-")) {
+      const std::string_view prefix = model.starts_with("claude-opus-") ? "claude-opus-" : "claude-fable-";
+      auto components = exactNumericComponents(std::string_view(model).substr(prefix.size()), allow_dots);
+      if (!components) return std::nullopt;
+      return std::string(prefix) + rt::join(*components, "-");
+    }
+    if (model.starts_with("gpt-")) {
+      std::string_view suffix;
+      if (model.ends_with("-astra")) suffix = "-astra";
+      else if (model.ends_with("-sol")) suffix = "-sol";
+      else return std::nullopt;
+      if (model.size() <= 4 + suffix.size()) return std::nullopt;
+      auto components = exactNumericComponents(std::string_view(model).substr(4, model.size() - 4 - suffix.size()), allow_dots);
+      if (!components) return std::nullopt;
+      return std::string("gpt-") + rt::join(*components, ".") + std::string(suffix);
+    }
+    return std::nullopt;
+  }
+
+  // Artificial Analysis joins numeric version components with hyphens. Claude
+  // gateway ids already use hyphens; GPT gateway ids place dots between numeric
+  // components. Both directions preserve every component exactly, so scores
+  // cannot leak between versions such as 6.1 and 6.10.
+  inline std::optional<std::string> gatewayModelIdFromAaSlug(std::string_view aaSlug) {
+    return canonicalGatewayModelId(aaSlug, false);
+  }
+
+  inline std::optional<std::string> aaSlugForGatewayModelId(std::string_view modelId) {
+    const std::string model = rt::trim(modelId);
+    if (model == "gpt-6-luna") return model;
+    if (model.starts_with("claude-opus-") || model.starts_with("claude-fable-")) return canonicalGatewayModelId(model, true);
+    if (model.starts_with("gpt-")) {
+      std::string_view suffix;
+      if (model.ends_with("-astra")) suffix = "-astra";
+      else if (model.ends_with("-sol")) suffix = "-sol";
+      else return std::nullopt;
+      if (model.size() <= 4 + suffix.size()) return std::nullopt;
+      auto components = exactNumericComponents(std::string_view(model).substr(4, model.size() - 4 - suffix.size()), true);
+      if (!components) return std::nullopt;
+      return std::string("gpt-") + rt::join(*components, "-") + std::string(suffix);
+    }
+    return std::nullopt;
+  }
+
   inline std::optional<std::string> latestStable(Family family, const std::vector<std::string>& modelIds) {
     const auto provider = providerForFamily(family);
     std::optional<VersionMatch> best;

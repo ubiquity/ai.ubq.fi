@@ -89,6 +89,21 @@ namespace {
     return rt::Response(body, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
   }
 
+  rt::Response claudeServedSse(std::string_view model, std::string_view text) {
+    const std::string value(model);
+    const std::string output(text);
+    std::string body;
+    body += "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_" + value +
+            "\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + value +
+            "\",\"content\":[],\"usage\":{\"input_tokens\":1,\"output_tokens\":0}}}\n\n";
+    body += "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"" +
+            output + "\"}}\n\n";
+    body += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+    body += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":1}}\n\n";
+    body += "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+    return rt::Response(body, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  }
+
   rt::Response claudeLimited(bool durable) {
     rt::Headers headers{{"retry-after", "120"}};
     if (durable) {
@@ -336,6 +351,19 @@ namespace {
     for (const auto& [slug, score] : scores) rows.push_back(json::object{{"slug", slug}, {"score", score}});
     co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
                          json::object{{"generated_at_ms", generated_at_ms}, {"rows", std::move(rows)}});
+  }
+
+  rt::Task<void> rewriteCodexSnapshot(Fixture& fixture, const std::function<void(json::array&)>& mutate) {
+    auto reading = fixture.store->get(uos::codex::auth::CODEX_MODELS_KV_KEY);
+    const auto entry = co_await std::move(reading);
+    auto snapshot = entry.value.toJson();
+    auto* models = rt::getArray(snapshot.as_object(), "models");
+    if (!models) throw rt::JsError("missing codex models snapshot");
+    mutate(*models);
+    co_await fixture.put(uos::codex::auth::CODEX_MODELS_KV_KEY, snapshot);
+    const auto runtime = uos::runtime_config::buildRuntimeConfig(snapshot.as_object());
+    co_await fixture.put(uos::runtime_config::RUNTIME_CONFIG_V2_KEY, uos::runtime_config::toJson(runtime));
+    uos::runtime_config::resetRuntimeConfigCacheForTest();
   }
 }
 
@@ -1833,4 +1861,211 @@ ASYNC_TEST("orchestrator handler: direct Claude family-latest alias failure neve
   const auto body = co_await response.text();
   EXPECT(body.find("Claude fixture quota limited") != std::string::npos);
   co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: dynamic AA ranking paginates, persists and reloads ahead of the static first fallback") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.10-sol", "gpt-6-luna"}, false, true);
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra", "gpt-6.10-sol", "gpt-6-luna",
+                                                         "claude-fable-6-0", "claude-opus-6-0"});
+  bool failAstra = false;
+  std::vector<std::string> claudeDispatched;
+  FakeUpstream upstream([&](const std::string& model, const json::object&) {
+    if (failAstra && model == "gpt-6.10-astra") return rateLimited();
+    if (model == "gpt-6.10-astra" || model == "gpt-6.10-sol" || model == "gpt-6-luna")
+      return servedSse(model, "ASTRA_SERVED");
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  upstream.claude_models = {"claude-fable-6-0", "claude-opus-6-0"};
+  upstream.claude_handler = [&](const json::object& body) {
+    const std::string model = std::string(rt::getString(body, "model").value_or(""));
+    claudeDispatched.push_back(model);
+    if (model == "claude-fable-6-0" || model == "claude-opus-6-0") return claudeServedSse(model, "FABLE_SERVED");
+    return rt::Response("unexpected Claude model", {.status = 400});
+  };
+  int aaCalls = 0;
+  upstream.aa_handler = [&](const std::string& url) {
+    ++aaCalls;
+    if (rt::includes(url, "page=1")) {
+      return rt::Response::json(json::object{
+        {"data", json::array{
+          json::object{{"slug", "gpt-6-3-astra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 80}}}},
+          json::object{{"slug", "gpt-6-2-sol"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 70}}}},
+          json::object{{"slug", "claude-fable-5-2"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 85}}}},
+          json::object{{"slug", "claude-opus-5-5"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 60}}}},
+          json::object{{"slug", "gpt-6-luna"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 50}}}},
+        }},
+        {"pagination", json::object{{"has_more", true}, {"total_pages", 2}}},
+      });
+    }
+    EXPECT(rt::includes(url, "page=2"));
+    return rt::Response::json(json::object{
+      {"data", json::array{
+        json::object{{"slug", "gpt-6-10-astra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 99}}}},
+        json::object{{"slug", "claude-fable-6-0"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 92}}}},
+        json::object{{"slug", "claude-opus-6-0"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 91}}}},
+        json::object{{"slug", "gpt-6-10-sol"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 88}}}},
+        json::object{{"slug", "gpt-6-10-astra-preview"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 1000}}}},
+      }},
+      {"pagination", json::object{{"has_more", false}, {"total_pages", 2}}},
+    });
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
+  orchestrator::resetRankingForTest();
+
+  auto firstContext = paid_context("dynamic-aa-first");
+  auto first = co_await uos::responses_handler::handleResponses(request("dynamic-aa-first", "medium"), &firstContext);
+  EXPECT_EQ(first.status(), 200);
+  EXPECT_EQ(first.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-astra"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.10-astra"}));
+  EXPECT(upstream.paid.empty());
+  EXPECT_EQ(aaCalls, 2);
+  const auto firstTelemetry = uos::openai_telemetry::getResponseTelemetry(first);
+  ASSERT(firstTelemetry && firstTelemetry->orchestratorDecision);
+  EXPECT_EQ(firstTelemetry->orchestratorDecision->rankingSource, std::string("artificial_analysis"));
+  EXPECT_EQ(firstTelemetry->orchestratorDecision->rankingScored, std::size_t{5});
+  ASSERT_EQ(firstTelemetry->orchestratorDecision->candidates.size(), std::size_t{5});
+  EXPECT_EQ(firstTelemetry->orchestratorDecision->candidates.front().model, std::string("gpt-6.10-astra"));
+  co_await first.text();
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"});
+  const auto entry = co_await std::move(reading);
+  const auto stored = entry.value.toJson();
+  const auto* storedRows = rt::getArray(stored, "rows");
+  ASSERT(storedRows);
+  EXPECT(!storedRows->empty());
+  EXPECT(storedRows->size() <= orchestrator::MAX_RANKING_ROWS);
+  const auto hasSlug = [&](std::string_view slug) {
+    return std::any_of(storedRows->begin(), storedRows->end(), [&](const auto& row) {
+      const auto stored_slug = rt::getString(row, "slug");
+      return stored_slug && *stored_slug == slug;
+    });
+  };
+  EXPECT(hasSlug("gpt-6-10-astra"));
+  EXPECT(hasSlug("claude-fable-6-0"));
+  EXPECT(!hasSlug("gpt-6-10-astra-preview"));
+  EXPECT(!hasSlug("gpt-6-2-astra"));
+
+  // Simulate a process restart: the memo is gone and the fresh KV cache is
+  // authoritative. The upgraded family still outranks the static first
+  // fallback, so Astra is attempted before Fable.
+  orchestrator::resetRankingForTest();
+  failAstra = true;
+  upstream.models.clear();
+  claudeDispatched.clear();
+  auto secondContext = paid_context("dynamic-aa-reload");
+  auto second = co_await uos::responses_handler::handleResponses(request("dynamic-aa-reload", "medium"), &secondContext);
+  EXPECT_EQ(second.status(), 200);
+  EXPECT_EQ(second.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("claude-fable-6-0"));
+  EXPECT_EQ(second.headers().get("x-uos-orchestrator-attempts"),
+            std::optional<std::string>("gpt-6.10-astra:rate_limit,claude-fable-6-0:served"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.10-astra"}));
+  EXPECT_EQ(claudeDispatched, (std::vector<std::string>{"claude-fable-6-0"}));
+  EXPECT(upstream.paid.empty());
+  EXPECT_EQ(aaCalls, 2);
+  const auto secondTelemetry = uos::openai_telemetry::getResponseTelemetry(second);
+  ASSERT(secondTelemetry && secondTelemetry->orchestratorDecision);
+  EXPECT_EQ(secondTelemetry->orchestratorDecision->rankingSource, std::string("kv"));
+  EXPECT_EQ(secondTelemetry->orchestratorDecision->rankingScored, std::size_t{5});
+  co_await second.text();
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: dynamic capacity requires a verified million-token window") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.7-astra", "gpt-6.8-astra", "gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.11-astra"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.7-astra", "gpt-6.8-astra", "gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.11-astra"});
+  co_await rewriteCodexSnapshot(fixture, [](json::array& models) {
+    for (auto& row : models) {
+      if (!row.is_object()) continue;
+      auto& record = row.as_object();
+      const std::string id(rt::getString(record, "slug").value_or(""));
+      if (id == "gpt-6.7-astra") {
+        record["context_window"] = true;
+        record["max_context_window"] = false;
+      } else if (id == "gpt-6.9-astra") {
+        record["context_window"] = "invalid";
+        record["max_context_window"] = "invalid";
+      } else if (id == "gpt-6.10-astra") {
+        rt::objectDelete(record, "context_window");
+        rt::objectDelete(record, "max_context_window");
+      } else if (id == "gpt-6.11-astra") {
+        record["context_window"] = 0;
+        record["max_context_window"] = -1;
+      }
+    }
+  });
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("dynamic-capacity");
+  auto response = co_await uos::responses_handler::handleResponses(request("dynamic-capacity", "medium"), &context);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.8-astra"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.8-astra"}));
+  EXPECT(upstream.paid.empty());
+  co_await response.text();
+}
+
+ASYNC_TEST("orchestrator handler: a cold Codex catalog preserves the qualified static fallback") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.3-astra"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.3-astra"});
+  auto deletingModels = fixture.store->delete_(uos::codex::auth::CODEX_MODELS_KV_KEY);
+  co_await std::move(deletingModels);
+  auto deletingRuntime = fixture.store->delete_(uos::runtime_config::RUNTIME_CONFIG_V2_KEY);
+  co_await std::move(deletingRuntime);
+  uos::runtime_config::resetRuntimeConfigCacheForTest();
+  rt::env::ScopedOverride no_paid({{"SURPLUS_API_KEY", std::nullopt}});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("cold-codex-fallback");
+  auto response = co_await uos::responses_handler::handleResponses(request("cold-codex-fallback", "medium"), &context);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.3-astra"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.3-astra"}));
+  EXPECT(upstream.paid.empty());
+  co_await response.text();
+}
+
+ASYNC_TEST("orchestrator handler: sparse advertised reasoning tiers never dispatch an unsupported effort") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra"});
+  co_await rewriteCodexSnapshot(fixture, [](json::array& models) {
+    for (auto& row : models) {
+      if (!row.is_object()) continue;
+      auto& record = row.as_object();
+      if (rt::getString(record, "slug") != std::optional<std::string_view>("gpt-6.10-astra")) continue;
+      record["supported_reasoning_levels"] = json::array{"low", "high"};
+      record["default_reasoning_level"] = "high";
+    }
+  });
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto mediumContext = paid_context("sparse-medium");
+  auto medium = co_await uos::responses_handler::handleResponses(request("sparse-medium", "medium"), &mediumContext);
+  EXPECT_EQ(medium.status(), 200);
+  ASSERT_EQ(upstream.bodies.size(), std::size_t{1});
+  {
+    const auto* reasoning = rt::getObject(upstream.bodies[0], "reasoning");
+    ASSERT(reasoning);
+    EXPECT_EQ(rt::getString(*reasoning, "effort"), std::optional<std::string_view>("low"));
+  }
+  co_await medium.text();
+
+  auto xhighContext = paid_context("sparse-xhigh");
+  auto xhigh = co_await uos::responses_handler::handleResponses(request("sparse-xhigh", "xhigh"), &xhighContext);
+  EXPECT_EQ(xhigh.status(), 200);
+  ASSERT_EQ(upstream.bodies.size(), std::size_t{2});
+  {
+    const auto* reasoning = rt::getObject(upstream.bodies[1], "reasoning");
+    ASSERT(reasoning);
+    EXPECT_EQ(rt::getString(*reasoning, "effort"), std::optional<std::string_view>("high"));
+  }
+  EXPECT(upstream.paid.empty());
+  co_await xhigh.text();
 }
