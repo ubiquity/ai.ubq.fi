@@ -600,3 +600,52 @@ ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the mil
     EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA)}));
   });
 }
+
+ASYNC_TEST("orchestrator whitelist: loopback family-latest catalog updates, Responses and Chat dispatch, and exact denial") {
+  co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
+    co_await fixture.seed({"gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.10-sol", "gpt-6-luna"},
+                          std::vector<std::string>{"ubiquity/astra-latest", "ubiquity/sol-latest", "gpt-6.10-astra", "gpt-6.10-sol"});
+    co_await fixture.start();
+    {
+      rt::RequestInit init;
+      init.method = "GET";
+      init.headers = rt::Headers{{"authorization", "Bearer " + fixture.token}};
+      auto response = co_await rt::fetch(fixture.gatewayOrigin + "/v1/models", std::move(init));
+      const auto text = co_await response.text();
+      const auto payload = rt::jsonParse(text);
+      const auto* rows = rt::getArray(payload, "data");
+      ASSERT(rows);
+      const auto has = [&](std::string_view id) {
+        return std::any_of(rows->begin(), rows->end(), [&](const auto& row) { return rt::getString(row, "id") == id; });
+      };
+      EXPECT(has("ubiquity/astra-latest"));
+      EXPECT(has("ubiquity/sol-latest"));
+      EXPECT(has("gpt-6.10-astra"));
+    }
+    const auto responses = co_await fixture.callModel("family-latest-loopback", "ubiquity/astra-latest");
+    EXPECT_EQ(responses.status, 200);
+    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{"gpt-6.10-astra"}));
+    EXPECT(responses.body.find("WHITELIST_SERVED_gpt-6.10-astra") != std::string::npos);
+
+    const auto chat = co_await fixture.callChatModel("family-latest-chat-loopback", "ubiquity/sol-latest");
+    EXPECT_EQ(chat.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-sol"));
+    EXPECT(chat.body.find("WHITELIST_SERVED_gpt-6.10-sol") != std::string::npos);
+
+    co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.11-sol", "gpt-6-luna"},
+                          std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.11-astra", "gpt-6.11-sol"});
+    uos::runtime_config::resetRuntimeConfigCacheForTest();
+    availability::resetCodexAccountModelsCacheForTest();
+    selection::resetProviderSelectionCacheForTest();
+    const auto updated = co_await fixture.callModel("family-latest-updated", "ubiquity/astra-latest");
+    EXPECT_EQ(updated.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
+
+    const auto beforeDenied = fixture.upstreamModels.size();
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.10-astra"});
+    const auto denied = co_await fixture.callModel("family-latest-denied", "ubiquity/astra-latest");
+    EXPECT_EQ(denied.status, 404);
+    EXPECT_EQ(fixture.upstreamModels.size(), beforeDenied);
+    co_await rt::sleep(1);
+  });
+}

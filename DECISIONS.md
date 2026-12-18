@@ -1,5 +1,13 @@
 # Gateway decisions
 
+## 2026-12-18 — Dynamic subscription family-latest aliases
+
+The gateway advertises and serves `ubiquity/opus-latest`, `ubiquity/fable-latest`, `ubiquity/astra-latest` and `ubiquity/sol-latest` through one numeric family resolver over the Claude Code and Codex provider catalogs. Only exact numeric stable family IDs match (`claude-opus-*` and `claude-fable-*` on Claude Code; `gpt-*-astra` and `gpt-*-sol` on Codex); version components compare numerically, trailing tags and other families never match, and a family resolves only from its own subscription provider with no family crossing or paid fallback.
+
+The resolved exact model ID is the dispatch target, so Responses and Chat Completions inherit that exact model's capabilities, context window, reasoning levels, default effort and wire map. Direct alias requests require the resolved exact ID to appear in the non-empty admin whitelist and require the `ubiquity` and resolution providers to be enabled. Catalog exposure additionally applies the existing alias-ID whitelist filter, so an alias row is visible only when both the alias ID and its resolved exact ID are approved and the provider catalog is eligible. Exposed `/v1/models` (including exact-version catalogs), `/uos/models/catalog`, `/uos/models/capabilities`, `/v1/responses` and `/v1/chat/completions` use this same resolver.
+
+`ubiquity/orchestrator` resolves the same four families from the provider catalogs while retaining the existing exact IDs as cold or failed-catalog fallbacks and keeping `gpt-6-luna` exact. The fixed orchestrator fallback order remains Fable, Astra, Opus, Sol, Luna. Exact whitelist approval, provider and account eligibility, cooldown classification, eligible conversation pins and the no-paid-fallback guard are preserved; pins store exact resolved IDs, and a superseded or excluded version cannot be reintroduced by a stale pin.
+
 ## 2026-12-16 — Orchestrator 1M pool and Gemini removal
 
 The synthetic `ubiquity/orchestrator` route now advertises the minimum context window of its eligible pool, 1,000,000 tokens, with the existing 95 percent effective context setting (950,000 effective tokens) and the normal derived 900,000-token compaction threshold. The pool is `claude-fable-5-2` (1,000,000 tokens), `gpt-6.3-astra` (1,050,000), `claude-opus-5-5` (1,000,000), `gpt-6.2-sol` (1,050,000) and `gpt-6-luna` (1,050,000), following the verified Codex model catalog.

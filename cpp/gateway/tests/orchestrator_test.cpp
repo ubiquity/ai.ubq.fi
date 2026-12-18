@@ -1,5 +1,6 @@
 // Links: (none)
 #include "uos/synthetic/orchestrator.hpp"
+#include "uos/models/family_latest.hpp"
 
 #include "uos/rt/date.hpp"
 #include "uos/rt/json.hpp"
@@ -203,4 +204,48 @@ TEST("orchestrator: provider codes outrank generic HTTP status classes") {
   EXPECT_EQ(orchestrator::failureClassName(FailureClass::rate_limit), std::string("rate_limit"));
   const rt::Headers headers{{"retry-after", "3600"}};
   EXPECT_EQ(orchestrator::retryAfterMs(headers, 1'000.0), std::optional<double>(3'600'000.0));
+}
+
+
+TEST("family latest: numeric versions sort without family crossing or tagged variants") {
+  using namespace uos::models;
+  const std::vector<std::string> opus{"claude-opus-5-9", "claude-opus-5-10", "claude-opus-5-10-beta"};
+  EXPECT_EQ(family_latest::latestStable(family_latest::Family::claude_opus, opus), std::optional<std::string>("claude-opus-5-10"));
+  const std::vector<std::string> astra{"gpt-6.2-astra", "gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.10-astra-preview", "gpt-6.10-sol", "gpt-6.10-astra-pro"};
+  EXPECT_EQ(family_latest::latestStable(family_latest::Family::gpt_astra, astra), std::optional<std::string>("gpt-6.10-astra"));
+  const std::vector<std::string> sol{"gpt-6.2-sol", "gpt-6.10-sol", "gpt-6.10-astra"};
+  EXPECT_EQ(family_latest::latestStable(family_latest::Family::gpt_sol, sol), std::optional<std::string>("gpt-6.10-sol"));
+  EXPECT(!family_latest::latestStable(family_latest::Family::claude_fable, opus));
+  EXPECT_EQ(family_latest::latestStable(family_latest::Family::claude_fable, std::vector<std::string>{"claude-fable-6-0", "claude-opus-9-0"}), std::optional<std::string>("claude-fable-6-0"));
+  EXPECT(family_latest::isAlias(" ubiquity/opus-latest "));
+  EXPECT(!family_latest::isAlias("ubiquity/luna-latest"));
+  const auto alias = family_latest::aliasDefinition("ubiquity/astra-latest");
+  ASSERT(alias);
+  EXPECT_EQ(alias->provider, "codex");
+}
+
+TEST("family latest: exact whitelist approval and alias visibility stay separate") {
+  using namespace uos::models;
+  using family_latest::isAliasCatalogVisible;
+  using family_latest::isExactWhitelistApproved;
+  using Whitelist = codex_models_whitelist::CodexModelsWhitelist;
+  const Whitelist exactOnly{{"gpt-6.10-astra"}, 1000};
+  const Whitelist aliasOnly{{"ubiquity/astra-latest"}, 1000};
+  const Whitelist both{{"ubiquity/astra-latest", "gpt-6.10-astra"}, 1000};
+  EXPECT(isExactWhitelistApproved(exactOnly, "gpt-6.10-astra"));
+  EXPECT(!isAliasCatalogVisible(exactOnly, "ubiquity/astra-latest", "gpt-6.10-astra"));
+  EXPECT(!isExactWhitelistApproved(aliasOnly, "gpt-6.10-astra"));
+  EXPECT(!isAliasCatalogVisible(aliasOnly, "ubiquity/astra-latest", "gpt-6.10-astra"));
+  EXPECT(isAliasCatalogVisible(both, "ubiquity/astra-latest", "gpt-6.10-astra"));
+  EXPECT(!isExactWhitelistApproved(std::nullopt, "gpt-6.10-astra"));
+}
+
+TEST("family latest: dynamic candidate order preserves Fable, Astra, Opus, Sol, Luna") {
+  const std::vector<std::string> ids{"claude-fable-6-0", "gpt-6.10-astra", "claude-opus-5-10", "gpt-6.10-sol", "gpt-6-luna"};
+  std::vector<orchestrator::CandidateDefinition> definitions;
+  for (const auto& id : ids) definitions.push_back(orchestrator::CandidateDefinition{id, id.starts_with("gpt-") ? "codex" : "claude_code", 1'000'000, "max"});
+  std::vector<const orchestrator::CandidateDefinition*> candidates;
+  for (const auto& definition : definitions) candidates.push_back(&definition);
+  EXPECT_EQ(orchestrator::candidateOrder({}, candidates), ids);
+  EXPECT_EQ(orchestrator::candidateOrder({{"gpt-6.10-astra", 90.0}}, candidates).front(), std::string("gpt-6.10-astra"));
 }

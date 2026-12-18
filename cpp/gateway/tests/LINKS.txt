@@ -30,10 +30,11 @@ src/paid_fallback/ledger_backfill.cpp: src/authority/native_paid.cpp
 src/paid_fallback/ledger_settlement.cpp: src/authority/native_paid.cpp
 src/subscription/gemini.cpp: src/subscription/types.cpp src/subscription/lease.cpp src/provider/selection.cpp src/kv.cpp src/utils.cpp
 src/catalog/models.cpp: src/provider/venice.cpp
-src/chat/envelope.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp
+src/chat/envelope.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp src/models/family_latest.cpp
 src/health.cpp: src/provider/gemini.cpp src/provider/venice.cpp src/subscription/gemini.cpp src/subscription/types.cpp
 src/models/catalog.cpp: src/provider/venice.cpp
-src/responses_handler.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp src/models/codex_models_whitelist.cpp
+src/models/family_latest.cpp: src/kv.cpp src/models/codex_models_fetch.cpp src/models/codex_models_whitelist.cpp src/provider/claude_code_models.cpp src/provider/selection.cpp
+src/responses_handler.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp src/models/codex_models_whitelist.cpp src/models/family_latest.cpp
 src/provider/metered_access.cpp: src/api_keys.cpp src/kv.cpp src/utils.cpp
 src/admin/metered_access.cpp: src/provider/metered_access.cpp src/api_keys.cpp src/http.cpp src/kv.cpp src/request.cpp src/utils.cpp
 src/deepseek/waterfall_handler.cpp: src/provider/metered_access.cpp

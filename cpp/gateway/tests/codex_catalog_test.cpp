@@ -501,3 +501,91 @@ ASYNC_TEST("codex catalog: a Codex-served id advertises the widest window a sour
   CatalogFixture fixture; rt::env::set("SURPLUS_API_KEY", "surplus-catalog-test-key"); const json::array rows{json::object{{"id", "gpt-6-astra"}, {"provider", "surplus"}}}; AWAIT(s, seedSurplus(rows)); ASSERT(s); const json::array enrichment{parsedObject(R"({"id":"openai/gpt-6-astra","context_length":1050000,"top_provider":{"context_length":1050000},"reasoning":{"supported_efforts":["max","high","low"],"default_effort":"high","mandatory":false}})")}; AWAIT(o, seedOpenRouter(enrichment)); ASSERT(o); rt::GlobalFetchOverride fetch(versionFetcher());
   AWAIT(response, catalog("0.155.0")); EXPECT_EQ(response.status(), 200); AWAIT(payload, response.json()); const auto* astra = findModel(payload, "gpt-6-astra"); ASSERT(astra); EXPECT_EQ(rt::getNumber(*astra, "context_window"), 1050000); EXPECT_EQ(rt::getNumber(*astra, "max_context_window"), 1050000); EXPECT_EQ(rt::getNumber(*astra, "auto_compact_token_limit"), 945000); const json::array levels{"low", "medium", "high", "xhigh", "max", "ultra"}; EXPECT(rt::deepEqual(reasoningEfforts(*astra), levels)); if (const auto* untouched = findModel(payload, "gpt-reserve")) { EXPECT_EQ(rt::getNumber(*untouched, "context_window"), 272000); EXPECT_EQ(rt::getNumber(*untouched, "max_context_window"), 872000); }
 }
+
+ASYNC_TEST("codex catalog: family-latest aliases inherit exact capabilities and require alias plus exact approval") {
+  CatalogFixture fixture;
+  const double now = rt::dateNow();
+  const json::array models{
+    json::object{{"slug", "gpt-6.9-astra"}, {"context_window", 900000}, {"max_context_window", 900000}, {"default_reasoning_level", "high"}, {"supported_reasoning_levels", json::array{"low", "high"}}},
+    json::object{{"slug", "gpt-6.10-astra"}, {"context_window", 1000000}, {"max_context_window", 1000000}, {"default_reasoning_level", "high"}, {"supported_reasoning_levels", json::array{"low", "high", "xhigh", "max"}}, {"reasoning_effort_wire_map", json::object{{"ultra", "max"}}}},
+    json::object{{"slug", "gpt-6.10-sol"}, {"context_window", 1050000}, {"max_context_window", 1050000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high"}}},
+    json::object{{"slug", "gpt-6.10-astra-preview"}, {"context_window", 1}, {"max_context_window", 1}},
+  };
+  const json::object snapshot{{"source", "chatgpt_codex"}, {"client_version", "0.200.0"}, {"updated_at_ms", now}, {"models", models}};
+  fixture.seedSnapshot(snapshot, "gpt-6.10-astra", "high");
+  fixture.kv->put(uos::provider::selection::PROVIDER_SELECTION_KV_KEY, json::object{{"provider_ids", json::array{"ubiquity", "codex"}}, {"updated_at_ms", now}});
+  uos::provider::selection::resetProviderSelectionCacheForTest();
+  const auto putWhitelist = [&](json::array ids) {
+    fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY,
+                    json::object{{"model_ids", std::move(ids)}, {"updated_at_ms", rt::dateNow()}});
+  };
+  const auto findId = [](const json::value& payload, std::string_view id) -> const json::object* {
+    const auto* rows = rt::getArray(payload, "data");
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) if (rt::getString(row, "id") == id) return row.if_object();
+    return nullptr;
+  };
+  putWhitelist({"ubiquity/astra-latest", "ubiquity/sol-latest", "gpt-6.10-astra", "gpt-6.10-sol"});
+  AWAIT(listResponse, uos::models::catalog::handleModels());
+  AWAIT(listBody, listResponse.json());
+  ASSERT(findId(listBody, "ubiquity/astra-latest"));
+  ASSERT(findId(listBody, "ubiquity/sol-latest"));
+  AWAIT(capResponse, uos::models::catalog::handleModelCapabilities());
+  AWAIT(capBody, capResponse.json());
+  const auto* astraCap = findId(capBody, "ubiquity/astra-latest");
+  const auto* astraExact = findId(capBody, "gpt-6.10-astra");
+  ASSERT(astraCap); ASSERT(astraExact);
+  EXPECT(rt::deepEqual(astraCap->at("supported_reasoning_levels"), astraExact->at("supported_reasoning_levels")));
+  EXPECT(rt::deepEqual(astraCap->at("reasoning_effort_wire_map"), astraExact->at("reasoning_effort_wire_map")));
+  EXPECT_EQ(rt::getString(*astraCap, "default_reasoning_effort"), rt::getString(*astraExact, "default_reasoning_effort"));
+  EXPECT_EQ(rt::getNumber(*astraCap, "context_window_tokens"), std::optional<double>(1000000));
+  EXPECT_EQ(rt::getNumber(*astraCap, "max_context_window_tokens"), std::optional<double>(1000000));
+  const auto* solCap = findId(capBody, "ubiquity/sol-latest");
+  ASSERT(solCap);
+  EXPECT_EQ(rt::getNumber(*solCap, "context_window_tokens"), std::optional<double>(1050000));
+  EXPECT_EQ(rt::getString(*solCap, "default_reasoning_effort"), std::optional<std::string_view>("medium"));
+  AWAIT(publicResponse, uos::models::catalog::handlePublicModelCatalog());
+  AWAIT(publicBody, publicResponse.json());
+  const auto* publicAstra = findId(publicBody, "ubiquity/astra-latest");
+  const auto* publicExact = findId(publicBody, "gpt-6.10-astra");
+  ASSERT(publicAstra); ASSERT(publicExact);
+  EXPECT_EQ(rt::getNumber(*publicAstra, "context_window_tokens"), rt::getNumber(*publicExact, "context_window_tokens"));
+  EXPECT(rt::deepEqual(publicAstra->at("supported_reasoning_levels"), publicExact->at("supported_reasoning_levels")));
+  EXPECT_EQ(rt::getString(*publicAstra, "default_reasoning_effort"), rt::getString(*publicExact, "default_reasoning_effort"));
+  putWhitelist({"gpt-6.10-astra", "gpt-6.10-sol"});
+  AWAIT(hiddenAliasResponse, uos::models::catalog::handleModels());
+  AWAIT(hiddenAliasBody, hiddenAliasResponse.json());
+  EXPECT(!findId(hiddenAliasBody, "ubiquity/astra-latest"));
+  putWhitelist({"ubiquity/astra-latest", "ubiquity/sol-latest"});
+  AWAIT(hiddenExactResponse, uos::models::catalog::handleModels());
+  AWAIT(hiddenExactBody, hiddenExactResponse.json());
+  EXPECT(!findId(hiddenExactBody, "ubiquity/astra-latest"));
+}
+
+ASYNC_TEST("codex catalog: versioned family-latest rows use numeric latest and inherit the exact row") {
+  CatalogFixture fixture;
+  const double now = rt::dateNow();
+  const json::array models{
+    json::object{{"slug", "gpt-6.9-astra"}, {"display_name", "Astra 6.9"}, {"context_window", 900000}, {"supported_reasoning_levels", json::array{"low", "high"}}},
+    json::object{{"slug", "gpt-6.10-astra"}, {"display_name", "Astra 6.10"}, {"context_window", 1000000}, {"supported_reasoning_levels", json::array{"low", "high", "max"}}, {"default_reasoning_level", "high"}},
+    json::object{{"slug", "gpt-6.10-astra-preview"}, {"display_name", "Astra Preview"}, {"context_window", 1}},
+    json::object{{"slug", "gpt-6.10-sol"}, {"display_name", "Sol 6.10"}, {"context_window", 1050000}, {"supported_reasoning_levels", json::array{"low", "medium"}}},
+  };
+  const std::string body = rt::jsonStringify(json::object{{"models", models}});
+  rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { return catalogResponse(body); }));
+  fixture.kv->put(uos::provider::selection::PROVIDER_SELECTION_KV_KEY, json::object{{"provider_ids", json::array{"ubiquity", "codex"}}, {"updated_at_ms", now}});
+  uos::provider::selection::resetProviderSelectionCacheForTest();
+  fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY,
+                  json::object{{"model_ids", json::array{"ubiquity/astra-latest", "ubiquity/sol-latest", "gpt-6.10-astra", "gpt-6.10-sol"}}, {"updated_at_ms", now}});
+  AWAIT(response, catalog("0.200.0"));
+  EXPECT_EQ(response.status(), 200);
+  AWAIT(payload, response.json());
+  const auto* astra = findModel(payload, "ubiquity/astra-latest");
+  const auto* astraExact = findModel(payload, "gpt-6.10-astra");
+  const auto* sol = findModel(payload, "ubiquity/sol-latest");
+  ASSERT(astra); ASSERT(astraExact); ASSERT(sol);
+  EXPECT_EQ(rt::getNumber(*astra, "context_window"), 1000000);
+  EXPECT_EQ(rt::getString(*astra, "display_name"), std::optional<std::string_view>("Astra 6.10"));
+  EXPECT(rt::deepEqual(astra->at("supported_reasoning_levels"), astraExact->at("supported_reasoning_levels")));
+  EXPECT_EQ(rt::getNumber(*sol, "context_window"), 1050000);
+}

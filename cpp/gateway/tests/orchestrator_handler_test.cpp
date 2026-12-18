@@ -19,6 +19,7 @@
 #include "uos/provider/selection.hpp"
 #include "uos/provider/surplus.hpp"
 #include "uos/responses_handler.hpp"
+#include "uos/chat/envelope.hpp"
 #include "uos/runtime_config.hpp"
 #include "uos/subscription/gemini.hpp"
 #include "uos/synthetic/orchestrator.hpp"
@@ -1597,4 +1598,147 @@ ASYNC_TEST("orchestrator handler: a disabled ubiquity route records a pre-rankin
   }));
   const auto body = co_await response.text();
   EXPECT(body.find("The ubiquity gateway identity is disabled.") != std::string::npos);
+}
+
+
+ASYNC_TEST("orchestrator handler: family-latest aliases dispatch exact IDs and never use paid fallback") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.10-sol", "gpt-6.10-astra-preview"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra", "gpt-6.10-sol"});
+  bool failAll = false;
+  FakeUpstream upstream([&](const std::string& model, const json::object&) {
+    if (failAll) return rateLimited();
+    if (model == "gpt-6.10-astra" || model == "gpt-6.10-sol") return servedSse(model);
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  const auto responseBody = [](std::string model, std::string effort) {
+    return json::object{{"model", std::move(model)}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                        {"prompt_cache_key", "family-alias-responses"}, {"reasoning", json::object{{"effort", std::move(effort)}}}};
+  };
+  const auto makeResponseRequest = [&](std::string model) {
+    const auto body = responseBody(std::move(model), "ultra");
+    return rt::Request("https://ai.ubq.fi/v1/responses", {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  };
+  auto context = paid_context("family-alias-responses");
+  {
+    auto response = co_await uos::responses_handler::handleResponses(makeResponseRequest("ubiquity/astra-latest"), &context);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.10-astra"}));
+    EXPECT(upstream.paid.empty());
+    co_await response.text();
+  }
+  failAll = true;
+  {
+    auto response = co_await uos::responses_handler::handleResponses(makeResponseRequest("ubiquity/astra-latest"), &context);
+    EXPECT_EQ(response.status(), 429);
+    EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.10-astra", "gpt-6.10-astra"}));
+    EXPECT(upstream.paid.empty());
+    co_await response.text();
+  }
+  failAll = false;
+  {
+    const json::object chatBody{{"model", "ubiquity/sol-latest"}, {"messages", json::array{json::object{{"role", "user"}, {"content", "hello"}}}},
+                                {"stream", true}, {"prompt_cache_key", "family-alias-chat"}, {"reasoning_effort", "high"}};
+    const rt::Request chatRequest("https://ai.ubq.fi/v1/chat/completions",
+                                  {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(chatBody)});
+    auto chatContext = paid_context("family-alias-chat");
+    auto response = co_await uos::chat::envelope::handleChatCompletions(chatRequest, &chatContext);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(upstream.models.back(), std::string("gpt-6.10-sol"));
+    EXPECT(upstream.paid.empty());
+    const auto text = co_await response.text();
+    EXPECT(text.find("SOL_SERVED") != std::string::npos);
+  }
+  const auto beforeDenied = upstream.models.size();
+  co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.9-astra"});
+  {
+    auto response = co_await uos::responses_handler::handleResponses(makeResponseRequest("ubiquity/astra-latest"), &context);
+    EXPECT_EQ(response.status(), 404);
+    EXPECT_EQ(upstream.models.size(), beforeDenied);
+    EXPECT(upstream.paid.empty());
+    co_await response.text();
+  }
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: dynamic resolution keeps pins, update fallback and exact whitelist denial") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.10-sol", "gpt-6-luna"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra", "gpt-6.10-sol", "gpt-6-luna"});
+  FakeUpstream upstream([](const std::string&, const json::object&) { return rt::Response("must not fetch", {.status = 500}); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  std::vector<std::string> dispatched;
+  bool failAstra = true;
+  bool failSol = false;
+  orchestrator::OrchestratorOptions options;
+  options.dispatch = [&](rt::Request, const orchestrator::CandidateDefinition&, std::string model, json::object,
+                         const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+    dispatched.push_back(model);
+    if (model == "gpt-6.10-astra" && failAstra) co_return rateLimited();
+    if (model == "gpt-6.11-sol" && failSol) co_return rateLimited();
+    co_return servedSse(model);
+  };
+  const auto bodyFor = [&](std::string key) {
+    return json::object{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                        {"prompt_cache_key", std::move(key)}, {"reasoning", json::object{{"effort", "high"}}}};
+  };
+  const auto requestFor = [&](const json::object& body) {
+    return rt::Request("https://ai.ubq.fi/v1/responses", {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  };
+  auto context = paid_context("dynamic-order");
+  context.responseTelemetry = std::make_shared<uos::openai_telemetry::ResponseTelemetryState>();
+  {
+    auto body = bodyFor("dynamic-pin");
+    auto response = co_await orchestrator::handleOrchestratorResponses(requestFor(body), body, &context, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-sol"));
+    EXPECT_EQ(dispatched, (std::vector<std::string>{"gpt-6.10-astra", "gpt-6.10-sol"}));
+    co_await response.text();
+  }
+  failAstra = false;
+  {
+    auto body = bodyFor("dynamic-pin");
+    auto response = co_await orchestrator::handleOrchestratorResponses(requestFor(body), body, &context, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-sol"));
+    EXPECT_EQ(dispatched, (std::vector<std::string>{"gpt-6.10-astra", "gpt-6.10-sol", "gpt-6.10-sol"}));
+    co_await response.text();
+  }
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-sol", "gpt-6-luna"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra", "gpt-6.11-sol", "gpt-6-luna"});
+  uos::runtime_config::resetRuntimeConfigCacheForTest();
+  availability::resetCodexAccountModelsCacheForTest();
+  selection::resetProviderSelectionCacheForTest();
+  auto deletingHealth = fixture.store->delete_(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
+  co_await std::move(deletingHealth);
+  failAstra = true;
+  failSol = true;
+  {
+    auto body = bodyFor("dynamic-pin");
+    auto response = co_await orchestrator::handleOrchestratorResponses(requestFor(body), body, &context, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6-luna"));
+    ASSERT_EQ(dispatched.size(), std::size_t{6});
+    EXPECT_EQ(dispatched[3], "gpt-6.10-astra");
+    EXPECT_EQ(dispatched[4], "gpt-6.11-sol");
+    EXPECT_EQ(dispatched[5], "gpt-6-luna");
+    EXPECT(std::find(dispatched.begin() + 3, dispatched.end(), "gpt-6.10-sol") == dispatched.end());
+    ASSERT(context.responseTelemetry && context.responseTelemetry->orchestratorDecision);
+    EXPECT_EQ(context.responseTelemetry->orchestratorDecision->pinState, std::string("not_in_plan"));
+    co_await response.text();
+  }
+  const auto beforeDenied = dispatched.size();
+  co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/sol-latest", "gpt-6.10-sol"});
+  {
+    auto body = bodyFor("dynamic-denied");
+    auto response = co_await orchestrator::handleOrchestratorResponses(requestFor(body), body, &context, options);
+    EXPECT_EQ(response.status(), 503);
+    const auto text = co_await response.text();
+    EXPECT(text.find("selects no eligible") != std::string::npos);
+    EXPECT_EQ(dispatched.size(), beforeDenied);
+  }
+  co_await rt::sleep(1);
 }

@@ -40,11 +40,13 @@
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
+#include "uos/models/family_latest.hpp"
 #include "uos/request_policy.hpp"
 #include "uos/kv.hpp"
 #include "uos/codex/auth.hpp"
 
 #include <array>
+#include <memory>
 #include <unordered_set>
 
 namespace uos::responses_handler {
@@ -58,6 +60,11 @@ namespace {
   namespace rs = responses_stream;
   using State = std::shared_ptr<reqs::ResponsesHandlerState>;
   using Delivery = std::shared_ptr<reqs::ResponsesDeliveryState>;
+  rt::Response familyAliasUnavailable(std::string_view model) {
+    http::OpenaiErrorOptions options; options.param = std::optional<std::string>("model");
+    return http::openaiError(404, "The model '" + std::string(model) + "' does not exist or is not available through this gateway. Use /v1/models for supported models.",
+                             "model_not_found", options);
+  }
   const tel::UsageContext* contextFor(const State& state) { return state->usageContext ? &*state->usageContext : nullptr; }
   rt::Task<std::optional<rt::Response>> meteredDenial(const tel::UsageContext* context, std::string_view providerName, std::string_view model) {
     const std::string keyId = context && context->keyId ? *context->keyId : std::string();
@@ -442,8 +449,20 @@ namespace {
     auto rawRecord = std::get<reqs::ResponsesStepOk<reqs::ReadResponsesRequestValue>>(std::move(request)).value.rawRecord;
     auto extensionsTask = provider::openrouter_request_controls::openRouterPromptCacheRequestExtensions(rawRecord); rt::Promise<std::optional<rt::OrderedSet<std::string>>> extensionsPending(std::move(extensionsTask)); const auto extensions = co_await extensionsPending.wait();
     const auto invalid = reqs::validateResponsesRequestFields(rawRecord, rawRecord, extensions ? &*extensions : nullptr); if (invalid) co_return *invalid;
-    const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
     const auto requested = rt::trim(rt::getString(rawRecord, "model").value_or(""));
+    if (models::family_latest::isAlias(requested)) {
+      auto resolveTask = models::family_latest::resolveAlias(requested); auto resolved = co_await std::move(resolveTask);
+      if (!resolved) co_return familyAliasUnavailable(requested);
+      rawRecord["model"] = resolved->model;
+      auto aliasContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context);
+      if (!aliasContext) aliasContext.emplace();
+      aliasContext->paidFallbackEnabled = false;
+      if (aliasContext->responseTelemetry) aliasContext->responseTelemetry->model = resolved->model;
+      const ResponsesTailOptions options;
+      auto task = runResponsesTail(req, std::move(rawRecord), nullptr, &*aliasContext, options);
+      co_return co_await std::move(task);
+    }
+    const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
     if (synthetic::orchestrator::isOrchestratorModel(requested)) {
       auto task = synthetic::orchestrator::handleOrchestratorResponses(req, std::move(rawRecord), dispatch);
       co_return co_await std::move(task);
@@ -651,7 +670,15 @@ bool isCooldownFailureClass(std::string_view value) {
   return std::find(classes.begin(), classes.end(), value) != classes.end();
 }
 
-std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_ms) {
+std::optional<std::string_view> cooldownProvider(std::string_view model) {
+  if (const auto* definition = candidate(model)) return definition->provider;
+  if (models::family_latest::matchStableFamily("codex", model)) return "codex";
+  if (models::family_latest::matchStableFamily("claude_code", model)) return "claude_code";
+  return std::nullopt;
+}
+
+std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_ms,
+                                          const std::unordered_set<std::string>* allowed = nullptr) {
   std::vector<ModelCooldown> result;
   const auto raw = rt::storedJsonView(value);
   if (!raw.is_object()) return result;
@@ -662,10 +689,11 @@ std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_m
     const auto failure = rt::getString(row, "failure_class");
     const auto until = rt::getNumber(row, "until_ms");
     if (!model || !failure || !until || !rt::Number::isFinite(*until) || *until <= now_ms) continue;
-    const auto* definition = candidate(*model);
-    if (!definition || !isCooldownFailureClass(*failure)) continue;
+    if (allowed && !allowed->contains(std::string(*model))) continue;
+    const auto provider = cooldownProvider(*model);
+    if (!provider || !isCooldownFailureClass(*failure)) continue;
     // Legacy global Claude rate limits can outlive the account or its model-specific proof.
-    if (definition->provider == "claude_code" && *failure == "rate_limit") continue;
+    if (*provider == "claude_code" && *failure == "rate_limit") continue;
     std::optional<std::string> generation;
     if (const auto generation_value = rt::getString(row, "generation"); generation_value && generation_value->size() <= 512) generation = std::string(*generation_value);
     result.push_back(ModelCooldown{std::string(*model), std::string(*failure), *until, std::move(generation)});
@@ -674,7 +702,13 @@ std::vector<ModelCooldown> parseCooldowns(const rt::KvValue& value, double now_m
   return result;
 }
 
-rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
+rt::Task<std::vector<ModelCooldown>> loadCooldowns(const std::vector<const CandidateDefinition*>* candidates) {
+  std::unordered_set<std::string> allowed;
+  const std::unordered_set<std::string>* allowedPtr = nullptr;
+  if (candidates) {
+    for (const auto* value : *candidates) if (value) allowed.emplace(value->id);
+    allowedPtr = &allowed;
+  }
   try {
     auto kvPromise = kv::getKv();
     std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
@@ -682,7 +716,7 @@ rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
     const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
     auto reading = kv->get(HEALTH_KV_KEY, options);
     const auto entry = co_await std::move(reading);
-    co_return parseCooldowns(entry.value, rt::dateNow());
+    co_return parseCooldowns(entry.value, rt::dateNow(), allowedPtr);
   } catch (...) {
     // Availability evidence is a hint; a KV failure must not cancel inference.
     co_return std::vector<ModelCooldown>{};
@@ -690,7 +724,7 @@ rt::Task<std::vector<ModelCooldown>> loadCooldowns() {
 }
 
 rt::Task<void> storeCooldown(ModelCooldown cooldown) {
-  if (!candidate(cooldown.model) || cooldown.until_ms <= 0) co_return;
+  if (!cooldownProvider(cooldown.model) || cooldown.until_ms <= 0) co_return;
   try {
     auto kvPromise = kv::getKv();
     std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
@@ -1078,6 +1112,108 @@ namespace {
       co_return std::nullopt;
     }
   }
+
+  struct RuntimeCandidate {
+    std::string id;
+    std::string provider;
+    std::string max_reasoning_level;
+    CandidateDefinition definition;
+    RuntimeCandidate(std::string id_value, std::string provider_value, double context_window, std::string max_level)
+        : id(std::move(id_value)), provider(std::move(provider_value)), max_reasoning_level(std::move(max_level)),
+          definition{std::string_view(id), std::string_view(provider), context_window, std::string_view(max_reasoning_level)} {}
+  };
+
+  struct RuntimeCandidates {
+    std::vector<std::unique_ptr<RuntimeCandidate>> owned;
+    std::vector<const CandidateDefinition*> definitions;
+    std::map<std::string, const CandidateDefinition*> byId;
+  };
+
+  std::string highestCandidateEffort(const std::vector<std::string>& levels, std::string fallback) {
+    int best_rank = -1;
+    std::string best;
+    for (const auto& level : levels) {
+      const auto normalized = rt::toLowerCase(rt::trim(level));
+      const int rank = reasoningLevelRank(normalized);
+      if (rank > best_rank) { best_rank = rank; best = normalized; }
+    }
+    return best_rank >= 0 ? best : fallback;
+  }
+
+  std::optional<double> positiveContextWindow(const json::object& record) {
+    for (const auto* key : {"context_window", "max_context_window", "context_window_tokens", "max_context_window_tokens"}) {
+      if (const auto value = rt::getNumber(record, key); value && rt::Number::isFinite(*value) && *value > 0) return *value;
+    }
+    return std::nullopt;
+  }
+
+  const json::object* findCodexRuntimeRecord(const std::optional<models::codex_models::CodexModelsSnapshot>& snapshot, std::string_view id) {
+    if (!snapshot) return nullptr;
+    const auto* rows = rt::getArray(*snapshot, "models");
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) {
+      if (!row.is_object()) continue;
+      const auto* record = &row.as_object();
+      const auto record_id = request_policy::modelIdFromSnapshotRecord(*record);
+      if (record_id && std::string_view(*record_id) == id) return record;
+    }
+    return nullptr;
+  }
+
+  const provider::claude_code_models::ClaudeCodeModel* findClaudeRuntimeModel(
+      const std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>& snapshot, std::string_view id) {
+    if (!snapshot) return nullptr;
+    for (const auto& model : snapshot->models) if (model.id == id) return &model;
+    return nullptr;
+  }
+
+  rt::Task<RuntimeCandidates> resolveRuntimeCandidates(
+      const std::optional<provider::selection::ProviderSelection>& selection) {
+    RuntimeCandidates result;
+    const auto catalogIds = co_await models::family_latest::loadEnabledProviderCatalogIds(selection);
+    std::optional<models::codex_models::CodexModelsSnapshot> codex;
+    if (provider::selection::isProviderEnabled("codex", selection)) {
+      try { codex = co_await models::codex_models_fetch::loadCodexModelsSnapshot(); } catch (...) {}
+      if (!codex) { try { codex = co_await models::codex_models_fetch::loadFullCodexModelsSnapshot(); } catch (...) {} }
+    }
+    std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> claude;
+    if (provider::selection::isProviderEnabled("claude_code", selection)) {
+      try { claude = co_await provider::claude_code_models::fetchClaudeCodeModels(); } catch (...) {}
+    }
+    const auto add = [&](std::string_view fallbackId, std::optional<models::family_latest::Family> family) {
+      const auto* fallback = candidate(fallbackId);
+      if (!fallback) return;
+      std::string id(fallback->id), provider(fallback->provider), max_effort(fallback->max_reasoning_level);
+      double context_window = fallback->context_window;
+      if (family && provider::selection::isProviderEnabled(provider, selection)) {
+        const auto& ids = provider == "codex" ? catalogIds.codex : catalogIds.claudeCode;
+        if (const auto resolved = models::family_latest::latestStable(*family, ids)) {
+          id = *resolved;
+          if (provider == "codex") {
+            if (const auto* record = findCodexRuntimeRecord(codex, id)) {
+              if (const auto window = positiveContextWindow(*record)) context_window = *window;
+              const auto reasoning = request_policy::getCodexModelReasoning(std::optional<json::object>(*record));
+              max_effort = highestCandidateEffort(reasoning.levels, max_effort);
+            }
+          } else if (const auto* model = findClaudeRuntimeModel(claude, id)) {
+            if (model->context_window_tokens && rt::Number::isFinite(*model->context_window_tokens) && *model->context_window_tokens > 0) context_window = *model->context_window_tokens;
+            max_effort = highestCandidateEffort(provider::claude_code_models::claudeCodeReasoningLevels(*model), max_effort);
+          }
+        }
+      }
+      result.owned.push_back(std::make_unique<RuntimeCandidate>(std::move(id), std::move(provider), context_window, std::move(max_effort)));
+    };
+    add("claude-fable-5-2", models::family_latest::Family::claude_fable);
+    add("gpt-6.3-astra", models::family_latest::Family::gpt_astra);
+    add("claude-opus-5-5", models::family_latest::Family::claude_opus);
+    add("gpt-6.2-sol", models::family_latest::Family::gpt_sol);
+    add("gpt-6-luna", std::nullopt);
+    for (auto& item : result.owned) {
+      result.definitions.push_back(&item->definition);
+      result.byId.emplace(item->id, &item->definition);
+    }
+    co_return result;
+  }
 }
 
 rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object rawRecord,
@@ -1125,32 +1261,45 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     denied_decision([](const CandidateDefinition&) { return std::string("whitelist_empty"); });
     co_return unavailableResponse("The model whitelist selects no orchestrator candidate.");
   }
+  auto resolved_candidates = co_await resolveRuntimeCandidates(selection);
+  const auto& candidates = resolved_candidates.definitions;
+  const auto denied_resolved_decision = [&](auto&& reason_for) {
+    if (!telemetry) return;
+    openai_telemetry::OrchestratorDecisionTelemetry decision;
+    decision.rankingSource = "builtin";
+    decision.rankingScored = 0;
+    decision.pinState = "not_evaluated";
+    for (const auto* value : candidates) if (value) decision.candidates.push_back(candidate_entry(*value, "skipped", reason_for(*value)));
+    telemetry->orchestratorDecision = std::move(decision);
+  };
   bool selects_any_enabled_candidate = false;
-  for (const auto& value : CANDIDATES) {
-    if (!isStrictlySelectedModel(whitelist, value.id)) continue;
-    if (!provider::selection::isProviderEnabled(value.provider, selection)) continue;
+  for (const auto* value : candidates) {
+    if (!value) continue;
+    if (!isStrictlySelectedModel(whitelist, value->id)) continue;
+    if (!provider::selection::isProviderEnabled(value->provider, selection)) continue;
     selects_any_enabled_candidate = true;
   }
   // Deny before ranking, pin evaluation or any provider readiness probe when
   // the effective whitelist cannot select an enabled candidate. The trace
   // keeps each candidate's specific skip reason.
   if (!selects_any_enabled_candidate) {
-    denied_decision([&](const CandidateDefinition& value) {
+    denied_resolved_decision([&](const CandidateDefinition& value) {
       return provider::selection::isProviderEnabled(value.provider, selection) ? std::string("whitelist_excluded")
                                                                               : std::string("provider_disabled");
     });
     co_return unavailableResponse("The model whitelist selects no eligible orchestrator candidate.");
   }
   auto ranking = co_await loadRanking();
-  auto order = candidateOrder(ranking.scores);
+  auto order = candidateOrder(ranking.scores, candidates);
   // Only whitelisted, enabled candidates enter the plan. Pins can reorder
   // this approved set, so retries and fallbacks cannot reintroduce an
   // excluded model.
   std::vector<const CandidateDefinition*> plan;
   std::map<std::string, std::string> skipped_reasons;
   for (const auto& id : order) {
-    const auto* value = candidate(id);
-    if (!value) continue;
+    const auto found = resolved_candidates.byId.find(id);
+    if (found == resolved_candidates.byId.end()) continue;
+    const auto* value = found->second;
     if (!provider::selection::isProviderEnabled(value->provider, selection)) {
       skipped_reasons[id] = "provider_disabled";
       continue;
@@ -1174,10 +1323,10 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     for (const auto& id : order) {
       const bool in_plan = std::any_of(plan.begin(), plan.end(), [&](const auto* value) { return value->id == id; });
       if (in_plan) continue;
-      const auto* value = candidate(id);
-      if (!value) continue;
+      const auto found = resolved_candidates.byId.find(id);
+      if (found == resolved_candidates.byId.end()) continue;
       const auto reason = skipped_reasons.find(id);
-      decision.candidates.push_back(candidate_entry(*value, "skipped", reason == skipped_reasons.end() ? "unavailable" : reason->second));
+      decision.candidates.push_back(candidate_entry(*found->second, "skipped", reason == skipped_reasons.end() ? "unavailable" : reason->second));
     }
   };
   if (plan.empty()) {
@@ -1222,7 +1371,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     telemetry->orchestratorDecision = std::move(decision);
   }
 
-  auto cooldowns = co_await loadCooldowns();
+  auto cooldowns = co_await loadCooldowns(&candidates);
 
   std::vector<std::string> attempts;
   std::optional<std::string> fallback_reason;

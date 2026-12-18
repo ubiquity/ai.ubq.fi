@@ -9,6 +9,7 @@
 #include "uos/kv.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
+#include "uos/models/family_latest.hpp"
 #include "uos/models/openrouter_models.hpp"
 #include "uos/provider/gemini.hpp"
 #include "uos/provider/metered.hpp"
@@ -65,6 +66,27 @@ namespace {
     auto m2 = openlux && !cm ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(cm);
     auto s2 = surplus && !cs ? rt::Promise(provider::surplus::fetchSurplusModels()) : rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>>::resolve(cs);
     auto resultTask = rt::all(m2, s2).wait(); auto result = co_await std::move(resultTask); co_return result;
+  }
+  void appendFamilyLatestCodexRows(json::array& rows, const Selection& selected,
+                                   const std::optional<whitelist::CodexModelsWhitelist>& wl,
+                                   const std::vector<std::string>& codexIds, const std::vector<std::string>& claudeIds) {
+    if (!selection::isProviderEnabled("ubiquity", selected)) return;
+    const auto contains = [&](std::string_view id) {
+      return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.is_object() && std::string_view(::uos::models::family_latest::modelIdFromRecord(row.as_object())) == id;
+      });
+    };
+    for (const auto& definition : ::uos::models::family_latest::ALIASES) {
+      if (!selection::isProviderEnabled(definition.provider, selected)) continue;
+      const auto& ids = definition.provider == "codex" ? codexIds : claudeIds;
+      const auto target = ::uos::models::family_latest::latestStable(definition.family, ids);
+      if (!target || !::uos::models::family_latest::isAliasCatalogVisible(wl, definition.id, *target) || contains(definition.id)) continue;
+      const auto exact = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.is_object() && ::uos::models::family_latest::modelIdFromRecord(row.as_object()) == *target;
+      });
+      if (exact == rows.end() || !exact->is_object()) continue;
+      rows.push_back(::uos::models::family_latest::cloneRecordWithModelId(exact->as_object(), definition.id));
+    }
   }
   json::array paidModels(const Paid& paid) {
     json::array rows;
@@ -139,6 +161,12 @@ namespace {
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
     rows = models::withVeniceModels(std::move(rows), discovered);
+    std::vector<std::string> codexFamilyIds;
+    if (codex) if (const auto* parsedModels = rt::getArray(catalog->parsed, "models"))
+      for (const auto& row : *parsedModels) if (row.is_object()) { auto id = ::uos::models::family_latest::modelIdFromRecord(row.as_object()); if (!id.empty()) codexFamilyIds.push_back(std::move(id)); }
+    std::vector<std::string> claudeFamilyIds;
+    if (claude) for (const auto& model : claude->models) claudeFamilyIds.push_back(model.id);
+    appendFamilyLatestCodexRows(rows, selected, wl, codexFamilyIds, claudeFamilyIds);
     if (wl && !wl->model_ids.empty()) rows = whitelist::filterWhitelistedCatalogModels(rows, wl);
     auto body = rt::jsonStringify(parsed);
     auto etag = catalogBodyEtag(body);
@@ -186,6 +214,9 @@ namespace {
     for (const auto& row : rows) { const auto id = std::string(rt::getString(row, "slug").value_or("")); if (!seen.has(id)) { seen.add(id); unique.push_back(row); } }
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();
     std::optional<whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await whitelist::loadCodexModelsWhitelist(database);
+    std::vector<std::string> claudeFamilyIds;
+    if (claude) for (const auto& model : claude->models) claudeFamilyIds.push_back(model.id);
+    appendFamilyLatestCodexRows(unique, selected, wl, {}, claudeFamilyIds);
     rt::ResponseInit init; init.status = 200; init.headers = rt::Headers{{"Content-Type", "application/json"}, {"Cache-Control", "private, max-age=300"}, {"x-uos-upstream", "metered"}};
     json::object payload{{"models", whitelist::filterWhitelistedCatalogModels(unique, wl)}};
     co_return rt::Response(rt::jsonStringify(payload), init);

@@ -186,26 +186,36 @@ namespace uos::synthetic::orchestrator {
     return scores;
   }
 
-  inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking) {
-    std::vector<std::pair<const CandidateDefinition*, double>> ranked;
-    std::vector<const CandidateDefinition*> unranked;
-    for (const auto& value : CANDIDATES) {
-      const auto found = ranking.find(std::string(value.id));
-      if (found == ranking.end()) unranked.push_back(&value);
-      else ranked.emplace_back(&value, found->second);
+  inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking,
+                                                 const std::vector<const CandidateDefinition*>& candidates) {
+    std::vector<std::pair<std::size_t, double>> ranked;
+    std::vector<std::size_t> unranked;
+    for (std::size_t index = 0; index < candidates.size(); ++index) {
+      const auto* value = candidates[index];
+      if (!value) continue;
+      const auto found = ranking.find(std::string(value->id));
+      if (found == ranking.end()) unranked.push_back(index);
+      else ranked.emplace_back(index, found->second);
     }
     std::stable_sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right) {
       if (left.second != right.second) return left.second > right.second;
-      return std::distance(CANDIDATES.data(), left.first) < std::distance(CANDIDATES.data(), right.first);
+      return left.first < right.first;
     });
     std::vector<std::string> result;
-    result.reserve(CANDIDATES.size());
-    for (const auto& [value, score] : ranked) {
+    result.reserve(candidates.size());
+    for (const auto& [index, score] : ranked) {
       (void)score;
-      result.emplace_back(value->id);
+      result.emplace_back(candidates[index]->id);
     }
-    for (const auto* value : unranked) result.emplace_back(value->id);
+    for (const std::size_t index : unranked) result.emplace_back(candidates[index]->id);
     return result;
+  }
+
+  inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking) {
+    std::vector<const CandidateDefinition*> candidates;
+    candidates.reserve(CANDIDATES.size());
+    for (const auto& value : CANDIDATES) candidates.push_back(&value);
+    return candidateOrder(ranking, candidates);
   }
 
   enum class FailureClass { rate_limit, auth, model_not_found, upstream, translation, transport, stream, client };
@@ -416,7 +426,7 @@ namespace uos::synthetic::orchestrator {
   rt::Task<Ranking> loadRanking();
   /** Test seam: forget the process-local ranking memo so the next request re-reads KV. */
   void resetRankingForTest();
-  rt::Task<std::vector<ModelCooldown>> loadCooldowns();
+  rt::Task<std::vector<ModelCooldown>> loadCooldowns(const std::vector<const CandidateDefinition*>* candidates = nullptr);
   rt::Task<void> storeCooldown(ModelCooldown cooldown);
   rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate);
 

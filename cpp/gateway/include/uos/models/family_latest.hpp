@@ -1,0 +1,204 @@
+#pragma once
+#include "uos/models/codex_models_whitelist.hpp"
+#include "uos/provider/selection.hpp"
+#include "uos/rt/async.hpp"
+#include "uos/rt/json.hpp"
+#include "uos/rt/string.hpp"
+
+#include <algorithm>
+#include <array>
+#include <optional>
+#include <string>
+#include <string_view>
+#include <vector>
+
+namespace uos::models::family_latest {
+  enum class Family { claude_opus, claude_fable, gpt_astra, gpt_sol };
+
+  struct AliasDefinition {
+    std::string_view id;
+    Family family;
+    std::string_view provider;
+  };
+
+  inline constexpr std::array<AliasDefinition, 4> ALIASES{{
+    {"ubiquity/opus-latest", Family::claude_opus, "claude_code"},
+    {"ubiquity/fable-latest", Family::claude_fable, "claude_code"},
+    {"ubiquity/astra-latest", Family::gpt_astra, "codex"},
+    {"ubiquity/sol-latest", Family::gpt_sol, "codex"},
+  }};
+
+  inline std::optional<AliasDefinition> aliasDefinition(std::string_view model) {
+    const auto normalized = rt::toLowerCase(rt::trim(model));
+    for (const auto& value : ALIASES) if (normalized == value.id) return value;
+    return std::nullopt;
+  }
+
+  inline bool isAlias(std::string_view model) { return aliasDefinition(model).has_value(); }
+
+  inline std::string_view providerForFamily(Family family) {
+    if (family == Family::claude_opus || family == Family::claude_fable) return "claude_code";
+    return "codex";
+  }
+
+  inline std::optional<std::vector<std::string>> parseNumericVersion(std::string_view text) {
+    if (text.empty()) return std::nullopt;
+    std::vector<std::string> parts;
+    std::size_t start = 0;
+    while (start <= text.size()) {
+      const auto separator = text.find_first_of(".-", start);
+      const auto end = separator == std::string_view::npos ? text.size() : separator;
+      const auto part = text.substr(start, end - start);
+      if (part.empty()) return std::nullopt;
+      for (const char value : part) if (value < '0' || value > '9') return std::nullopt;
+      const auto firstNonZero = part.find_first_not_of('0');
+      parts.emplace_back(firstNonZero == std::string_view::npos ? std::string("0") : std::string(part.substr(firstNonZero)));
+      if (separator == std::string_view::npos) break;
+      start = separator + 1;
+    }
+    while (parts.size() > 1 && parts.back() == "0") parts.pop_back();
+    return parts;
+  }
+
+  inline int compareVersionParts(std::string_view left, std::string_view right) {
+    if (left.size() != right.size()) return left.size() < right.size() ? -1 : 1;
+    if (left == right) return 0;
+    return left < right ? -1 : 1;
+  }
+
+  inline int compareVersions(const std::vector<std::string>& left, const std::vector<std::string>& right) {
+    const auto count = std::min(left.size(), right.size());
+    for (std::size_t index = 0; index < count; ++index) {
+      const int compared = compareVersionParts(left[index], right[index]);
+      if (compared != 0) return compared;
+    }
+    if (left.size() == right.size()) return 0;
+    return left.size() < right.size() ? -1 : 1;
+  }
+
+  struct VersionMatch {
+    Family family;
+    std::string provider;
+    std::vector<std::string> version;
+    std::string model;
+  };
+
+  // Only an exact numeric family id is eligible. Trailing tags such as
+  // `-preview`, `-beta`, `-pro` or other families never cross-match.
+  inline std::optional<VersionMatch> matchStableFamily(std::string_view provider, std::string_view modelId) {
+    const std::string model = rt::trim(modelId);
+    if (provider == "claude_code") {
+      static constexpr std::array<std::pair<std::string_view, Family>, 2> FAMILIES{{
+        {"claude-opus-", Family::claude_opus},
+        {"claude-fable-", Family::claude_fable},
+      }};
+      for (const auto& [prefix, family] : FAMILIES) {
+        if (!model.starts_with(prefix)) continue;
+        auto version = parseNumericVersion(std::string_view(model).substr(prefix.size()));
+        if (!version) return std::nullopt;
+        return VersionMatch{family, "claude_code", std::move(*version), model};
+      }
+      return std::nullopt;
+    }
+    if (provider == "codex") {
+      if (!model.starts_with("gpt-")) return std::nullopt;
+      static constexpr std::array<std::pair<std::string_view, Family>, 2> FAMILIES{{
+        {"-astra", Family::gpt_astra},
+        {"-sol", Family::gpt_sol},
+      }};
+      for (const auto& [suffix, family] : FAMILIES) {
+        if (!model.ends_with(suffix) || model.size() <= 4 + suffix.size()) continue;
+        auto version = parseNumericVersion(std::string_view(model).substr(4, model.size() - 4 - suffix.size()));
+        if (!version) return std::nullopt;
+        return VersionMatch{family, "codex", std::move(*version), model};
+      }
+      return std::nullopt;
+    }
+    return std::nullopt;
+  }
+
+  inline std::optional<std::string> latestStable(Family family, const std::vector<std::string>& modelIds) {
+    const auto provider = providerForFamily(family);
+    std::optional<VersionMatch> best;
+    for (const auto& model : modelIds) {
+      auto parsed = matchStableFamily(provider, model);
+      if (!parsed || parsed->family != family) continue;
+      if (!best || compareVersions(parsed->version, best->version) > 0) best = std::move(parsed);
+    }
+    if (!best) return std::nullopt;
+    return best->model;
+  }
+
+  // Dispatch approval is exact: the resolved stable version must be named in
+  // the non-empty admin whitelist. The alias row is independently filtered by
+  // catalog visibility below.
+  inline bool isExactWhitelistApproved(
+      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
+      std::string_view modelId) {
+    if (!whitelist || whitelist->model_ids.empty()) return false;
+    return std::find(whitelist->model_ids.begin(), whitelist->model_ids.end(), std::string(modelId)) !=
+           whitelist->model_ids.end();
+  }
+
+  inline bool isAliasCatalogVisible(
+      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
+      std::string_view aliasId, std::string_view resolvedModelId) {
+    return isExactWhitelistApproved(whitelist, resolvedModelId) && isExactWhitelistApproved(whitelist, aliasId);
+  }
+
+  inline bool isProviderEligible(std::string_view provider,
+                                 const std::optional<provider::selection::ProviderSelection>& selection) {
+    return provider::selection::isProviderEnabled("ubiquity", selection) &&
+           provider::selection::isProviderEnabled(provider, selection);
+  }
+
+  inline std::string modelIdFromRecord(const json::object& row) {
+    static constexpr std::array<std::string_view, 4> KEYS{"slug", "id", "model", "name"};
+    for (const auto key : KEYS) {
+      if (const auto value = rt::getString(row, key)) {
+        const auto trimmed = rt::trim(*value);
+        if (!trimmed.empty()) return trimmed;
+      }
+    }
+    return {};
+  }
+
+  inline std::vector<std::string> snapshotModelIds(const json::object& snapshot) {
+    std::vector<std::string> ids;
+    const auto* rows = rt::getArray(snapshot, "models");
+    if (!rows) return ids;
+    for (const auto& row : *rows) {
+      if (!row.is_object()) continue;
+      auto id = modelIdFromRecord(row.as_object());
+      if (!id.empty()) ids.push_back(std::move(id));
+    }
+    return ids;
+  }
+
+  inline json::object cloneRecordWithModelId(const json::object& row, std::string_view modelId) {
+    json::object result = row;
+    const std::string value(modelId);
+    if (rt::hasOwn(result, "slug")) result["slug"] = value;
+    if (rt::hasOwn(result, "id")) result["id"] = value;
+    if (!rt::hasOwn(result, "slug") && !rt::hasOwn(result, "id")) {
+      if (rt::hasOwn(result, "model")) result["model"] = value;
+      else if (rt::hasOwn(result, "name")) result["name"] = value;
+      else result["id"] = value;
+    }
+    return result;
+  }
+
+  struct CatalogIds {
+    std::vector<std::string> codex;
+    std::vector<std::string> claudeCode;
+  };
+
+  struct ResolvedAlias {
+    AliasDefinition definition;
+    std::string model;
+  };
+
+  rt::Task<CatalogIds> loadEnabledProviderCatalogIds(
+      const std::optional<provider::selection::ProviderSelection>& selection);
+  rt::Task<std::optional<ResolvedAlias>> resolveAlias(std::string_view model);
+}
