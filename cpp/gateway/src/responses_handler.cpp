@@ -3,6 +3,7 @@
 #include "uos/http.hpp"
 #include "uos/responses_native_headers.hpp"
 #include "uos/responses_buffered.hpp"
+#include "uos/catalog/index.hpp"
 #include "uos/provider/lithos_handlers.hpp"
 #include "uos/provider/lithos.hpp"
 #include "uos/provider/cerebras.hpp"
@@ -549,7 +550,11 @@ rt::Task<rt::Response> runResponsesHandler(rt::Request req, const tel::UsageCont
   const auto source = context ? std::optional(*context) : std::nullopt;
   auto task = tel::runWithResponseTelemetry(source, run); rt::Promise<rt::Response> pending(std::move(task)); auto awaitedResult16 = co_await pending.wait(); co_return awaitedResult16;
 }
-rt::Task<rt::Response> handleResponses(rt::Request req, const tel::UsageContext* context) { auto task = runResponsesHandler(req, context); auto awaitedResult17 = co_await std::move(task); co_return awaitedResult17; }
+rt::Task<rt::Response> handleResponses(rt::Request req, const tel::UsageContext* context) {
+  auto task = runResponsesHandler(req, context); rt::Response response = co_await std::move(task);
+  co_await ::uos::catalog::index::attachCodexCatalogEtag(req, response);
+  co_return response;
+}
 }
 
 // Synthetic orchestrator implementation. It lives in this translation unit so every

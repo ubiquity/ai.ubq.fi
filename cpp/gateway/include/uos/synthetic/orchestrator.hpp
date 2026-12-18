@@ -69,6 +69,9 @@ namespace uos::synthetic::orchestrator {
            REMOVED_ORCHESTRATOR_FAMILY_MODELS.end();
   }
 
+  // Context windows match the verified Codex model catalog. Gemini is excluded
+  // because the account is banned; gpt-6.2-astra is excluded because its
+  // capacity is unverified and it is deselected from the orchestrator pool.
   // Only subscription candidates verified to support the one-million-token contract belong here.
   inline constexpr std::array<CandidateDefinition, 5> CANDIDATES{{
     {"claude-fable-5-2", "claude_code", 1'000'000, "max"},

@@ -421,6 +421,20 @@ namespace uos::provider::claude_code_models {
   }
   rt::Task<std::optional<ClaudeCodeModelsSnapshot>> fetchClaudeCodeModels() { return fetchClaudeCodeModels(CatalogOptions()); }
 
+  rt::Task<std::optional<ClaudeCodeModelsSnapshot>> cachedClaudeCodeModels() {
+    std::shared_ptr<rt::Kv> kv;
+    const rt::Promise<std::shared_ptr<rt::Kv>> opening = ::uos::kv::getKv();
+    kv = co_await opening.wait();
+    rt::Promise<std::optional<Binding>> resolving(bindingOrNull(kv, claude_code::ClaudeCodeEnvLookup(), std::nullopt));
+    const std::optional<Binding> current = co_await resolving.wait();
+    if (!current) co_return std::nullopt;
+    const std::shared_ptr<Scoped> scoped = scopeOf(kv);
+    if (!scoped) co_return std::nullopt;
+    const auto found = scoped->find(current->cacheKey);
+    if (found == scoped->end() || !found->second || found->second->identity != current->identity) co_return std::nullopt;
+    co_return found->second->snapshot;
+  }
+
   rt::Task<void> cacheValidatedClaudeCodeModels(std::shared_ptr<rt::Kv> kv, std::string secret, std::optional<std::string> workspaceId,
                                                 ClaudeCodeModelsSnapshot snapshot, claude_code::ClaudeCodeEnvLookup env,
                                                 std::optional<ClaudeCodeAccountBinding> accountBinding) {

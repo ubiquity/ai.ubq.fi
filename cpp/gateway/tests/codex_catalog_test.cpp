@@ -266,14 +266,16 @@ ASYNC_TEST("codex catalog: exact versions preserve rich JSON, isolate caches, an
   CatalogFixture fixture("0.100.0"); struct Call { std::string url; rt::Headers headers; }; std::vector<Call> calls;
   rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) {
     const rt::Request upstream(fetchUrl(input), init); calls.push_back({upstream.url(), upstream.headers()}); const auto version = rt::URL(upstream.url()).searchParams().get("client_version").value_or("missing");
-    return catalogResponse(catalogBody(version, json::object{{"version_marker", version}}), 200, rt::Headers{{"ETag", "\"" + version + "\""}});
+    const std::string rawTag = "\"" + version + "\"";
+    if (upstream.headers().get("If-None-Match") == std::optional<std::string>(rawTag)) return rt::Response(nullptr, rt::ResponseInit{.status = 304, .headers = rt::Headers{{"ETag", rawTag}}});
+    return catalogResponse(catalogBody(version, json::object{{"version_marker", version}}), 200, rt::Headers{{"ETag", rawTag}});
   }));
   AWAIT(first, catalog("0.144.3")); EXPECT_EQ(first.status(), 200); const auto etag = first.headers().get("etag").value_or(""); EXPECT(rt::Regex("^\"uos-catalog-[a-f0-9]{32}\"$").test(etag));
   AWAIT(firstBody, first.json()); EXPECT(rt::deepEqual(firstBody, rt::jsonParse(catalogBodyWithOrchestrator("0.144.3", json::object{{"version_marker", "0.144.3"}})))); ASSERT_EQ(calls.size(), 1u);
   EXPECT_EQ(calls[0].url, "https://chatgpt.com/backend-api/codex/models?client_version=0.144.3"); EXPECT(!calls[0].headers.get("cookie")); EXPECT(calls[0].headers.get("authorization") != "Bearer gateway-client-token"); EXPECT(rt::Regex("codex_cli_rs/0\\.144\\.3").test(calls[0].headers.get("user-agent").value_or("")));
-  AWAIT(hit, catalog("0.144.3")); EXPECT_EQ(hit.headers().get("x-uos-cache"), "hit"); EXPECT_EQ(calls.size(), 1u);
-  AWAIT(second, catalog("0.145.0")); EXPECT_EQ(second.status(), 200); EXPECT_EQ(calls.size(), 2u); AWAIT(secondBody, second.json()); EXPECT_EQ(rt::getString(secondBody, "version_marker"), "0.145.0");
-  const rt::Headers headers{{"If-None-Match", etag}}; AWAIT(notModified, catalog("0.144.3", headers)); EXPECT_EQ(notModified.status(), 304); AWAIT(empty, notModified.text()); EXPECT_EQ(empty, ""); EXPECT_EQ(calls.size(), 2u);
+  AWAIT(revalidated, catalog("0.144.3")); EXPECT_EQ(revalidated.status(), 200); EXPECT_EQ(revalidated.headers().get("x-uos-cache"), "revalidated"); EXPECT_EQ(calls.size(), 2u); EXPECT_EQ(calls[1].headers.get("If-None-Match"), std::optional<std::string>("\"0.144.3\""));
+  AWAIT(second, catalog("0.145.0")); EXPECT_EQ(second.status(), 200); EXPECT_EQ(calls.size(), 3u); AWAIT(secondBody, second.json()); EXPECT_EQ(rt::getString(secondBody, "version_marker"), "0.145.0");
+  const rt::Headers headers{{"If-None-Match", etag}}; AWAIT(notModified, catalog("0.144.3", headers)); EXPECT_EQ(notModified.status(), 304); AWAIT(empty, notModified.text()); EXPECT_EQ(empty, ""); EXPECT_EQ(calls.size(), 4u);
 }
 ASYNC_TEST("codex catalog: configured Gemini Neon tiers are available to exact-version Codex clients") {
   CatalogFixture fixture;
@@ -346,7 +348,7 @@ ASYNC_TEST("codex catalog: stale catalogs signal response body transport failure
 ASYNC_TEST("codex catalog: stale upstream ETags revalidate upstream without validating client bytes") {
   CatalogFixture fixture; const std::string version = "0.150.1"; AWAIT(stored, fixture.store(version, catalogBody(version), rt::dateNow() - CODEX_CATALOG_FRESH_MS - 1, "\"catalog-etag\"")); EXPECT(stored);
   std::optional<std::string> upstreamTag; rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) { const rt::Request upstream(fetchUrl(input), init); upstreamTag = upstream.headers().get("If-None-Match"); rt::ResponseInit ri; ri.status = 304; ri.headers = rt::Headers{{"ETag", "\"catalog-etag\""}}; return rt::Response(nullptr, ri); }));
-  const rt::Headers headers{{"If-None-Match", "\"catalog-etag\""}}; AWAIT(response, catalog(version, headers)); EXPECT_EQ(response.status(), 200); EXPECT_EQ(response.headers().get("x-uos-cache"), "stale"); AWAIT(body, response.text()); EXPECT_EQ(body, catalogBodyWithOrchestrator(version)); co_await waitForCatalogLeaseRelease(fixture.kv, version); EXPECT_EQ(upstreamTag, "\"catalog-etag\"");
+  const rt::Headers headers{{"If-None-Match", "\"catalog-etag\""}}; AWAIT(response, catalog(version, headers)); EXPECT_EQ(response.status(), 200); EXPECT_EQ(response.headers().get("x-uos-cache"), "revalidated"); AWAIT(body, response.text()); EXPECT_EQ(body, catalogBodyWithOrchestrator(version)); co_await waitForCatalogLeaseRelease(fixture.kv, version); EXPECT_EQ(upstreamTag, "\"catalog-etag\"");
 }
 ASYNC_TEST("codex catalog: refresh leases suppress duplicate upstream requests") {
   CatalogFixture fixture; const std::string version = "0.151.0"; AWAIT(stored, fixture.store(version, catalogBody(version), rt::dateNow() - CODEX_CATALOG_FRESH_MS - 1)); EXPECT(stored);
@@ -422,6 +424,7 @@ ASYNC_TEST("codex catalog: rejected old-generation writes reclaim their chunks")
 
 ASYNC_TEST("codex catalog: version cache evicts the oldest catalog beyond its bound") {
   CatalogFixture fixture; const int total = static_cast<int>(CODEX_CATALOG_MAX_VERSIONS) + 3;
+  rt::GlobalFetchOverride fetch(rt::Fetch([](rt::RequestInfo, rt::RequestInit) -> rt::Response { throw rt::JsError("offline"); }));
   for (int index = 0; index < total; ++index) { const auto version = "1.0." + std::to_string(index); AWAIT(stored, fixture.store(version, catalogBody(version), rt::dateNow() + index)); EXPECT(stored); AWAIT(loaded, catalog(version)); EXPECT_EQ(loaded.status(), 200); if (auto body = loaded.body()) co_await body->cancel(); }
   std::size_t count = 0; for (const auto& [encoded, row] : fixture.kv->rows) { (void)encoded; if (matchesPrefix(row.key, CODEX_CATALOG_PREFIX) && row.key.size() == CODEX_CATALOG_PREFIX.size() + 1 && row.value["body_generation"].isString()) ++count; } EXPECT_EQ(static_cast<double>(count), CODEX_CATALOG_MAX_VERSIONS);
   for (int index = 0; index < 3; ++index) { const auto version = "1.0." + std::to_string(index); EXPECT(!fixture.kv->rows.has(diff::keyOf(catalogKey(version)))); const rt::KvKey prefix{CODEX_CATALOG_CHUNK_PREFIX, version}; std::size_t chunks = 0; for (const auto& [encoded, row] : fixture.kv->rows) { (void)encoded; if (matchesPrefix(row.key, prefix)) ++chunks; } EXPECT_EQ(chunks, 0u); }
@@ -500,6 +503,57 @@ ASYNC_TEST("codex catalog: third-party enrichment fills rows no first-party sour
 ASYNC_TEST("codex catalog: a Codex-served id advertises the widest window a source states") {
   CatalogFixture fixture; rt::env::set("SURPLUS_API_KEY", "surplus-catalog-test-key"); const json::array rows{json::object{{"id", "gpt-6-astra"}, {"provider", "surplus"}}}; AWAIT(s, seedSurplus(rows)); ASSERT(s); const json::array enrichment{parsedObject(R"({"id":"openai/gpt-6-astra","context_length":1050000,"top_provider":{"context_length":1050000},"reasoning":{"supported_efforts":["max","high","low"],"default_effort":"high","mandatory":false}})")}; AWAIT(o, seedOpenRouter(enrichment)); ASSERT(o); rt::GlobalFetchOverride fetch(versionFetcher());
   AWAIT(response, catalog("0.155.0")); EXPECT_EQ(response.status(), 200); AWAIT(payload, response.json()); const auto* astra = findModel(payload, "gpt-6-astra"); ASSERT(astra); EXPECT_EQ(rt::getNumber(*astra, "context_window"), 1050000); EXPECT_EQ(rt::getNumber(*astra, "max_context_window"), 1050000); EXPECT_EQ(rt::getNumber(*astra, "auto_compact_token_limit"), 945000); const json::array levels{"low", "medium", "high", "xhigh", "max", "ultra"}; EXPECT(rt::deepEqual(reasoningEfforts(*astra), levels)); if (const auto* untouched = findModel(payload, "gpt-reserve")) { EXPECT_EQ(rt::getNumber(*untouched, "context_window"), 272000); EXPECT_EQ(rt::getNumber(*untouched, "max_context_window"), 872000); }
+}
+
+ASYNC_TEST("codex catalog: served ETag helper matches responses and follows whitelist updates") {
+  CatalogFixture fixture; const std::string version = "0.204.0";
+  fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY, json::object{{"model_ids", json::array{"gpt-0.204.0", "keep-model"}}, {"updated_at_ms", 1}});
+  fixture.kv->put(uos::provider::selection::PROVIDER_SELECTION_KV_KEY, json::object{{"provider_ids", json::array{"codex"}}, {"updated_at_ms", 1}});
+  uos::provider::selection::resetProviderSelectionCacheForTest();
+  const std::string body = R"({"models":[{"slug":"gpt-0.204.0"},{"slug":"keep-model"}]})";
+  AWAIT(stored, fixture.store(version, body, rt::dateNow(), "\"raw\"")); EXPECT(stored);
+  rt::GlobalFetchOverride fetch(rt::Fetch([](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+    EXPECT_EQ(init.headers->get("If-None-Match"), std::optional<std::string>("\"raw\""));
+    return rt::Response(nullptr, rt::ResponseInit{.status = 304, .headers = rt::Headers{{"ETag", "\"raw\""}}});
+  }));
+  AWAIT(response, catalog(version)); EXPECT_EQ(response.status(), 200); EXPECT_EQ(response.headers().get("x-uos-cache"), "revalidated");
+  const auto responseTag = response.headers().get("ETag"); ASSERT(responseTag.has_value());
+  AWAIT(computed, ci::currentCodexCatalogEtag(version)); ASSERT(computed.has_value()); EXPECT_EQ(*computed, *responseTag);
+  fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY, json::object{{"model_ids", json::array{"keep-model"}}, {"updated_at_ms", 2}});
+  AWAIT(changed, ci::currentCodexCatalogEtag(version)); ASSERT(changed.has_value()); EXPECT(*changed != *computed);
+  AWAIT(second, catalog(version)); EXPECT_EQ(second.status(), 200); EXPECT_EQ(second.headers().get("ETag"), std::optional<std::string>(*changed));
+  AWAIT(payload, second.json()); EXPECT_EQ(payload.at("models").as_array().size(), 1u); EXPECT_EQ(rt::getString(payload.at("models").as_array()[0], "slug"), "keep-model");
+}
+TEST("codex catalog: client version parsing reads Codex user agents") {
+  auto parse = [](std::string_view agent) {
+    rt::RequestInit init; init.headers = rt::Headers{{"User-Agent", std::string(agent)}};
+    rt::Request request("https://ai.ubq.fi/v1/responses", init);
+    return ci::clientVersionFromRequest(request);
+  };
+  EXPECT_EQ(parse("codex_cli_rs/0.177.4 (Mac OS 26.0; arm64) Codex"), std::optional<std::string>("0.177.4"));
+  EXPECT_EQ(parse("codex_cli_rs/0.177.4-alpha.1 (Mac OS 26.0; arm64) Codex"), std::optional<std::string>("0.177.4"));
+  EXPECT_EQ(parse("codex_chatgpt_desktop/0.177.3 (Mac OS; arm64)"), std::optional<std::string>("0.177.3"));
+  EXPECT_EQ(parse("Codex Desktop/0.177.4 (Mac OS; arm64)"), std::optional<std::string>("0.177.4"));
+  EXPECT(!parse("curl/8.7.1").has_value());
+  EXPECT(!parse("codex_cli_rs/0.177").has_value());
+}
+ASYNC_TEST("codex catalog: response ETag hints use the served catalog and replace upstream values") {
+  CatalogFixture fixture; const std::string version = "0.205.0";
+  fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY, json::object{{"model_ids", json::array{"gpt-0.205.0"}}, {"updated_at_ms", 1}});
+  fixture.kv->put(uos::provider::selection::PROVIDER_SELECTION_KV_KEY, json::object{{"provider_ids", json::array{"codex"}}, {"updated_at_ms", 1}});
+  uos::provider::selection::resetProviderSelectionCacheForTest();
+  AWAIT(stored, fixture.store(version, catalogBody(version), rt::dateNow())); EXPECT(stored);
+  AWAIT(etag, ci::currentCodexCatalogEtag(version)); ASSERT(etag.has_value());
+  rt::RequestInit init; init.method = "POST"; init.headers = rt::Headers{{"User-Agent", "codex_cli_rs/0.205.0 (Mac OS 26.0; arm64) Codex"}};
+  rt::Request request("https://ai.ubq.fi/v1/responses", init);
+  rt::Response response(nullptr, rt::ResponseInit{.status = 200, .headers = rt::Headers{{"x-models-etag", "\"upstream\""}}});
+  auto attachedTask = ci::attachCodexCatalogEtag(request, response); co_await std::move(attachedTask);
+  EXPECT_EQ(response.headers().get("x-models-etag"), std::optional<std::string>(*etag));
+  rt::RequestInit plainInit; plainInit.headers = rt::Headers{{"User-Agent", "curl/8.7.1"}};
+  rt::Request plain("https://ai.ubq.fi/v1/responses", plainInit);
+  rt::Response plainResponse(nullptr, rt::ResponseInit{.status = 200, .headers = rt::Headers{{"x-models-etag", "\"upstream\""}}});
+  auto clearedTask = ci::attachCodexCatalogEtag(plain, plainResponse); co_await std::move(clearedTask);
+  EXPECT(!plainResponse.headers().get("x-models-etag").has_value());
 }
 
 ASYNC_TEST("codex catalog: family-latest aliases inherit exact capabilities and require alias plus exact approval") {

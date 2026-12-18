@@ -38,6 +38,20 @@ The orchestrator carries both `gpt-6.3-astra` (Artificial Analysis slug `gpt-6-3
 
 A fail-closed whitelist denial before ranking still records the static seven-candidate decision as `skipped` with `whitelist_unavailable` or `whitelist_empty`, `ranking_source` `builtin`, `ranking_scored` zero and `pin.state` `not_evaluated`; a valid whitelist that leaves no eligible candidate also returns HTTP 503 with `pin.state` `not_evaluated` and each candidate's explicit filter reason (including `whitelist_excluded` for deselected models, which never fall through to a generic `unavailable` reason). Neither path dispatches upstream, adds a response header, or introduces a new log event.
 
+## 2026-12-15 — Codex catalog revalidates on demand for clients
+
+Exact-version `GET /v1/models` requests no longer serve the five-minute `CODEX_CATALOG_FRESH_MS` hit or return stale-while-revalidate while refreshing in the background. The request synchronously revalidates upstream under the refresh lease, using the stored upstream ETag for conditional `If-None-Match`, serves the refreshed catalog, coalesces concurrent requests, and falls back to the cached catalog only when upstream fails. The `/v1/responses` response carries `X-Models-Etag` equal to the current exact-version `/v1/models` ETag for the client version parsed from the Codex `User-Agent`, replacing any upstream value. Codex clients compare this hint with their cached catalog ETag and immediately refresh `/v1/models` when it changes; a matching hint only renews their local cache TTL. The authenticated admin refresh still force-fetches and updates the normalized snapshot.
+
+## 2026-12-14 — Admin metadata refresh forces the Codex catalog
+
+The admin "Fetch model metadata from upstream now" action now also force-refreshes the exact-version Codex catalog for the stored snapshot's `client_version`, bypassing the five-minute `CODEX_CATALOG_FRESH_MS` window and updating the normalized snapshot that the picker reads. The refresh runs concurrently with provider discovery and reports a `codex` status object. The Codex catalog response now uses `Cache-Control: private, no-cache` instead of `private, max-age=300, stale-while-revalidate=86400`, so a client that revalidates after an operator refresh cannot keep serving the old catalog for five minutes. The gateway's internal freshness cache and stale-while-revalidate behavior remain for ordinary client traffic; only the authenticated admin path forces an upstream fetch. Superseded 2026-12-15 for ordinary client traffic by on-demand revalidation and `X-Models-Etag`.
+
+## 2026-12-14 — Mac LAN Passport uses the Cloudflare development binding
+
+The owner-local C++ Mac service may serve the admin console on `http://m1.local:7999` and other HTTP loopback/LAN hosts. Those requests use the Cloudflare Passport development client `ai-lan` with audience `ai-lan`, the exact request origin, and `/auth/callback`. The service stores the short-lived Passport JWT directly in a port-scoped, host-only `uos_ai_passport_7999_session` cookie without `Secure`; state and verifier cookies use the same scope. It does not create a persistent app session for this binding.
+
+Production remains fixed to client `ai`, audience `ai`, origin `https://ai.ubq.fi`, callback `https://ai.ubq.fi/auth/callback`, `__Host-` cookies with `Secure`, and persistent app sessions. The LAN binding is available only on HTTP port 7999 for `m1.local`, `localhost`, or a loopback address. It adds no production client, issuer, wildcard, environment variable, or Passport store.
+
 ## 2026-12-11 — Orchestrator availability classification stays provider-authoritative
 
 A production `codex exec` turn at 03:53 UTC showed `claude-fable-5-2:model_not_found` while Fable was present in the Claude catalog. The Claude subscription had returned a real `429` with unified 7d quota evidence; the route treated the durable exhaustion as a paid-continuation transition, the orchestrator's paid fallback was disabled, and the ordinary tail sent the Claude model id to Codex, whose `404` became a false 24-hour `model_not_found` cooldown. The same request's Gemini attempt was recorded as `rate_limit`.

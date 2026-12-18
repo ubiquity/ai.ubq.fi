@@ -35,6 +35,8 @@ namespace {
 }
 
 #include "uos/rt/console.hpp"
+
+#include <algorithm>
 TEST("compaction summary: the exact stock prefix and 70 KiB envelope emit the complete exemption log") {
   namespace rt = uos::rt;
   namespace json = uos::json;
@@ -55,6 +57,90 @@ TEST("compaction summary: the exact stock prefix and 70 KiB envelope emit the co
   json::object expected{{"policy", fp::FORWARDED_PAYLOAD_POLICY.version}, {"request_id", "req_test"}, {"model", "deepseek-flash"}, {"prompt_admission", fp::toJson(value.promptAdmission)}};
   rt::objectAssign(expected, fp::toJson(value.exemptions[0])); expected["prefixBytes"] = fp::COMPACTION_SUMMARY_POLICY.prefixBytes;
   EXPECT(rt::deepEqual(rt::jsonParse(logs.calls()[0].args[1].string()), expected));
+}
+
+TEST("forwarded payload: an image above the message limit is forwarded as a native image part") {
+  namespace rt = uos::rt;
+  namespace json = uos::json;
+  namespace fp = uos::deepseek::forwarded_payload_policy;
+  namespace cp = uos::deepseek::chat_projection;
+  const std::string url = "data:image/jpeg;base64," + std::string(200 * 1024, 'A');
+  const json::value input(json::array{json::object{{"type", "message"}, {"role", "user"}, {"content", json::array{
+    json::object{{"type", "input_text"}, {"text", "look"}},
+    json::object{{"type", "input_image"}, {"image_url", url}},
+  }}}});
+  std::vector<fp::ForwardedPayloadElision> elisions;
+  std::vector<fp::ForwardedPayloadExemption> exemptions;
+  const auto result = cp::toDeepSeekChatMessages(&input, std::nullopt, "reduce", elisions, exemptions);
+  EXPECT(std::holds_alternative<uos::deepseek::responses::DeepSeekResponsesResultOk<json::array>>(result));
+  const auto& messages = std::get<uos::deepseek::responses::DeepSeekResponsesResultOk<json::array>>(result).value;
+  EXPECT_EQ(messages.size(), 1u);
+  const auto* parts = messages.empty() ? nullptr : rt::getArray(messages[0], "content");
+  EXPECT(parts);
+  bool forwarded = false;
+  if (parts) for (const auto& part : *parts) {
+    const auto* image = rt::getObject(part, "image_url");
+    std::optional<std::string_view> forwardedUrl;
+    if (image) forwardedUrl = rt::getString(*image, "url");
+    if (forwardedUrl && *forwardedUrl == url) forwarded = true;
+  }
+  EXPECT(forwarded);
+  EXPECT(elisions.empty());
+}
+
+TEST("forwarded payload: an image above its own limit is omitted or rejected by that limit") {
+  namespace rt = uos::rt;
+  namespace json = uos::json;
+  namespace fp = uos::deepseek::forwarded_payload_policy;
+  namespace cp = uos::deepseek::chat_projection;
+  const std::string url = "data:image/jpeg;base64," + std::string(static_cast<std::size_t>(fp::FORWARDED_PAYLOAD_POLICY.perImageLimit) + 1024, 'A');
+  const json::value input(json::array{json::object{{"type", "message"}, {"role", "user"}, {"content", json::array{
+    json::object{{"type", "input_text"}, {"text", "look"}},
+    json::object{{"type", "input_image"}, {"image_url", url}},
+  }}}});
+  std::vector<fp::ForwardedPayloadElision> elisions;
+  std::vector<fp::ForwardedPayloadExemption> exemptions;
+  const auto reduced = cp::toDeepSeekChatMessages(&input, std::nullopt, "reduce", elisions, exemptions);
+  EXPECT(std::holds_alternative<uos::deepseek::responses::DeepSeekResponsesResultOk<json::array>>(reduced));
+  EXPECT_EQ(elisions.size(), 1u);
+  if (!elisions.empty()) {
+    EXPECT_EQ(elisions[0].kind, std::string("image"));
+    EXPECT_EQ(elisions[0].path, std::string("input[0].content[1]"));
+    EXPECT_EQ(elisions[0].originalBytes, static_cast<double>(url.size()));
+  }
+  const auto rejected = cp::toDeepSeekChatMessages(input, std::nullopt, "reject");
+  EXPECT(std::holds_alternative<uos::deepseek::responses::DeepSeekResponsesFailure>(rejected));
+  if (const auto* failure = std::get_if<uos::deepseek::responses::DeepSeekResponsesFailure>(&rejected)) {
+    EXPECT_EQ(failure->param, std::string("input[0].content[1]"));
+    EXPECT_EQ(failure->code, std::optional<std::string>("context_length_exceeded"));
+  }
+}
+
+
+TEST("forwarded payload: an oversized image fails closed by default and warns when auto omits it") {
+  namespace rt = uos::rt;
+  namespace json = uos::json;
+  namespace fp = uos::deepseek::forwarded_payload_policy;
+  namespace cp = uos::deepseek::chat_projection;
+  const std::string url = "data:image/jpeg;base64," + std::string(static_cast<std::size_t>(fp::FORWARDED_PAYLOAD_POLICY.perImageLimit) + 1024, 'A');
+  json::object body{{"input", json::array{json::object{{"type", "message"}, {"role", "user"}, {"content", json::array{
+    json::object{{"type", "input_text"}, {"text", "look"}},
+    json::object{{"type", "input_image"}, {"image_url", url}},
+  }}}}}};
+  const auto rejected = cp::toDeepSeekResponsesChatBody(body, "deepseek-flash", false);
+  EXPECT(std::holds_alternative<uos::deepseek::responses::DeepSeekResponsesFailure>(rejected));
+  if (const auto* failure = std::get_if<uos::deepseek::responses::DeepSeekResponsesFailure>(&rejected)) {
+    EXPECT_EQ(failure->param, std::string("input[0].content[1]"));
+    EXPECT_EQ(failure->code, std::optional<std::string>("context_length_exceeded"));
+  }
+  body["truncation"] = "auto";
+  const auto reduced = cp::toDeepSeekResponsesChatBody(body, "deepseek-flash", false);
+  EXPECT(std::holds_alternative<uos::deepseek::responses::DeepSeekResponsesResultOk<cp::DeepSeekResponsesChatBody>>(reduced));
+  if (const auto* value = std::get_if<uos::deepseek::responses::DeepSeekResponsesResultOk<cp::DeepSeekResponsesChatBody>>(&reduced)) {
+    EXPECT_EQ(value->value.elisions.size(), 1u);
+    EXPECT(std::find(value->value.warnings.begin(), value->value.warnings.end(), std::string("deepseek_forwarded_payload_elided")) != value->value.warnings.end());
+    EXPECT(std::find(value->value.warnings.begin(), value->value.warnings.end(), std::string("deepseek_image_omitted")) != value->value.warnings.end());
+  }
 }
 
 #include "uos/provider/cerebras_responses.hpp"

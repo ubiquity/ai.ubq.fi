@@ -811,8 +811,10 @@ const restoreSettings = () => {
   if (remember) tokenInput.value = storage.get(STORAGE_KEYS.token) ?? "";
   passkeyHandleInput.value = storage.get(STORAGE_KEYS.passkeyHandle) ?? "";
   keyExpiresSelect.value = storage.get(STORAGE_KEYS.expiresPreset) ?? "quarter";
-  baseSelect.value = isRemoteRelayOrigin() ? "ai" : (storage.get(STORAGE_KEYS.base) ?? "local");
+  const localHttpOrigin = globalThis.location.protocol === "http:";
+  baseSelect.value = isRemoteRelayOrigin() ? "ai" : localHttpOrigin ? "local" : (storage.get(STORAGE_KEYS.base) ?? "local");
   if (isRemoteRelayOrigin()) storage.set(STORAGE_KEYS.base, "ai");
+  else if (localHttpOrigin) storage.set(STORAGE_KEYS.base, "local");
   applyLocalDevelopmentAuth();
   updateBasePreview();
 };
@@ -10464,6 +10466,12 @@ const refreshModelsMetadata = async () => {
       return;
     }
     const counts = [];
+    const codex = payload?.data?.codex;
+    if (codex && codex.status !== "refreshed" && codex.status !== "unchanged") {
+      toast.error("Metadata refresh failed", { description: `Codex metadata was not refreshed (${codex.status ?? "unknown"})` });
+      return;
+    }
+    if (typeof codex?.models === "number") counts.push(`${formatNumber(codex.models)} Codex models`);
     if (typeof openrouter?.upstream_models === "number") counts.push(`${formatNumber(openrouter.upstream_models)} OpenRouter models`);
     if (typeof venice?.models === "number") counts.push(`${formatNumber(venice.models)} Venice models`);
     const needsCredentials = Object.values(payload?.data ?? {}).some((entry) => entry?.configured === false);

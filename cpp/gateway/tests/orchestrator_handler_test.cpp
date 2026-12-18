@@ -544,7 +544,7 @@ TEST("orchestrator catalog: tool and reasoning contract stays conservative") {
   EXPECT_EQ(*rt::getNumber(row, "context_window") * *rt::getNumber(row, "effective_context_window_percent") / 100, 950'000);
   EXPECT_EQ(rt::getString(row, "shell_type"), std::optional<std::string_view>("shell_command"));
   EXPECT(rt::get(row, "apply_patch_tool_type") && rt::get(row, "apply_patch_tool_type")->is_null());
-  EXPECT_EQ(rt::getString(row, "web_search_tool_type"), std::optional<std::string_view>("text"));
+  EXPECT(!rt::get(row, "web_search_tool_type"));
   EXPECT_EQ(rt::getBool(row, "supports_parallel_tool_calls"), std::optional<bool>(false));
   const auto* levels = rt::getArray(row, "supported_reasoning_levels");
   ASSERT(levels);

@@ -46,22 +46,24 @@ namespace {
     const auto digest = rt::crypto::subtle::digest("SHA-256", bytes);
     return "\"uos-catalog-" + utils::encodeHex(digest).substr(0, 32) + "\"";
   }
-  rt::Task<Claude> enabledClaudeCatalog(Selection selected) {
+  rt::Task<Claude> enabledClaudeCatalog(Selection selected, bool cachedOnly = false) {
     if (!selection::isProviderEnabled("claude_code", selected)) co_return std::nullopt;
+    if (cachedOnly) { auto task = provider::claude_code_models::cachedClaudeCodeModels(); co_return co_await std::move(task); }
     auto resultTask = provider::claude_code_models::fetchClaudeCodeModels(); auto result = co_await std::move(resultTask); co_return result;
   }
-  rt::Task<Venice> enabledVeniceCatalog(bool enabled) {
+  rt::Task<Venice> enabledVeniceCatalog(bool enabled, bool cachedOnly = false) {
     if (!enabled || !venice::configured()) co_return nullptr;
+    if (cachedOnly) co_return venice::cachedTextModels();
     co_return co_await venice::fetchTextModels();
   }
-  rt::Task<Paid> enabledPaidCatalogSources(Selection selected, bool force = false) {
+  rt::Task<Paid> enabledPaidCatalogSources(Selection selected, bool force = false, bool cachedOnly = false) {
     const bool openlux = selection::isProviderEnabled("openlux", selected), surplus = selection::isProviderEnabled("surplus", selected);
     provider::metered::FetchMeteredModelsOptions mo; mo.force = force; mo.cachedOnly = !force;
     provider::surplus::FetchSurplusModelsOptions so; so.force = force; so.cachedOnly = !force;
     rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>> m = openlux ? rt::Promise(provider::metered::fetchMeteredModels(mo)) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);
     rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>> s = surplus ? rt::Promise(provider::surplus::fetchSurplusModels(so)) : rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>>::resolve(std::nullopt);
     auto cached = co_await rt::all(m, s).wait();
-    if (force) co_return cached;
+    if (force || cachedOnly) co_return cached;
     auto cm = std::get<0>(cached); auto cs = std::get<1>(cached);
     auto m2 = openlux && !cm ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(cm);
     auto s2 = surplus && !cs ? rt::Promise(provider::surplus::fetchSurplusModels()) : rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>>::resolve(cs);
@@ -106,15 +108,14 @@ namespace {
     rt::ResponseInit init; init.status = models::etagMatches(req.headers().get("If-None-Match"), etag) ? 304 : 200; init.headers = headers;
     return rt::Response(init.status == 304 ? rt::BodyInit(nullptr) : rt::BodyInit(std::forward<Body>(body)), init);
   }
-  rt::Task<rt::Response> catalogResponse(Catalog catalog, rt::Request req, std::string cacheState) {
-    ::uos::models::openrouter_models::warmOpenRouterModels();
-    rt::Headers headers{{"Content-Type", catalog->metadata.content_type}, {"Cache-Control", "private, max-age=300, stale-while-revalidate=86400"}, {"x-uos-upstream", "chatgpt_codex"}, {"x-uos-cache", cacheState}};
+  rt::Task<std::string> buildCatalogBody(Catalog catalog, bool cachedOnly) {
+    if (!cachedOnly) ::uos::models::openrouter_models::warmOpenRouterModels();
     auto selected = co_await selection::loadProviderSelectionCached();
-    try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
+    if (!cachedOnly) { try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {} }
     bool gemini = false;
     if (selection::isProviderEnabled("gemini", selected)) {
-      auto ready = provider::gemini::geminiSubscriptionReady();
-      gemini = co_await std::move(ready);
+      if (cachedOnly) gemini = provider::gemini::geminiSubscriptionConfigured();
+      else { auto ready = provider::gemini::geminiSubscriptionReady(); gemini = co_await std::move(ready); }
     }
     const bool codex = selection::isProviderEnabled("codex", selected),
       deepseek = selection::isProviderEnabled("deepseek", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), lithos = selection::isProviderEnabled("lithos", selected),
@@ -122,14 +123,16 @@ namespace {
       orchestrator = synthetic::orchestrator::catalogEnabled(selected);
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();
     auto wl = co_await whitelist::loadCodexModelsWhitelist(database);
-    rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected));
-    rt::Promise<Venice> veniceTask(enabledVeniceCatalog(selection::isProviderEnabled(venice::PROVIDER_ID, selected)));
+    rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected, false, cachedOnly)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected, cachedOnly));
+    rt::Promise<Venice> veniceTask(enabledVeniceCatalog(selection::isProviderEnabled(venice::PROVIDER_ID, selected), cachedOnly));
     auto catalogs = co_await rt::all(paidTask, claudeTask, veniceTask).wait();
     const auto& paid = std::get<0>(catalogs); const auto& claude = std::get<1>(catalogs);
     const auto& discovered = std::get<2>(catalogs);
-    const auto now = rt::dateNow();
-    if (const auto& m = std::get<0>(paid); m && now - m->updated_at_ms >= provider::metered::METERED_MODELS_CACHE_TTL_MS) rt::spawn(provider::metered::fetchMeteredModels(), rt::ignoreRejection);
-    if (const auto& s = std::get<1>(paid); s && now - s->updated_at_ms >= provider::surplus::SURPLUS_MODELS_CACHE_TTL_MS) rt::spawn(provider::surplus::fetchSurplusModels(), rt::ignoreRejection);
+    if (!cachedOnly) {
+      const auto now = rt::dateNow();
+      if (const auto& m = std::get<0>(paid); m && now - m->updated_at_ms >= provider::metered::METERED_MODELS_CACHE_TTL_MS) rt::spawn(provider::metered::fetchMeteredModels(), rt::ignoreRejection);
+      if (const auto& s = std::get<1>(paid); s && now - s->updated_at_ms >= provider::surplus::SURPLUS_MODELS_CACHE_TTL_MS) rt::spawn(provider::surplus::fetchSurplusModels(), rt::ignoreRejection);
+    }
     auto paidRows = paidModels(paid);
     if ((!wl || wl->model_ids.empty()) && paidRows.empty() && (!claude || claude->models.empty()) && !gemini && !deepseek && !waterfall && !orchestrator && !lithos && !cerebras && !openrouter &&
         codex && (!discovered || discovered->models.empty())) {
@@ -138,7 +141,7 @@ namespace {
         const auto id = request_policy::modelIdFromSnapshotRecord(row.as_object());
         return id && venice::isVeniceModel(*id);
       });
-      if (!reserved) co_return bodyResponse(catalog->body, req, headers, catalogBodyEtag(catalog->body));
+      if (!reserved) co_return catalog->body;
     }
     json::value parsed(catalog->parsed);
     auto& rows = parsed.as_object().at("models").as_array();
@@ -168,9 +171,14 @@ namespace {
     if (claude) for (const auto& model : claude->models) claudeFamilyIds.push_back(model.id);
     appendFamilyLatestCodexRows(rows, selected, wl, codexFamilyIds, claudeFamilyIds);
     if (wl && !wl->model_ids.empty()) rows = whitelist::filterWhitelistedCatalogModels(rows, wl);
-    auto body = rt::jsonStringify(parsed);
-    auto etag = catalogBodyEtag(body);
-    co_return bodyResponse(std::move(body), req, headers, etag);
+    co_return rt::jsonStringify(parsed);
+  }
+  rt::Task<rt::Response> catalogResponse(Catalog catalog, rt::Request req, std::string cacheState) {
+    auto bodyTask = buildCatalogBody(catalog, /*cachedOnly=*/false);
+    std::string body = co_await std::move(bodyTask);
+    rt::Headers headers{{"Content-Type", catalog->metadata.content_type}, {"Cache-Control", "private, no-cache"}, {"x-uos-upstream", "chatgpt_codex"}, {"x-uos-cache", cacheState}};
+    const auto etag = catalogBodyEtag(body);
+    co_return bodyResponse(std::move(body), req, std::move(headers), etag);
   }
   rt::Task<std::optional<rt::Response>> meteredCatalogResponse(Selection selected) {
     ::uos::models::openrouter_models::warmOpenRouterModels();
@@ -217,7 +225,7 @@ namespace {
     std::vector<std::string> claudeFamilyIds;
     if (claude) for (const auto& model : claude->models) claudeFamilyIds.push_back(model.id);
     appendFamilyLatestCodexRows(unique, selected, wl, {}, claudeFamilyIds);
-    rt::ResponseInit init; init.status = 200; init.headers = rt::Headers{{"Content-Type", "application/json"}, {"Cache-Control", "private, max-age=300"}, {"x-uos-upstream", "metered"}};
+    rt::ResponseInit init; init.status = 200; init.headers = rt::Headers{{"Content-Type", "application/json"}, {"Cache-Control", "private, no-cache"}, {"x-uos-upstream", "metered"}};
     json::object payload{{"models", whitelist::filterWhitelistedCatalogModels(unique, wl)}};
     co_return rt::Response(rt::jsonStringify(payload), init);
   }
@@ -238,6 +246,7 @@ namespace {
     double nowMs;
     store::RefreshLeaseHeartbeat heartbeat;
     CodexCatalogDependencies dependencies;
+    bool forceSnapshot = false;
     bool providerDegradationObserved = false;
     bool providerDegradationRecorded = false;
   };
@@ -268,6 +277,10 @@ namespace {
     auto pending = store::storeCodexCatalog(*c->kv, std::move(input)); auto stored = co_await std::move(pending);
     bool stillCurrent = false; if (stored) stillCurrent = co_await store::authGenerationIsCurrent(*c->kv, c->authGeneration);
     if (!stillCurrent) { auto resultTask = rotatedCatalogResponse(c->kv, c->req, c->version); auto result = co_await std::move(resultTask); co_return result; }
+    if (c->forceSnapshot && cached) {
+      try { auto updateTask = models::maybeUpdateNormalizedSnapshot(*c->kv, c->version, c->authGeneration, json::object(cached->parsed), c->nowMs, true); co_await std::move(updateTask); }
+      catch (...) { rt::console::error("[ai.ubq.fi] Codex normalized snapshot force update failed for " + c->version + ":", std::current_exception()); }
+    }
     auto refreshed = co_await store::loadCatalog(*c->kv, c->version, c->authGeneration, c->nowMs);
     auto resultTask = catalogResponse(refreshed ? refreshed : cached, c->req, "revalidated"); auto result = co_await std::move(resultTask); co_return result;
   }
@@ -277,7 +290,7 @@ namespace {
     store::StoreCodexCatalogInput input{.clientVersion = c->version, .authGeneration = c->authGeneration, .body = std::move(body), .etag = etag, .contentType = contentType, .fetchedAtMs = c->nowMs};
     auto task = store::storeCodexCatalog(*c->kv, std::move(input)); auto stored = co_await std::move(task);
     if (!stored) { auto resultTask = staleOrRotatedOrUnavailable(c, "Codex model catalog could not be cached"); auto result = co_await std::move(resultTask); co_return result; }
-    try { auto updateTask = models::maybeUpdateNormalizedSnapshot(*c->kv, c->version, c->authGeneration, std::move(parsed), c->nowMs); co_await std::move(updateTask); }
+    try { auto updateTask = models::maybeUpdateNormalizedSnapshot(*c->kv, c->version, c->authGeneration, std::move(parsed), c->nowMs, c->forceSnapshot); co_await std::move(updateTask); }
     catch (...) { rt::console::error("[ai.ubq.fi] Codex normalized snapshot update failed for " + c->version + ":", std::current_exception()); }
     current = co_await store::authGenerationIsCurrent(*c->kv, c->authGeneration);
     if (!current) { auto resultTask = rotatedCatalogResponse(c->kv, c->req, c->version); auto result = co_await std::move(resultTask); co_return result; }
@@ -350,22 +363,116 @@ rt::Task<rt::Response> handleCodexCatalogModels(rt::Request req, std::string raw
   if (failed) { auto resultTask = meteredCatalogOrError("Codex model catalog cache is unavailable"); auto result = co_await std::move(resultTask); co_return result; }
   const auto now = rt::dateNow(); Catalog cached;
   try { cached = co_await store::loadCatalog(*database, version, generation, now); } catch (...) { rt::console::error("[ai.ubq.fi] Codex catalog cache read failed for " + version + ":", std::current_exception()); }
-  if (cached && now - cached->metadata.fetched_at_ms < types::CODEX_CATALOG_FRESH_MS) { auto resultTask = catalogResponse(cached, req, "hit"); auto result = co_await std::move(resultTask); co_return result; }
   const auto owner = rt::crypto::randomUUID(); bool acquired = false;
   try { acquired = co_await store::acquireRefreshLease(*database, version, owner, now); } catch (...) { rt::console::error("[ai.ubq.fi] Codex catalog lease acquisition failed for " + version + ":", std::current_exception()); }
   if (!acquired) {
-    if (cached) { auto resultTask = catalogResponse(cached, req, "stale"); auto result = co_await std::move(resultTask); co_return result; }
+    if (cached) {
+      constexpr double warmWaitMs = 2'000;
+      const double waitStartedAt = rt::dateNow();
+      while (rt::dateNow() - waitStartedAt < warmWaitMs) {
+        co_await rt::sleep(50);
+        Catalog current;
+        try { current = co_await store::loadCatalog(*database, version, generation, rt::dateNow()); } catch (...) {}
+        if (current && (current->metadata.fetched_at_ms > cached->metadata.fetched_at_ms || current->metadata.body_generation != cached->metadata.body_generation)) {
+          auto resultTask = catalogResponse(current, req, "wait"); auto result = co_await std::move(resultTask); co_return result;
+        }
+      }
+      auto resultTask = catalogResponse(cached, req, "stale"); auto result = co_await std::move(resultTask); co_return result;
+    }
     Catalog waited; try { waited = co_await store::waitForColdCatalog(*database, version); } catch (...) { rt::console::error("[ai.ubq.fi] Codex catalog cold-cache wait failed for " + version + ":", std::current_exception()); }
     if (waited) { auto resultTask = catalogResponse(waited, req, "wait"); auto result = co_await std::move(resultTask); co_return result; }
     auto resultTask = meteredCatalogOrError("Codex model catalog refresh is already in progress"); auto result = co_await std::move(resultTask); co_return result;
   }
   auto context = std::make_shared<CodexCatalogRefreshContext>(); context->kv = database; context->req = req; context->version = version; context->authGeneration = generation; context->cached = cached; context->nowMs = now; context->dependencies = dependencies;
-  if (cached) {
-    auto background = refreshCodexCatalogWithLease(context, owner);
-    rt::spawn(std::move(background), [version](rt::Reason error) { rt::console::error("[ai.ubq.fi] Codex catalog background refresh failed for " + version + ":", error); });
-    auto resultTask = catalogResponse(cached, req, "stale"); auto result = co_await std::move(resultTask); co_return result;
-  }
   auto resultTask = refreshCodexCatalogWithLease(context, owner); auto result = co_await std::move(resultTask); co_return result;
+}
+rt::Task<CodexCatalogRefreshResult> refreshCodexCatalogNow(std::string rawVersion, bool forceSnapshot) {
+  CodexCatalogRefreshResult result;
+  result.client_version = rt::trim(rawVersion);
+  if (!::uos::models::codex_models::parseCodexClientVersion(result.client_version)) {
+    result.status = "invalid_version";
+    co_return result;
+  }
+  auto kvp = kv::getKv(); auto database = co_await kvp.wait();
+  if (!database) { result.status = "unavailable"; co_return result; }
+  std::string generation; bool failed = false;
+  try { generation = co_await store::getAuthGeneration(*database); }
+  catch (...) { failed = true; rt::console::error("[ai.ubq.fi] Codex catalog generation initialization failed:", std::current_exception()); }
+  if (failed) { result.status = "unavailable"; co_return result; }
+  const auto now = rt::dateNow(); Catalog cached;
+  try { cached = co_await store::loadCatalog(*database, result.client_version, generation, now); }
+  catch (...) { rt::console::error("[ai.ubq.fi] Codex catalog cache read failed for " + result.client_version + ":", std::current_exception()); }
+  const auto owner = rt::crypto::randomUUID(); bool acquired = false;
+  try { acquired = co_await store::acquireRefreshLease(*database, result.client_version, owner, now); }
+  catch (...) { rt::console::error("[ai.ubq.fi] Codex catalog lease acquisition failed for " + result.client_version + ":", std::current_exception()); }
+  if (!acquired) {
+    result.status = "busy";
+    if (cached) {
+      result.fetched_at_ms = cached->metadata.fetched_at_ms;
+      if (const auto* rows = rt::getArray(cached->parsed, "models")) result.model_count = static_cast<double>(rows->size());
+    }
+    co_return result;
+  }
+  auto context = std::make_shared<CodexCatalogRefreshContext>();
+  context->kv = database; context->version = result.client_version; context->authGeneration = generation; context->cached = cached; context->nowMs = now; context->forceSnapshot = forceSnapshot;
+  std::optional<rt::Response> response;
+  try { auto task = refreshCodexCatalogWithLease(context, owner); response = co_await std::move(task); }
+  catch (...) { rt::console::error("[ai.ubq.fi] Forced Codex catalog refresh failed for " + result.client_version + ":", std::current_exception()); }
+  Catalog refreshed;
+  try { refreshed = co_await store::loadCatalog(*database, result.client_version, generation, rt::dateNow()); }
+  catch (...) { rt::console::error("[ai.ubq.fi] Codex catalog cache read after refresh failed for " + result.client_version + ":", std::current_exception()); }
+  if (refreshed) {
+    result.fetched_at_ms = refreshed->metadata.fetched_at_ms;
+    if (const auto* rows = rt::getArray(refreshed->parsed, "models")) result.model_count = static_cast<double>(rows->size());
+    result.refreshed = !cached || refreshed->metadata.body_generation != cached->metadata.body_generation;
+  }
+  const std::string cacheState = response ? response->headers().get("x-uos-cache").value_or("") : "";
+  if (cacheState == "stale") result.status = "stale";
+  else if (cacheState == "rotated") result.status = "rotated";
+  else if (!refreshed) result.status = "unavailable";
+  else if (result.refreshed) result.status = "refreshed";
+  else result.status = "unchanged";
+  co_return result;
+}
+std::optional<std::string> clientVersionFromRequest(const rt::Request& req) {
+  const auto userAgent = req.headers().get("user-agent");
+  if (!userAgent || userAgent->empty()) return std::nullopt;
+  const std::string trimmed = rt::trim(*userAgent);
+  const std::size_t slash = trimmed.find('/');
+  if (slash == std::string::npos || slash == 0 || slash + 1 >= trimmed.size()) return std::nullopt;
+  const std::string originator = rt::toLowerCase(trimmed.substr(0, slash));
+  if (originator.rfind("codex", 0) != 0) return std::nullopt;
+  const std::size_t end = trimmed.find_first_of(" \t(", slash + 1);
+  std::string version = trimmed.substr(slash + 1, end == std::string::npos ? std::string::npos : end - slash - 1);
+  if (const std::size_t suffix = version.find_first_of("-+"); suffix != std::string::npos) version.resize(suffix);
+  if (!::uos::models::codex_models::parseCodexClientVersion(version)) return std::nullopt;
+  return version;
+}
+rt::Task<std::optional<std::string>> currentCodexCatalogEtag(std::string rawVersion) {
+  const auto version = rt::trim(rawVersion);
+  if (!::uos::models::codex_models::parseCodexClientVersion(version)) co_return std::nullopt;
+  auto kvp = kv::getKv(); auto database = co_await kvp.wait();
+  if (!database) co_return std::nullopt;
+  std::string generation;
+  try { generation = co_await store::getAuthGeneration(*database); } catch (...) { co_return std::nullopt; }
+  Catalog cached;
+  try { cached = co_await store::loadCatalog(*database, version, generation, rt::dateNow()); } catch (...) { co_return std::nullopt; }
+  if (!cached) co_return std::nullopt;
+  auto bodyTask = buildCatalogBody(cached, /*cachedOnly=*/true);
+  std::string body = co_await std::move(bodyTask);
+  co_return catalogBodyEtag(body);
+}
+rt::Task<void> attachCodexCatalogEtag(const rt::Request& req, rt::Response& response) {
+  response.headers().delete_("x-models-etag");
+  const std::optional<std::string> version = clientVersionFromRequest(req);
+  if (!version) co_return;
+  try {
+    auto task = currentCodexCatalogEtag(*version);
+    const std::optional<std::string> etag = co_await std::move(task);
+    if (etag) response.headers().set("X-Models-Etag", *etag);
+  } catch (...) {
+  }
+  co_return;
 }
 std::optional<std::string> getCatalogClientVersion(const rt::Request& req) {
   auto values = rt::URL(req.url()).searchParams().getAll("client_version");
