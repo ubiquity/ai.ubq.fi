@@ -874,12 +874,30 @@ ASYNC_TEST("orchestrator whitelist: loopback family-latest records pins only aft
     const auto failed = co_await fixture.callModel("codex-no-pin", "ubiquity/astra-latest");
     EXPECT_EQ(failed.status, 429);
     EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{0});
     fixture.failModels.clear();
     co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra"},
                           std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.10-astra", "gpt-6.11-astra"});
     const auto succeeded = co_await fixture.callModel("codex-no-pin", "ubiquity/astra-latest");
     EXPECT_EQ(succeeded.status, 200);
     EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{1});
+
+    // Chat aliases share the same success-only pin rule.
+    orchestrator::resetPinsForTest();
+    fixture.failModels = {"gpt-6.10-sol"};
+    co_await fixture.seed({"gpt-6.10-sol"},
+                          std::vector<std::string>{"ubiquity/sol-latest", "gpt-6.10-sol"});
+    const auto chatFailed = co_await fixture.callChatModel("codex-chat-no-pin", "ubiquity/sol-latest");
+    EXPECT_EQ(chatFailed.status, 429);
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{0});
+    fixture.failModels.clear();
+    co_await fixture.seed({"gpt-6.10-sol", "gpt-6.11-sol"},
+                          std::vector<std::string>{"ubiquity/sol-latest", "gpt-6.10-sol", "gpt-6.11-sol"});
+    const auto chatSucceeded = co_await fixture.callChatModel("codex-chat-no-pin", "ubiquity/sol-latest");
+    EXPECT_EQ(chatSucceeded.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-sol"));
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{1});
     co_await rt::sleep(1);
   });
 }
@@ -980,6 +998,7 @@ ASYNC_TEST("orchestrator whitelist: loopback family-latest failures never use pa
     EXPECT(claude.body.find("Claude fixture quota limited") != std::string::npos);
     EXPECT_EQ(fixture.claudeDispatch, (std::vector<std::string>{std::string(CLAUDE_OPUS_OLD)}));
     EXPECT(fixture.paidRoutes.empty());
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{0});
     co_await rt::sleep(1);
   });
 }
