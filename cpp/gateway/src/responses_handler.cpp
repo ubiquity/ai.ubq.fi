@@ -451,7 +451,8 @@ namespace {
     const auto invalid = reqs::validateResponsesRequestFields(rawRecord, rawRecord, extensions ? &*extensions : nullptr); if (invalid) co_return *invalid;
     const auto requested = rt::trim(rt::getString(rawRecord, "model").value_or(""));
     if (models::family_latest::isAlias(requested)) {
-      auto resolveTask = models::family_latest::resolveAlias(requested); auto resolved = co_await std::move(resolveTask);
+      const auto conversation = synthetic::orchestrator::conversationKey(req, rawRecord);
+      auto resolveTask = models::family_latest::resolveAlias(requested, conversation); auto resolved = co_await std::move(resolveTask);
       if (!resolved) co_return familyAliasUnavailable(requested);
       rawRecord["model"] = resolved->model;
       auto aliasContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context);
@@ -460,7 +461,12 @@ namespace {
       if (aliasContext->responseTelemetry) aliasContext->responseTelemetry->model = resolved->model;
       const ResponsesTailOptions options;
       auto task = runResponsesTail(req, std::move(rawRecord), nullptr, &*aliasContext, options);
-      co_return co_await std::move(task);
+      auto response = co_await std::move(task);
+      if (response.ok() && !conversation.empty()) {
+        synthetic::orchestrator::recordConversationPin(
+            models::family_latest::conversationPinKey(resolved->definition.id, conversation), resolved->model, rt::dateNow());
+      }
+      co_return response;
     }
     const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
     if (synthetic::orchestrator::isOrchestratorModel(requested)) {
@@ -803,11 +809,21 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
       std::unordered_set<std::string> catalogIds;
       bool catalogHasModels = false;
       if (catalog) {
+        std::vector<std::string> hidden;
+        try {
+          if (auto full = co_await models::codex_models_fetch::loadFullCodexModelsSnapshot())
+            hidden = models::family_latest::hiddenCodexModelIds(*full);
+        } catch (...) {
+        }
         if (const auto* rows = rt::getArray(*catalog, "models"); rows && !rows->empty()) {
           catalogHasModels = true;
           for (const auto& row : *rows) {
             if (!row.is_object()) continue;
-            if (const auto id = request_policy::modelIdFromSnapshotRecord(row.get_object())) catalogIds.insert(*id);
+            if (models::family_latest::isHiddenCodexRecord(row.get_object())) continue;
+            if (const auto id = request_policy::modelIdFromSnapshotRecord(row.get_object())) {
+              if (std::find(hidden.begin(), hidden.end(), *id) != hidden.end()) continue;
+              catalogIds.insert(*id);
+            }
           }
         }
       }
@@ -1154,6 +1170,7 @@ namespace {
     for (const auto& row : *rows) {
       if (!row.is_object()) continue;
       const auto* record = &row.as_object();
+      if (models::family_latest::isHiddenCodexRecord(*record)) continue;
       const auto record_id = request_policy::modelIdFromSnapshotRecord(*record);
       if (record_id && std::string_view(*record_id) == id) return record;
     }
@@ -1167,14 +1184,23 @@ namespace {
     return nullptr;
   }
 
+  constexpr std::array<std::string_view, 1> REMOVED_ORCHESTRATOR_FAMILY_MODELS{"gpt-6.2-astra"};
+
+  bool isRemovedOrchestratorFamilyModel(std::string_view id) {
+    return std::find(REMOVED_ORCHESTRATOR_FAMILY_MODELS.begin(), REMOVED_ORCHESTRATOR_FAMILY_MODELS.end(), id) !=
+           REMOVED_ORCHESTRATOR_FAMILY_MODELS.end();
+  }
+
   rt::Task<RuntimeCandidates> resolveRuntimeCandidates(
-      const std::optional<provider::selection::ProviderSelection>& selection) {
+      const std::optional<provider::selection::ProviderSelection>& selection,
+      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
+      const std::optional<std::string>& pinned) {
     RuntimeCandidates result;
     const auto catalogIds = co_await models::family_latest::loadEnabledProviderCatalogIds(selection);
     std::optional<models::codex_models::CodexModelsSnapshot> codex;
     if (provider::selection::isProviderEnabled("codex", selection)) {
-      try { codex = co_await models::codex_models_fetch::loadCodexModelsSnapshot(); } catch (...) {}
-      if (!codex) { try { codex = co_await models::codex_models_fetch::loadFullCodexModelsSnapshot(); } catch (...) {} }
+      try { codex = co_await models::codex_models_fetch::loadFullCodexModelsSnapshot(); } catch (...) {}
+      if (!codex) { try { codex = co_await models::codex_models_fetch::loadCodexModelsSnapshot(); } catch (...) {} }
     }
     std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot> claude;
     if (provider::selection::isProviderEnabled("claude_code", selection)) {
@@ -1187,7 +1213,27 @@ namespace {
       double context_window = fallback->context_window;
       if (family && provider::selection::isProviderEnabled(provider, selection)) {
         const auto& ids = provider == "codex" ? catalogIds.codex : catalogIds.claudeCode;
-        if (const auto resolved = models::family_latest::latestStable(*family, ids)) {
+        std::vector<std::string> eligibleIds;
+        eligibleIds.reserve(ids.size());
+        for (const auto& candidateId : ids) {
+          if (isRemovedOrchestratorFamilyModel(candidateId)) continue;
+          if (provider == "codex") {
+            if (const auto* record = findCodexRuntimeRecord(codex, candidateId)) {
+              if (const auto window = positiveContextWindow(*record); window && *window < 1'000'000.0) continue;
+            }
+          } else if (const auto* model = findClaudeRuntimeModel(claude, candidateId)) {
+            if (model->context_window_tokens && rt::Number::isFinite(*model->context_window_tokens) &&
+                *model->context_window_tokens > 0 && *model->context_window_tokens < 1'000'000.0) continue;
+          }
+          eligibleIds.push_back(candidateId);
+        }
+        std::optional<std::string> resolved;
+        if (pinned && models::family_latest::isEligiblePinnedModel(provider, *family, *pinned, eligibleIds, whitelist)) {
+          resolved = *pinned;
+        } else {
+          resolved = models::family_latest::latestStableApproved(*family, eligibleIds, whitelist);
+        }
+        if (resolved) {
           id = *resolved;
           if (provider == "codex") {
             if (const auto* record = findCodexRuntimeRecord(codex, id)) {
@@ -1199,6 +1245,11 @@ namespace {
             if (model->context_window_tokens && rt::Number::isFinite(*model->context_window_tokens) && *model->context_window_tokens > 0) context_window = *model->context_window_tokens;
             max_effort = highestCandidateEffort(provider::claude_code_models::claudeCodeReasoningLevels(*model), max_effort);
           }
+        } else if (std::find(ids.begin(), ids.end(), fallback->id) != ids.end() &&
+                   std::find(eligibleIds.begin(), eligibleIds.end(), fallback->id) == eligibleIds.end()) {
+          // The catalog lists the static fallback id but it is removed or
+          // below the orchestrator capacity contract; do not revive it.
+          return;
         }
       }
       result.owned.push_back(std::make_unique<RuntimeCandidate>(std::move(id), std::move(provider), context_window, std::move(max_effort)));
@@ -1261,7 +1312,9 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     denied_decision([](const CandidateDefinition&) { return std::string("whitelist_empty"); });
     co_return unavailableResponse("The model whitelist selects no orchestrator candidate.");
   }
-  auto resolved_candidates = co_await resolveRuntimeCandidates(selection);
+  const auto key = conversationKey(req, rawRecord);
+  const auto pinned = conversationPin(key, rt::dateNow());
+  auto resolved_candidates = co_await resolveRuntimeCandidates(selection, whitelist, pinned);
   const auto& candidates = resolved_candidates.definitions;
   const auto denied_resolved_decision = [&](auto&& reason_for) {
     if (!telemetry) return;
@@ -1347,8 +1400,6 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     co_return unavailableResponse();
   }
 
-  const auto key = conversationKey(req, rawRecord);
-  const auto pinned = conversationPin(key, rt::dateNow());
   std::string pin_state = "none";
   std::optional<double> pin_previous_index;
   if (pinned) {

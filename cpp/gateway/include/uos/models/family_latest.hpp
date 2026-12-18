@@ -140,10 +140,44 @@ namespace uos::models::family_latest {
            whitelist->model_ids.end();
   }
 
+  // Catalog and dispatch resolution must filter exact approval before numeric
+  // ordering so a newer unapproved release cannot hide an older approved one.
+  inline std::optional<std::string> latestStableApproved(
+      Family family, const std::vector<std::string>& modelIds,
+      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist) {
+    std::vector<std::string> approved;
+    approved.reserve(modelIds.size());
+    for (const auto& model : modelIds) {
+      if (isExactWhitelistApproved(whitelist, model)) approved.push_back(model);
+    }
+    return latestStable(family, approved);
+  }
+
   inline bool isAliasCatalogVisible(
       const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
       std::string_view aliasId, std::string_view resolvedModelId) {
     return isExactWhitelistApproved(whitelist, resolvedModelId) && isExactWhitelistApproved(whitelist, aliasId);
+  }
+
+  // Codex may normalize a hide+supported_in_api row so direct exact requests
+  // keep working. Alias resolution must still exclude every hidden candidate.
+  inline bool isHiddenCodexRecord(const json::object& row) {
+    const auto visibility = rt::getString(row, "visibility");
+    return visibility && rt::toLowerCase(rt::trim(*visibility)) == "hide";
+  }
+
+  inline bool isEligiblePinnedModel(
+      std::string_view provider, Family family, std::string_view modelId,
+      const std::vector<std::string>& visibleModelIds,
+      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist) {
+    if (!isExactWhitelistApproved(whitelist, modelId)) return false;
+    const auto parsed = matchStableFamily(provider, modelId);
+    if (!parsed || parsed->family != family) return false;
+    return std::find(visibleModelIds.begin(), visibleModelIds.end(), std::string(modelId)) != visibleModelIds.end();
+  }
+
+  inline std::string conversationPinKey(std::string_view aliasId, std::string_view conversationKey) {
+    return std::string(aliasId) + "\x1f" + std::string(conversationKey);
   }
 
   inline bool isProviderEligible(std::string_view provider,
@@ -169,10 +203,30 @@ namespace uos::models::family_latest {
     if (!rows) return ids;
     for (const auto& row : *rows) {
       if (!row.is_object()) continue;
+      if (isHiddenCodexRecord(row.as_object())) continue;
       auto id = modelIdFromRecord(row.as_object());
       if (!id.empty()) ids.push_back(std::move(id));
     }
     return ids;
+  }
+
+  inline std::vector<std::string> hiddenCodexModelIds(const json::object& snapshot) {
+    std::vector<std::string> ids;
+    const auto* rows = rt::getArray(snapshot, "models");
+    if (!rows) return ids;
+    for (const auto& row : *rows) {
+      if (!row.is_object() || !isHiddenCodexRecord(row.as_object())) continue;
+      auto id = modelIdFromRecord(row.as_object());
+      if (!id.empty()) ids.push_back(std::move(id));
+    }
+    return ids;
+  }
+
+  inline void excludeModelIds(std::vector<std::string>& ids, const std::vector<std::string>& excluded) {
+    if (excluded.empty()) return;
+    ids.erase(std::remove_if(ids.begin(), ids.end(), [&](const std::string& id) {
+      return std::find(excluded.begin(), excluded.end(), id) != excluded.end();
+    }), ids.end());
   }
 
   inline json::object cloneRecordWithModelId(const json::object& row, std::string_view modelId) {
@@ -200,5 +254,5 @@ namespace uos::models::family_latest {
 
   rt::Task<CatalogIds> loadEnabledProviderCatalogIds(
       const std::optional<provider::selection::ProviderSelection>& selection);
-  rt::Task<std::optional<ResolvedAlias>> resolveAlias(std::string_view model);
+  rt::Task<std::optional<ResolvedAlias>> resolveAlias(std::string_view model, std::string_view conversationKey = {});
 }

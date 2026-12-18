@@ -589,3 +589,80 @@ ASYNC_TEST("codex catalog: versioned family-latest rows use numeric latest and i
   EXPECT(rt::deepEqual(astra->at("supported_reasoning_levels"), astraExact->at("supported_reasoning_levels")));
   EXPECT_EQ(rt::getNumber(*sol, "context_window"), 1050000);
 }
+
+ASYNC_TEST("codex catalog: family-latest filters exact approval before numeric order and excludes hidden candidates") {
+  CatalogFixture fixture;
+  const double now = rt::dateNow();
+  const json::array models{
+    json::object{{"slug", "gpt-6.9-astra"}, {"context_window", 900'000}, {"max_context_window", 900'000}, {"default_reasoning_level", "high"}, {"supported_reasoning_levels", json::array{"low", "high"}}},
+    json::object{{"slug", "gpt-6.10-astra"}, {"context_window", 1'000'000}, {"max_context_window", 1'000'000}, {"default_reasoning_level", "high"}, {"supported_reasoning_levels", json::array{"low", "high", "max"}}},
+    json::object{{"slug", "gpt-6.11-astra"}, {"visibility", "hide"}, {"supported_in_api", true}, {"context_window", 1}, {"max_context_window", 1}},
+    json::object{{"slug", "gpt-6.10-sol"}, {"context_window", 1'050'000}, {"max_context_window", 1'050'000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high"}}},
+    json::object{{"slug", "gpt-6.11-sol"}, {"context_window", 1'100'000}, {"max_context_window", 1'100'000}, {"default_reasoning_level", "medium"}, {"supported_reasoning_levels", json::array{"low", "medium", "high", "max"}}},
+  };
+  const std::string body = rt::jsonStringify(json::object{{"models", models}});
+  rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { return catalogResponse(body); }));
+  fixture.kv->put(uos::provider::selection::PROVIDER_SELECTION_KV_KEY,
+                  json::object{{"provider_ids", json::array{"ubiquity", "codex"}}, {"updated_at_ms", now}});
+  uos::provider::selection::resetProviderSelectionCacheForTest();
+  const auto putWhitelist = [&](json::array ids) {
+    fixture.kv->put(uos::models::codex_models_whitelist::CODEX_MODELS_WHITELIST_KV_KEY,
+                    json::object{{"model_ids", std::move(ids)}, {"updated_at_ms", rt::dateNow()}});
+  };
+  const auto findId = [](const json::value& payload, std::string_view id) -> const json::object* {
+    const auto* rows = rt::getArray(payload, "data");
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) if (rt::getString(row, "id") == id) return row.if_object();
+    return nullptr;
+  };
+  putWhitelist({"ubiquity/astra-latest", "ubiquity/sol-latest", "gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.10-sol"});
+
+  // Raw exact-version catalog: the hidden newer astra and unapproved newer sol do not compete.
+  AWAIT(exactResponse, catalog("0.200.0"));
+  EXPECT_EQ(exactResponse.status(), 200);
+  AWAIT(exactPayload, exactResponse.json());
+  const auto* exactAstra = findModel(exactPayload, "ubiquity/astra-latest");
+  const auto* exactSol = findModel(exactPayload, "ubiquity/sol-latest");
+  const auto* exactHidden = findModel(exactPayload, "gpt-6.11-astra");
+  ASSERT(exactAstra); ASSERT(exactSol); ASSERT(exactHidden);
+  EXPECT_EQ(rt::getNumber(*exactAstra, "context_window"), std::optional<double>(1'000'000));
+  EXPECT_EQ(rt::getNumber(*exactSol, "context_window"), std::optional<double>(1'050'000));
+  EXPECT_EQ(rt::getNumber(*exactHidden, "context_window"), std::optional<double>(1));
+
+  // /v1/models: aliases use visible approved exact rows; direct exact hidden row stays published.
+  AWAIT(listResponse, uos::models::catalog::handleModels());
+  AWAIT(listBody, listResponse.json());
+  const auto* listAstra = findId(listBody, "ubiquity/astra-latest");
+  const auto* listSol = findId(listBody, "ubiquity/sol-latest");
+  const auto* listHidden = findId(listBody, "gpt-6.11-astra");
+  ASSERT(listAstra); ASSERT(listSol); ASSERT(listHidden);
+  EXPECT_EQ(rt::getString(*listAstra, "id"), std::optional<std::string_view>("ubiquity/astra-latest"));
+  EXPECT_EQ(rt::getString(*listSol, "id"), std::optional<std::string_view>("ubiquity/sol-latest"));
+
+  // Capabilities: aliases inherit the exact approved row, never the hidden or unapproved newer one.
+  AWAIT(capResponse, uos::models::catalog::handleModelCapabilities());
+  AWAIT(capBody, capResponse.json());
+  const auto* capAstra = findId(capBody, "ubiquity/astra-latest");
+  const auto* capSol = findId(capBody, "ubiquity/sol-latest");
+  ASSERT(capAstra); ASSERT(capSol);
+  EXPECT_EQ(rt::getNumber(*capAstra, "context_window_tokens"), std::optional<double>(1'000'000));
+  EXPECT_EQ(rt::getNumber(*capSol, "context_window_tokens"), std::optional<double>(1'050'000));
+
+  // Public catalog: same resolver result and exact-path visibility.
+  AWAIT(publicResponse, uos::models::catalog::handlePublicModelCatalog());
+  AWAIT(publicBody, publicResponse.json());
+  const auto* publicAstra = findId(publicBody, "ubiquity/astra-latest");
+  const auto* publicSol = findId(publicBody, "ubiquity/sol-latest");
+  const auto* publicHidden = findId(publicBody, "gpt-6.11-astra");
+  ASSERT(publicAstra); ASSERT(publicSol); ASSERT(publicHidden);
+  EXPECT_EQ(rt::getNumber(*publicAstra, "context_window_tokens"), std::optional<double>(1'000'000));
+  EXPECT_EQ(rt::getNumber(*publicSol, "context_window_tokens"), std::optional<double>(1'050'000));
+  EXPECT_EQ(rt::getNumber(*publicHidden, "context_window_tokens"), std::optional<double>(1));
+
+  // A concrete exact target is required: alias-only whitelists expose nothing.
+  putWhitelist({"ubiquity/astra-latest", "ubiquity/sol-latest"});
+  AWAIT(aliasOnlyResponse, uos::models::catalog::handleModels());
+  AWAIT(aliasOnlyBody, aliasOnlyResponse.json());
+  EXPECT(!findId(aliasOnlyBody, "ubiquity/astra-latest"));
+  EXPECT(!findId(aliasOnlyBody, "ubiquity/sol-latest"));
+}

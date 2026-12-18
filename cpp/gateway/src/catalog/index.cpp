@@ -79,10 +79,11 @@ namespace {
     for (const auto& definition : ::uos::models::family_latest::ALIASES) {
       if (!selection::isProviderEnabled(definition.provider, selected)) continue;
       const auto& ids = definition.provider == "codex" ? codexIds : claudeIds;
-      const auto target = ::uos::models::family_latest::latestStable(definition.family, ids);
+      const auto target = ::uos::models::family_latest::latestStableApproved(definition.family, ids, wl);
       if (!target || !::uos::models::family_latest::isAliasCatalogVisible(wl, definition.id, *target) || contains(definition.id)) continue;
       const auto exact = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
-        return row.is_object() && ::uos::models::family_latest::modelIdFromRecord(row.as_object()) == *target;
+        return row.is_object() && !::uos::models::family_latest::isHiddenCodexRecord(row.as_object()) &&
+               ::uos::models::family_latest::modelIdFromRecord(row.as_object()) == *target;
       });
       if (exact == rows.end() || !exact->is_object()) continue;
       rows.push_back(::uos::models::family_latest::cloneRecordWithModelId(exact->as_object(), definition.id));
@@ -162,8 +163,7 @@ namespace {
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
     rows = models::withVeniceModels(std::move(rows), discovered);
     std::vector<std::string> codexFamilyIds;
-    if (codex) if (const auto* parsedModels = rt::getArray(catalog->parsed, "models"))
-      for (const auto& row : *parsedModels) if (row.is_object()) { auto id = ::uos::models::family_latest::modelIdFromRecord(row.as_object()); if (!id.empty()) codexFamilyIds.push_back(std::move(id)); }
+    if (codex) codexFamilyIds = ::uos::models::family_latest::snapshotModelIds(catalog->parsed);
     std::vector<std::string> claudeFamilyIds;
     if (claude) for (const auto& model : claude->models) claudeFamilyIds.push_back(model.id);
     appendFamilyLatestCodexRows(rows, selected, wl, codexFamilyIds, claudeFamilyIds);

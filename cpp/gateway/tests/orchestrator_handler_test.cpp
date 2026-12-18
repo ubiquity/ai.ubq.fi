@@ -89,6 +89,17 @@ namespace {
     return rt::Response(body, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
   }
 
+  rt::Response claudeLimited(bool durable) {
+    rt::Headers headers{{"retry-after", "120"}};
+    if (durable) {
+      const auto reset = static_cast<long long>(rt::dateNow() / 1000.0) + 120;
+      headers.set("anthropic-ratelimit-unified-5h-status", "limited");
+      headers.set("anthropic-ratelimit-unified-5h-utilization", "1");
+      headers.set("anthropic-ratelimit-unified-5h-reset", std::to_string(reset));
+    }
+    return rt::Response::json(json::object{{"error", json::object{{"type", "rate_limit_error"}, {"message", "Claude fixture quota limited"}}}}, {.status = 429, .headers = std::move(headers)});
+  }
+
   rt::Response failedAfterCommitSse() {
     std::string body;
     body += event("response.created", json::object{{"response", json::object{{"id", "resp_partial"}, {"created_at", 0}}}});
@@ -1740,5 +1751,86 @@ ASYNC_TEST("orchestrator handler: dynamic resolution keeps pins, update fallback
     EXPECT(text.find("selects no eligible") != std::string::npos);
     EXPECT_EQ(dispatched.size(), beforeDenied);
   }
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: dynamic candidates keep an eligible old pin and select approved older versions") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.10-sol"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra", "gpt-6.10-sol"});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto firstContext = paid_context("orchestrator-family-pin-first");
+  auto first = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin", "high"), &firstContext);
+  EXPECT_EQ(first.status(), 200);
+  EXPECT_EQ(first.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-astra"));
+  co_await first.text();
+
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.10-sol", "gpt-6.11-sol"});
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.10-sol", "gpt-6.11-sol"});
+  uos::runtime_config::resetRuntimeConfigCacheForTest();
+  availability::resetCodexAccountModelsCacheForTest();
+  selection::resetProviderSelectionCacheForTest();
+  uos::codex::auth::resetCodexAuthCacheForTest();
+
+  auto secondContext = paid_context("orchestrator-family-pin-second");
+  auto second = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin", "high"), &secondContext);
+  EXPECT_EQ(second.status(), 200);
+  EXPECT_EQ(second.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-astra"));
+  const auto secondTelemetry = uos::openai_telemetry::getResponseTelemetry(second);
+  ASSERT(secondTelemetry && secondTelemetry->orchestratorDecision);
+  EXPECT(secondTelemetry->orchestratorDecision->pinState != "not_in_plan");
+  EXPECT_EQ(secondTelemetry->orchestratorDecision->servedModel, std::optional<std::string>("gpt-6.10-astra"));
+  co_await second.text();
+
+  auto freshContext = paid_context("orchestrator-family-pin-fresh");
+  auto fresh = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin-fresh", "high"), &freshContext);
+  EXPECT_EQ(fresh.status(), 200);
+  EXPECT_EQ(fresh.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
+  co_await fresh.text();
+
+  // Newer unapproved version must not knock out the approved older one.
+  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra"});
+  auto olderContext = paid_context("orchestrator-family-pin-older");
+  auto older = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin-older", "high"), &olderContext);
+  EXPECT_EQ(older.status(), 200);
+  EXPECT_EQ(older.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-astra"));
+  co_await older.text();
+
+  // A stale pin cannot bypass exact approval; with no approved concrete target, deny before dispatch.
+  co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.9-astra"});
+  const auto beforeDenied = upstream.models.size();
+  auto deniedContext = paid_context("orchestrator-family-pin-denied");
+  auto denied = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin", "high"), &deniedContext);
+  EXPECT_EQ(denied.status(), 503);
+  EXPECT_EQ(upstream.models.size(), beforeDenied);
+  co_await denied.text();
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: direct Claude family-latest alias failure never uses paid fallback") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)}, false, true);
+  co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", "claude-opus-5-10"});
+  std::vector<std::string> claudeModels;
+  FakeUpstream upstream([](const std::string&, const json::object&) { return rt::Response("must not fetch", {.status = 500}); });
+  upstream.claude_models = {"claude-opus-5-10", "claude-opus-5-11"};
+  upstream.claude_handler = [&claudeModels](const json::object& body) {
+    claudeModels.push_back(std::string(rt::getString(body, "model").value_or("")));
+    return claudeLimited(true);
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const json::object requestBody{{"model", "ubiquity/opus-latest"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                                 {"prompt_cache_key", "claude-alias-paid-off"}, {"reasoning", json::object{{"effort", "high"}}}};
+  const rt::Request req("https://ai.ubq.fi/v1/responses",
+                        {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(requestBody)});
+  auto context = paid_context("claude-alias-paid-off");
+  auto response = co_await uos::responses_handler::handleResponses(req, &context);
+  EXPECT_EQ(response.status(), 429);
+  EXPECT_EQ(claudeModels, (std::vector<std::string>{"claude-opus-5-10"}));
+  EXPECT(upstream.paid.empty());
+  const auto body = co_await response.text();
+  EXPECT(body.find("Claude fixture quota limited") != std::string::npos);
   co_await rt::sleep(1);
 }

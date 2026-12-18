@@ -29,6 +29,7 @@
 #include "uos/utils.hpp"
 #include "uos/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/clock.hpp"
 #include "uos/rt/limits.hpp"
 #include "uos/rt/string.hpp"
 
@@ -320,8 +321,12 @@ namespace {
     rt::Promise<Step<Envelope>> envelopePending(parseChatCompletionsEnvelope(req)); auto envelopeResult = co_await envelopePending.wait(); if (const auto* error = std::get_if<NotOk>(&envelopeResult)) co_return error->response; auto& envelope = std::get<Envelope>(envelopeResult);
     auto modelTask = resolveChatCompletionsModel(envelope.rawRecord, context); rt::Promise<Step<Model>> modelPending(std::move(modelTask)); const auto modelResult = co_await modelPending.wait(); if (const auto* error = std::get_if<NotOk>(&modelResult)) co_return error->response; auto model = std::get<Model>(modelResult);
     const bool familyAlias = models::family_latest::isAlias(model.model);
+    std::optional<models::family_latest::AliasDefinition> aliasDefinition;
+    std::string aliasConversationKey;
     if (familyAlias) {
-      auto resolveTask = models::family_latest::resolveAlias(model.model); auto resolved = co_await std::move(resolveTask);
+      aliasDefinition = models::family_latest::aliasDefinition(model.model);
+      aliasConversationKey = synthetic::orchestrator::conversationKey(req, envelope.rawRecord);
+      auto resolveTask = models::family_latest::resolveAlias(model.model, aliasConversationKey); auto resolved = co_await std::move(resolveTask);
       if (!resolved) co_return familyAliasUnavailable(model.modelRaw);
       model.model = resolved->model; model.modelRaw = resolved->model; envelope.rawRecord["model"] = resolved->model;
       if (!usageContext) usageContext.emplace();
@@ -356,7 +361,12 @@ namespace {
     tel::recordFirstSemanticCommitment(context); std::optional<rt::Response> response;
     if (options.stream) response = completions::streamChatCompletions(dispatched.preflight, model.model, options.includeUsage, context, dispatched.provider, dispatched.lifecycle, dispatched.signal, downstream, dispatched.resolveCodexProbe);
     else { auto task = completions::completeChatCompletions(dispatched.preflight, model.model, context, dispatched.provider, dispatched.lifecycle, dispatched.signal, downstream, dispatched.combinedWarnings, dispatched.resolveCodexProbe); rt::Promise<rt::Response> completed(std::move(task)); response = co_await completed.wait(); }
-    co_return policy::withUosWarning(*response, dispatched.combinedWarnings);
+    auto result = policy::withUosWarning(*response, dispatched.combinedWarnings);
+    if (familyAlias && result.ok() && aliasDefinition && !aliasConversationKey.empty()) {
+      synthetic::orchestrator::recordConversationPin(
+          models::family_latest::conversationPinKey(aliasDefinition->id, aliasConversationKey), model.model, rt::dateNow());
+    }
+    co_return result;
   }
 }
 rt::Task<rt::Response> handleChatCompletionsInternal(rt::Request req, const tel::UsageContext* context) { return handleInternal(req, context ? std::optional(*context) : std::nullopt); }

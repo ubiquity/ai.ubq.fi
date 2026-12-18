@@ -4,6 +4,7 @@
 // sandbox supplied by tools/macos-build.sh or the portable test driver.
 #include "tests/helpers/loopback_http.hpp"
 #include "tests/helpers/responses_conformance_client.hpp"
+#include "uos/api_key_policy.hpp"
 #include "uos/codex/account_routing.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
@@ -13,6 +14,9 @@
 #include "uos/models/codex_models_whitelist.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/capacity_events.hpp"
+#include "uos/provider/claude_code_accounts.hpp"
+#include "uos/provider/claude_code_credentials.hpp"
+#include "uos/provider/claude_code_models.hpp"
 #include "uos/provider/health.hpp"
 #include "uos/provider/metered.hpp"
 #include "uos/provider/selection.hpp"
@@ -21,6 +25,7 @@
 #include "uos/runtime_config.hpp"
 #include "uos/runtime/http.hpp"
 #include "uos/synthetic/orchestrator.hpp"
+#include "uos/utils.hpp"
 
 #include "uos/rt/clock.hpp"
 #include "uos/rt/console.hpp"
@@ -57,6 +62,11 @@ namespace {
   constexpr std::string_view SOL = "gpt-6.2-sol";
   constexpr std::string_view LUNA = "gpt-6-luna";
   constexpr std::string_view PROMPT_SENTINEL = "ORCHESTRATOR_WHITELIST_PROMPT_SENTINEL";
+  constexpr std::string_view API_KEY_ID = "orchestrator-whitelist-key";
+  constexpr std::string_view CLAUDE_OPUS_OLD = "claude-opus-5-10";
+  constexpr std::string_view CLAUDE_OPUS_NEW = "claude-opus-5-11";
+  constexpr std::string_view CLAUDE_FABLE_OLD = "claude-fable-5-2";
+  constexpr std::string_view CLAUDE_FABLE_NEW = "claude-fable-5-3";
 
   std::string event(std::string_view type, json::object body) {
     body["type"] = std::string(type);
@@ -91,11 +101,18 @@ namespace {
     std::string body;
   };
 
+  json::object modelRecord(std::string_view slug, double contextWindow = 1'000'000) {
+    return json::object{{"slug", std::string(slug)}, {"display_name", std::string(slug)}, {"context_window", contextWindow},
+                        {"max_context_window", contextWindow}, {"auto_compact_token_limit", contextWindow * 0.9},
+                        {"default_reasoning_level", "medium"},
+                        {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max"}}};
+  }
+
   struct Fixture {
     rt::env::ScopedOverride environment{{
       {"HOME", "/nonexistent/orchestrator-whitelist"}, {"CODEX_HOME", std::nullopt}, {"CODEX_AUTH_JSON_B64", std::nullopt},
       {"CLAUDE_API_KEY", std::nullopt}, {"CLAUDE_CODE_OAUTH_TOKEN", std::nullopt}, {"CLAUDE_CODE_WORKSPACE_ID", std::nullopt},
-      {"CLAUDE_CODE_ALLOWED_KEY_IDS", std::nullopt}, {"METERED_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", std::nullopt},
+      {"CLAUDE_CODE_ALLOWED_KEY_IDS", std::string(API_KEY_ID)}, {"METERED_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", std::nullopt},
       {"OPENLUX_API_KEY", std::nullopt}, {"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", std::nullopt}}};
     loopback::ScopedLoopbackFetch network;
     rt::console::Capture logs{{rt::console::Method::info, rt::console::Method::warn}};
@@ -107,9 +124,16 @@ namespace {
     std::vector<std::string> upstreamModels;
     std::vector<std::string> upstreamPaths;
     std::vector<std::string> rankingPaths;
+    std::vector<std::string> failModels;
+    std::vector<std::string> claudeCatalog;
+    std::vector<std::string> claudeDispatch;
+    std::vector<std::string> paidRoutes;
     std::string token = "orchestrator-whitelist-test";
+    std::string apiToken = "u_" + std::string(64, 'c');
     std::string gatewayOrigin;
     bool failAstra = false;
+    bool failClaude = false;
+    bool durableClaudeLimit = false;
     std::string expectedInput;
 
     Fixture() {
@@ -141,6 +165,9 @@ namespace {
       uos::provider::health::resetProviderHealthThrottleForTest();
       uos::provider::metered::resetMeteredModelsCacheForTest();
       uos::provider::surplus::resetSurplusModelsCacheForTest();
+      uos::provider::claude_code_models::resetClaudeCodeModelsCacheForTest();
+      uos::provider::claude_code_credentials::resetClaudeCodeCredentialCacheForTest();
+      uos::api_key_policy::resetApiKeyPolicyCacheForTest();
     }
 
     template <class T> rt::Task<void> put(const rt::KvKey& key, T&& value) {
@@ -160,23 +187,19 @@ namespace {
                    json::object{{"model_ids", std::move(modelIds)}, {"updated_at_ms", rt::dateNow()}});
     }
 
-    rt::Task<void> seed(const std::vector<std::string>& catalogModels, const std::optional<std::vector<std::string>>& allowed) {
+    rt::Task<void> seedModels(const json::array& models, const std::vector<std::string>& catalogModels,
+                              const std::optional<std::vector<std::string>>& allowed, bool includeSurplus = false) {
       const double now = rt::dateNow();
+      json::array providerIds{"ubiquity", "codex"};
+      if (includeSurplus) providerIds.emplace_back("surplus");
       co_await put(selection::PROVIDER_SELECTION_KV_KEY,
-                   json::object{{"provider_ids", json::array{"ubiquity", "codex"}}, {"updated_at_ms", now}});
+                   json::object{{"provider_ids", std::move(providerIds)}, {"updated_at_ms", now}});
       co_await put(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY,
                    json::object{{"accounts", json::array{json::object{{"access_token", "access-orchestrator-whitelist"},
                                                                    {"refresh_token", "refresh-orchestrator-whitelist"},
                                                                    {"account_id", "orchestrator-whitelist-account"},
                                                                    {"updated_at_ms", now}}}},
                                 {"updated_at_ms", now}});
-      json::array models;
-      for (const auto& slug : catalogModels) {
-        models.push_back(json::object{{"slug", slug}, {"display_name", slug}, {"context_window", 1'000'000},
-                                      {"max_context_window", 1'000'000}, {"auto_compact_token_limit", 900'000},
-                                      {"default_reasoning_level", "medium"},
-                                      {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max"}}});
-      }
       const json::object snapshot{{"source", "orchestrator-whitelist-fixture"}, {"client_version", "0.177.4"}, {"updated_at_ms", now}, {"models", models}};
       co_await put(uos::codex::auth::CODEX_MODELS_KV_KEY, snapshot);
       const auto runtime = uos::runtime_config::buildRuntimeConfig(snapshot);
@@ -195,6 +218,76 @@ namespace {
                      json::object{{"slug", "gpt-6-3-astra"}, {"score", 100.0}},
                      json::object{{"slug", "gpt-6-2-sol"}, {"score", 10.0}}}}});
       co_await setWhitelist(allowed);
+      selection::resetProviderSelectionCacheForTest();
+      uos::codex::auth::resetCodexAuthCacheForTest();
+      uos::runtime_config::resetRuntimeConfigCacheForTest();
+      availability::resetCodexAccountModelsCacheForTest();
+    }
+
+    rt::Task<void> seed(const std::vector<std::string>& catalogModels, const std::optional<std::vector<std::string>>& allowed) {
+      json::array models;
+      for (const auto& slug : catalogModels) models.push_back(modelRecord(slug));
+      co_await seedModels(models, catalogModels, allowed);
+    }
+
+    rt::Task<void> seedApiKey(bool paidFallbackEnabled = false, const std::vector<std::string>& paidModels = {}) {
+      const double now = rt::dateNow();
+      const auto hash = co_await uos::utils::sha256Base64Url(apiToken);
+      json::object common{{"id", std::string(API_KEY_ID)}, {"expires_at_ms", -1}, {"revoked_at_ms", nullptr},
+                          {"usage_limit_requests", -1}, {"usage_requests", 0}, {"usage_reset_at_ms", now + 3'600'000},
+                          {"window_ms", 3'600'000}, {"usage_quota_version", 3},
+                          {"paid_fallback_enabled", paidFallbackEnabled},
+                          {"paid_fallback_limit_microcredits", paidFallbackEnabled ? -1.0 : 0.0},
+                          {"paid_fallback_spent_microcredits", 0.0}, {"paid_fallback_reserved_microcredits", 0.0},
+                          {"paid_fallback_reservation_request_id", nullptr}};
+      json::object key = common;
+      key["name"] = "Orchestrator whitelist key";
+      key["prefix"] = apiToken.substr(0, 10);
+      key["hash"] = hash;
+      key["created_at_ms"] = now;
+      json::array modelIds;
+      for (const auto& model : paidModels) modelIds.emplace_back(model);
+      key["paid_fallback_model_ids"] = std::move(modelIds);
+      key["paid_fallback_quota_per_credit"] = 500'000.0;
+      json::object exposure;
+      for (const auto& model : paidModels) exposure[model] = rt::makeNumber(250'000.0);
+      key["paid_fallback_max_exposure_microcredits"] = std::move(exposure);
+      key["paid_fallback_pricing_checked_at_ms"] = now;
+      co_await put(rt::KvKey{"ubq_ai", "api_keys", "id", std::string(API_KEY_ID)}, key);
+      co_await put(rt::KvKey{"ubq_ai", "api_keys", "hash", hash}, common);
+      uos::api_key_policy::resetApiKeyPolicyCacheForTest();
+    }
+
+    rt::Task<void> seedClaude(const std::vector<std::string>& models, const std::optional<std::vector<std::string>>& allowed,
+                              bool includeSurplus = false) {
+      const double now = rt::dateNow();
+      json::array providerIds{"ubiquity", "claude_code"};
+      if (includeSurplus) providerIds.emplace_back("surplus");
+      co_await put(selection::PROVIDER_SELECTION_KV_KEY,
+                   json::object{{"provider_ids", std::move(providerIds)}, {"updated_at_ms", now}});
+      const std::string accountId = "11111111-1111-4111-8111-111111111111";
+      co_await put(uos::provider::claude_code_accounts::CLAUDE_CODE_ACCOUNTS_KEY,
+                   json::object{{"v", 1},
+                                {"accounts", json::array{json::object{
+                                  {"account_id", accountId},
+                                  {"account_cohort_id", "22222222-2222-4222-8222-222222222222"},
+                                  {"credential_fingerprint", std::string(64, 'b')},
+                                  {"evidence_generation", "33333333-3333-4333-8333-333333333333"},
+                                  {"credential", json::object{{"kind", "oauth"}, {"secret", "claude-orchestrator-token"},
+                                                              {"hint", "test"}, {"label", "test"}, {"source", "kv"},
+                                                              {"updated_at_ms", now}}},
+                                  {"workspace", json::object{{"id", "wrkspc_orchestrator"}, {"name", nullptr}, {"source", "kv"},
+                                                              {"discovered_at_ms", now}, {"verified_at_ms", now}, {"last_error", nullptr}}},
+                                }}},
+                                {"active_account_id", accountId},
+                                {"active_reason", "test"},
+                                {"updated_at_ms", now},
+                                {"active_generation", 1}});
+      claudeCatalog = models;
+      co_await setWhitelist(allowed);
+      uos::provider::claude_code_models::resetClaudeCodeModelsCacheForTest();
+      uos::provider::claude_code_credentials::resetClaudeCodeCredentialCacheForTest();
+      selection::resetProviderSelectionCacheForTest();
     }
 
     rt::Task<void> start() {
@@ -215,6 +308,50 @@ namespace {
             {"pagination", json::object{{"has_more", false}, {"total_pages", 1}}}
           });
         }
+        if (path == "/anthropic/models") {
+          json::array rows;
+          for (const auto& id : claudeCatalog) {
+            rows.push_back(json::object{
+              {"id", id}, {"display_name", id}, {"created_at", "2026-01-01T00:00:00Z"},
+              {"max_input_tokens", 1'000'000}, {"max_tokens", 8'192},
+              {"capabilities", json::object{
+                {"effort", json::object{{"supported", true},
+                  {"low", json::object{{"supported", true}}},
+                  {"medium", json::object{{"supported", true}}},
+                  {"high", json::object{{"supported", true}}},
+                  {"xhigh", json::object{{"supported", true}}},
+                  {"max", json::object{{"supported", true}}}}},
+                {"thinking", json::object{{"types", json::object{{"adaptive", json::object{{"supported", true}}}}}}}}}
+            });
+          }
+          co_return rt::Response::json(json::object{{"data", std::move(rows)}, {"has_more", false}});
+        }
+        if (path == "/anthropic/messages") {
+          auto reading = request.json();
+          const auto body = co_await std::move(reading);
+          const std::string model = std::string(rt::getString(body, "model").value_or(""));
+          claudeDispatch.push_back(model);
+          if (failClaude) {
+            rt::Headers headers{{"content-type", "application/json"}, {"retry-after", "120"}};
+            if (durableClaudeLimit) {
+              const auto reset = static_cast<long long>(rt::dateNow() / 1000.0) + 120;
+              headers.set("anthropic-ratelimit-unified-5h-status", "limited");
+              headers.set("anthropic-ratelimit-unified-5h-utilization", "1");
+              headers.set("anthropic-ratelimit-unified-5h-reset", std::to_string(reset));
+            }
+            co_return rt::Response(R"({"error":{"message":"Claude fixture quota limited","type":"rate_limit_error"}})",
+                                   {.status = 429, .headers = std::move(headers)});
+          }
+          const std::string text = "CLAUDE_SERVED_" + model;
+          std::string output;
+          output += "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"" + model + "\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n";
+          output += "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n";
+          output += "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"" + text + "\"}}\n\n";
+          output += "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n";
+          output += "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":2}}\n\n";
+          output += "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n";
+          co_return rt::Response(output, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+        }
         if (path != "/codex/responses") co_return rt::Response("not found", {.status = 404});
         auto reading = request.json();
         const auto body = co_await std::move(reading);
@@ -223,17 +360,28 @@ namespace {
           co_return rt::Response("missing long input", {.status = 400});
         upstreamModels.push_back(model);
         if (model == CURRENT_ASTRA && failAstra) co_return rateLimited();
+        if (std::find(failModels.begin(), failModels.end(), model) != failModels.end()) co_return rateLimited();
         co_return servedSse(model);
       });
       const auto providerAddress = co_await provider->ready.wait();
       const std::string providerOrigin = "http://127.0.0.1:" + rt::numberToString(providerAddress.port);
-      fetch = std::make_unique<rt::GlobalFetchOverride>(rt::Fetch([providerOrigin](rt::RequestInfo input, rt::RequestInit init) -> rt::Task<rt::Response> {
+      fetch = std::make_unique<rt::GlobalFetchOverride>(rt::Fetch([this, providerOrigin](rt::RequestInfo input, rt::RequestInit init) -> rt::Task<rt::Response> {
         std::string url;
         if (const auto* text = std::get_if<std::string>(&input)) url = *text;
         else if (const auto* value = std::get_if<rt::URL>(&input)) url = value->href();
         else url = std::get<rt::Request>(input).url();
         if (rt::startsWith(url, orchestrator::RANKING_API)) {
           url = providerOrigin + "/artificial-analysis" + rt::URL(url).search();
+        } else if (rt::startsWith(url, "https://api.anthropic.com/v1/models")) {
+          url = providerOrigin + "/anthropic/models" + rt::URL(url).search();
+        } else if (url == "https://api.anthropic.com/v1/messages") {
+          url = providerOrigin + "/anthropic/messages";
+        } else if (rt::startsWith(url, "https://api.anthropic.com/")) {
+          co_return rt::Response("not found", {.status = 404});
+        } else if (rt::startsWith(url, "https://api.surplusintelligence.ai") || rt::startsWith(url, "https://api.openlux.ai")) {
+          paidRoutes.push_back(url);
+          if (url.find("/models") != std::string::npos) co_return rt::Response::json(json::object{{"data", json::array{}}});
+          co_return rt::Response::json(json::object{{"error", json::object{{"message", "paid route must not be selected"}}}}, rt::ResponseInit{.status = 500});
         } else if (rt::startsWith(url, uos::config::config.codexBaseUrl + "/models")) {
           const json::object astra{{"slug", std::string(CURRENT_ASTRA)}, {"display_name", "Astra"}, {"context_window", 1'050'000},
                                    {"max_context_window", 1'050'000}, {"supported_reasoning_levels", json::array{"high"}}};
@@ -253,12 +401,13 @@ namespace {
       gatewayOrigin = "http://127.0.0.1:" + rt::numberToString(gatewayAddress.port);
     }
 
-    rt::Task<GatewayReply> callModel(std::string promptKey, std::string model) {
+    rt::Task<GatewayReply> callModel(std::string promptKey, std::string model, std::optional<std::string> bearer = std::nullopt) {
       const json::object payload{{"model", std::move(model)}, {"input", expectedInput.empty() ? std::string(PROMPT_SENTINEL) : expectedInput}, {"stream", true},
                                  {"prompt_cache_key", std::move(promptKey)}, {"reasoning", json::object{{"effort", "high"}}}};
+      const std::string auth = bearer ? *bearer : token;
       rt::RequestInit init;
       init.method = "POST";
-      init.headers = rt::Headers{{"authorization", "Bearer " + token}, {"content-type", "application/json"}};
+      init.headers = rt::Headers{{"authorization", "Bearer " + auth}, {"content-type", "application/json"}};
       init.body = rt::jsonStringify(payload);
       auto fetching = rt::fetch(gatewayOrigin + "/v1/responses", std::move(init));
       auto response = co_await std::move(fetching);
@@ -271,13 +420,14 @@ namespace {
       co_return GatewayReply{status, served, attempts, upstream, text};
     }
 
-    rt::Task<GatewayReply> callChatModel(std::string promptKey, std::string model) {
+    rt::Task<GatewayReply> callChatModel(std::string promptKey, std::string model, std::optional<std::string> bearer = std::nullopt) {
       const json::object payload{{"model", std::move(model)},
                                  {"messages", json::array{json::object{{"role", "user"}, {"content", std::string(PROMPT_SENTINEL)}}}},
                                  {"stream", false}, {"prompt_cache_key", std::move(promptKey)}, {"reasoning_effort", "high"}};
+      const std::string auth = bearer ? *bearer : token;
       rt::RequestInit init;
       init.method = "POST";
-      init.headers = rt::Headers{{"authorization", "Bearer " + token}, {"content-type", "application/json"}};
+      init.headers = rt::Headers{{"authorization", "Bearer " + auth}, {"content-type", "application/json"}};
       init.body = rt::jsonStringify(payload);
       auto fetching = rt::fetch(gatewayOrigin + "/v1/chat/completions", std::move(init));
       auto response = co_await std::move(fetching);
@@ -288,6 +438,20 @@ namespace {
       auto reading = response.text();
       const auto text = co_await std::move(reading);
       co_return GatewayReply{status, served, attempts, upstream, text};
+    }
+
+    rt::Task<GatewayReply> callModelsList(std::optional<std::string> bearer = std::nullopt) {
+      const std::string auth = bearer ? *bearer : token;
+      rt::RequestInit init;
+      init.method = "GET";
+      init.headers = rt::Headers{{"authorization", "Bearer " + auth}};
+      auto fetching = rt::fetch(gatewayOrigin + "/v1/models", std::move(init));
+      auto response = co_await std::move(fetching);
+      const int status = response.status();
+      const std::string upstream = response.headers().get("x-uos-upstream").value_or("");
+      auto reading = response.text();
+      const auto text = co_await std::move(reading);
+      co_return GatewayReply{status, "", "", upstream, text};
     }
 
     rt::Task<GatewayReply> call(std::string promptKey) { co_return co_await callModel(std::move(promptKey), std::string(orchestrator::MODEL_ID)); }
@@ -368,6 +532,21 @@ ASYNC_TEST("orchestrator whitelist: removed candidates fail closed without an up
     EXPECT(fixture.rankingPaths.empty());
     EXPECT(fixture.upstreamPaths.empty());
     EXPECT(fixture.upstreamModels.empty());
+    co_await rt::sleep(1);
+  });
+}
+
+ASYNC_TEST("orchestrator whitelist: exact whitelist selects an approved older family version before numeric newest") {
+  co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
+    co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.10-sol"},
+                          std::vector<std::string>{"gpt-6.10-astra", "gemini-4-neon"});
+    co_await fixture.start();
+    const auto reply = co_await fixture.call("whitelist-older-approved");
+    EXPECT_EQ(reply.status, 200);
+    EXPECT_EQ(reply.served, std::string("gpt-6.10-astra"));
+    EXPECT_EQ(reply.attempts, std::string("gpt-6.10-astra") + ":served");
+    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{"gpt-6.10-astra"}));
+    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string("gpt-6.11-astra")) == fixture.upstreamModels.end());
     co_await rt::sleep(1);
   });
 }
@@ -601,51 +780,206 @@ ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the mil
   });
 }
 
-ASYNC_TEST("orchestrator whitelist: loopback family-latest catalog updates, Responses and Chat dispatch, and exact denial") {
+ASYNC_TEST("orchestrator whitelist: loopback family-latest pins, upgrades, hidden exclusion and exact approval") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({"gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.10-sol", "gpt-6-luna"},
-                          std::vector<std::string>{"ubiquity/astra-latest", "ubiquity/sol-latest", "gpt-6.10-astra", "gpt-6.10-sol"});
+    json::array initialModels{modelRecord("gpt-6.9-astra", 900'000), modelRecord("gpt-6.10-astra", 1'000'000),
+                              modelRecord("gpt-6.10-sol", 1'050'000)};
+    json::object hidden = modelRecord("gpt-6.11-astra", 123);
+    hidden["visibility"] = "hide";
+    hidden["supported_in_api"] = true;
+    initialModels.push_back(hidden);
+    co_await fixture.seedModels(initialModels, {"gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.10-sol", "gpt-6.11-astra"},
+                                std::vector<std::string>{"ubiquity/astra-latest", "ubiquity/sol-latest", "gpt-6.9-astra", "gpt-6.10-astra",
+                                                         "gpt-6.10-sol", "gpt-6.11-astra"});
     co_await fixture.start();
-    {
-      rt::RequestInit init;
-      init.method = "GET";
-      init.headers = rt::Headers{{"authorization", "Bearer " + fixture.token}};
-      auto response = co_await rt::fetch(fixture.gatewayOrigin + "/v1/models", std::move(init));
-      const auto text = co_await response.text();
-      const auto payload = rt::jsonParse(text);
-      const auto* rows = rt::getArray(payload, "data");
-      ASSERT(rows);
-      const auto has = [&](std::string_view id) {
-        return std::any_of(rows->begin(), rows->end(), [&](const auto& row) { return rt::getString(row, "id") == id; });
-      };
-      EXPECT(has("ubiquity/astra-latest"));
-      EXPECT(has("ubiquity/sol-latest"));
-      EXPECT(has("gpt-6.10-astra"));
-    }
-    const auto responses = co_await fixture.callModel("family-latest-loopback", "ubiquity/astra-latest");
-    EXPECT_EQ(responses.status, 200);
-    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{"gpt-6.10-astra"}));
-    EXPECT(responses.body.find("WHITELIST_SERVED_gpt-6.10-astra") != std::string::npos);
+    const auto list = co_await fixture.callModelsList();
+    EXPECT_EQ(list.status, 200);
+    const auto listPayload = rt::jsonParse(list.body);
+    const auto* rows = rt::getArray(listPayload, "data");
+    ASSERT(rows);
+    const auto has = [&](std::string_view id) {
+      return std::any_of(rows->begin(), rows->end(), [&](const auto& row) { return rt::getString(row, "id") == id; });
+    };
+    EXPECT(has("ubiquity/astra-latest"));
+    EXPECT(has("ubiquity/sol-latest"));
+    EXPECT(has("gpt-6.11-astra"));
 
-    const auto chat = co_await fixture.callChatModel("family-latest-chat-loopback", "ubiquity/sol-latest");
-    EXPECT_EQ(chat.status, 200);
-    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-sol"));
-    EXPECT(chat.body.find("WHITELIST_SERVED_gpt-6.10-sol") != std::string::npos);
-
-    co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.11-sol", "gpt-6-luna"},
-                          std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.11-astra", "gpt-6.11-sol"});
-    uos::runtime_config::resetRuntimeConfigCacheForTest();
-    availability::resetCodexAccountModelsCacheForTest();
-    selection::resetProviderSelectionCacheForTest();
-    const auto updated = co_await fixture.callModel("family-latest-updated", "ubiquity/astra-latest");
-    EXPECT_EQ(updated.status, 200);
+    // The hidden newer model is excluded from alias resolution, while a direct
+    // exact request for it keeps working.
+    const auto astra = co_await fixture.callModel("codex-astra-pin", "ubiquity/astra-latest");
+    EXPECT_EQ(astra.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+    EXPECT(astra.body.find("WHITELIST_SERVED_gpt-6.10-astra") != std::string::npos);
+    const auto hiddenDirect = co_await fixture.callModel("codex-hidden-direct", "gpt-6.11-astra");
+    EXPECT_EQ(hiddenDirect.status, 200);
     EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
 
-    const auto beforeDenied = fixture.upstreamModels.size();
+    // The same conversation key keeps independent pins for each alias.
+    const auto solShared = co_await fixture.callChatModel("codex-shared", "ubiquity/sol-latest");
+    EXPECT_EQ(solShared.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-sol"));
+    const auto astraShared = co_await fixture.callModel("codex-shared", "ubiquity/astra-latest");
+    EXPECT_EQ(astraShared.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+
+    // Both versions are now listed and approved. Existing conversations keep
+    // their eligible old exact pins; fresh conversations move to the new ones.
+    co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.10-sol", "gpt-6.11-sol", "gpt-6-luna"},
+                          std::vector<std::string>{"ubiquity/astra-latest", "ubiquity/sol-latest", "gpt-6.10-astra", "gpt-6.11-astra",
+                                                   "gpt-6.10-sol", "gpt-6.11-sol"});
+    const auto pinnedAstra = co_await fixture.callModel("codex-astra-pin", "ubiquity/astra-latest");
+    EXPECT_EQ(pinnedAstra.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+    const auto pinnedSharedAstra = co_await fixture.callModel("codex-shared", "ubiquity/astra-latest");
+    EXPECT_EQ(pinnedSharedAstra.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+    const auto pinnedSharedSol = co_await fixture.callChatModel("codex-shared", "ubiquity/sol-latest");
+    EXPECT_EQ(pinnedSharedSol.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-sol"));
+    const auto freshAstra = co_await fixture.callModel("codex-fresh-astra", "ubiquity/astra-latest");
+    EXPECT_EQ(freshAstra.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
+    const auto freshSol = co_await fixture.callChatModel("codex-fresh-sol", "ubiquity/sol-latest");
+    EXPECT_EQ(freshSol.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-sol"));
+
+    // A newer unapproved version must not knock out an older approved one.
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.10-astra"});
-    const auto denied = co_await fixture.callModel("family-latest-denied", "ubiquity/astra-latest");
+    const auto olderApproved = co_await fixture.callModel("codex-older-approved", "ubiquity/astra-latest");
+    EXPECT_EQ(olderApproved.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+
+    // A stale pin cannot bypass an unapproved exact target.
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.11-astra"});
+    const auto stalePin = co_await fixture.callModel("codex-astra-pin", "ubiquity/astra-latest");
+    EXPECT_EQ(stalePin.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
+
+    // With no approved concrete target, deny before upstream dispatch.
+    const auto beforeDenied = fixture.upstreamModels.size();
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.9-astra"});
+    const auto denied = co_await fixture.callModel("codex-no-approved-target", "ubiquity/astra-latest");
     EXPECT_EQ(denied.status, 404);
     EXPECT_EQ(fixture.upstreamModels.size(), beforeDenied);
+    co_await rt::sleep(1);
+  });
+}
+
+ASYNC_TEST("orchestrator whitelist: loopback family-latest records pins only after a successful dispatch") {
+  co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
+    co_await fixture.seed({"gpt-6.10-astra"},
+                          std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.10-astra"});
+    co_await fixture.start();
+    fixture.failModels = {"gpt-6.10-astra"};
+    const auto failed = co_await fixture.callModel("codex-no-pin", "ubiquity/astra-latest");
+    EXPECT_EQ(failed.status, 429);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+    fixture.failModels.clear();
+    co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra"},
+                          std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.10-astra", "gpt-6.11-astra"});
+    const auto succeeded = co_await fixture.callModel("codex-no-pin", "ubiquity/astra-latest");
+    EXPECT_EQ(succeeded.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
+    co_await rt::sleep(1);
+  });
+}
+
+ASYNC_TEST("orchestrator whitelist: loopback Claude Opus and Fable family-latest aliases dispatch and pin exact versions") {
+  co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
+    co_await fixture.seedApiKey();
+    co_await fixture.seedClaude({std::string(CLAUDE_OPUS_OLD), std::string(CLAUDE_FABLE_OLD)},
+                                std::vector<std::string>{"ubiquity/opus-latest", "ubiquity/fable-latest",
+                                                         std::string(CLAUDE_OPUS_OLD), std::string(CLAUDE_FABLE_OLD)});
+    co_await fixture.start();
+    const auto list = co_await fixture.callModelsList(fixture.apiToken);
+    EXPECT_EQ(list.status, 200);
+    const auto listPayload = rt::jsonParse(list.body);
+    const auto* rows = rt::getArray(listPayload, "data");
+    ASSERT(rows);
+    const auto has = [&](std::string_view id) {
+      return std::any_of(rows->begin(), rows->end(), [&](const auto& row) { return rt::getString(row, "id") == id; });
+    };
+    EXPECT(has("ubiquity/opus-latest"));
+    EXPECT(has("ubiquity/fable-latest"));
+    EXPECT(has(CLAUDE_OPUS_OLD));
+    EXPECT(has(CLAUDE_FABLE_OLD));
+
+    const auto opus = co_await fixture.callModel("claude-opus-pin", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(opus.status, 200);
+    EXPECT_EQ(opus.upstream, std::string("claude_code"));
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_OLD));
+    EXPECT(opus.body.find("CLAUDE_SERVED_claude-opus-5-10") != std::string::npos);
+
+    const auto fable = co_await fixture.callChatModel("claude-fable-pin", "ubiquity/fable-latest", fixture.apiToken);
+    EXPECT_EQ(fable.status, 200);
+    EXPECT_EQ(fable.upstream, std::string("claude_code"));
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_FABLE_OLD));
+    EXPECT(fable.body.find("CLAUDE_SERVED_claude-fable-5-2") != std::string::npos);
+
+    fixture.claudeCatalog = {std::string(CLAUDE_OPUS_OLD), std::string(CLAUDE_OPUS_NEW),
+                             std::string(CLAUDE_FABLE_OLD), std::string(CLAUDE_FABLE_NEW)};
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", "ubiquity/fable-latest",
+                                                           std::string(CLAUDE_OPUS_OLD), std::string(CLAUDE_OPUS_NEW),
+                                                           std::string(CLAUDE_FABLE_OLD), std::string(CLAUDE_FABLE_NEW)});
+    uos::provider::claude_code_models::resetClaudeCodeModelsCacheForTest();
+
+    const auto opusPinned = co_await fixture.callModel("claude-opus-pin", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(opusPinned.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_OLD));
+    const auto fablePinned = co_await fixture.callChatModel("claude-fable-pin", "ubiquity/fable-latest", fixture.apiToken);
+    EXPECT_EQ(fablePinned.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_FABLE_OLD));
+    const auto opusFresh = co_await fixture.callModel("claude-opus-fresh", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(opusFresh.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_NEW));
+    const auto fableFresh = co_await fixture.callChatModel("claude-fable-fresh", "ubiquity/fable-latest", fixture.apiToken);
+    EXPECT_EQ(fableFresh.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_FABLE_NEW));
+
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", std::string(CLAUDE_OPUS_OLD)});
+    const auto older = co_await fixture.callModel("claude-opus-older-approved", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(older.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_OLD));
+
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", std::string(CLAUDE_OPUS_NEW)});
+    const auto stale = co_await fixture.callModel("claude-opus-pin", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(stale.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_NEW));
+
+    const auto beforeDenied = fixture.claudeDispatch.size();
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", "claude-opus-5-9"});
+    const auto denied = co_await fixture.callModel("claude-opus-denied", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(denied.status, 404);
+    EXPECT_EQ(fixture.claudeDispatch.size(), beforeDenied);
+    co_await rt::sleep(1);
+  });
+}
+
+ASYNC_TEST("orchestrator whitelist: loopback family-latest failures never use paid fallback") {
+  co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
+    rt::env::ScopedOverride paidEnv{{{"SURPLUS_API_KEY", "loopback-surplus-test-key"}}};
+    co_await fixture.seedApiKey(true, {"gpt-6.10-astra", std::string(CLAUDE_OPUS_OLD)});
+    co_await fixture.seedModels({modelRecord("gpt-6.10-astra")}, {"gpt-6.10-astra"},
+                                std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.10-astra"}, true);
+    fixture.failModels = {"gpt-6.10-astra"};
+    co_await fixture.start();
+    const auto codex = co_await fixture.callModel("codex-paid-disabled", "ubiquity/astra-latest", fixture.apiToken);
+    EXPECT_EQ(codex.status, 429);
+    EXPECT(fixture.paidRoutes.empty());
+    co_await fixture.stop();
+
+    fixture.failModels.clear();
+    fixture.paidRoutes.clear();
+    co_await fixture.seedClaude({std::string(CLAUDE_OPUS_OLD)},
+                                std::vector<std::string>{"ubiquity/opus-latest", std::string(CLAUDE_OPUS_OLD)}, true);
+    fixture.failClaude = true;
+    fixture.durableClaudeLimit = true;
+    co_await fixture.start();
+    const auto claude = co_await fixture.callModel("claude-paid-disabled", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(claude.status, 429);
+    EXPECT(claude.body.find("Claude fixture quota limited") != std::string::npos);
+    EXPECT_EQ(fixture.claudeDispatch, (std::vector<std::string>{std::string(CLAUDE_OPUS_OLD)}));
+    EXPECT(fixture.paidRoutes.empty());
     co_await rt::sleep(1);
   });
 }

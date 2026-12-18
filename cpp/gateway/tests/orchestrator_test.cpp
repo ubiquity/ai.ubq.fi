@@ -249,3 +249,35 @@ TEST("family latest: dynamic candidate order preserves Fable, Astra, Opus, Sol, 
   EXPECT_EQ(orchestrator::candidateOrder({}, candidates), ids);
   EXPECT_EQ(orchestrator::candidateOrder({{"gpt-6.10-astra", 90.0}}, candidates).front(), std::string("gpt-6.10-astra"));
 }
+
+TEST("family latest: exact approval filters before numeric selection and pins stay eligible") {
+  using namespace uos::models;
+  using Whitelist = codex_models_whitelist::CodexModelsWhitelist;
+  const std::vector<std::string> astra{"gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.11-astra"};
+  const Whitelist oldApproved{{"gpt-6.10-astra", "ubiquity/astra-latest"}, 1000};
+  EXPECT_EQ(family_latest::latestStableApproved(family_latest::Family::gpt_astra, astra, oldApproved), std::optional<std::string>("gpt-6.10-astra"));
+  const Whitelist aliasOnly{{"ubiquity/astra-latest"}, 1000};
+  EXPECT(!family_latest::latestStableApproved(family_latest::Family::gpt_astra, astra, aliasOnly));
+  EXPECT(!family_latest::latestStableApproved(family_latest::Family::gpt_astra, astra, std::nullopt));
+  EXPECT(family_latest::isEligiblePinnedModel("codex", family_latest::Family::gpt_astra, "gpt-6.10-astra", astra, oldApproved));
+  EXPECT(!family_latest::isEligiblePinnedModel("codex", family_latest::Family::gpt_astra, "gpt-6.9-astra", astra, oldApproved));
+  EXPECT(!family_latest::isEligiblePinnedModel("codex", family_latest::Family::gpt_astra, "gpt-6.10-astra", {"gpt-6.11-astra"}, oldApproved));
+  EXPECT(!family_latest::isEligiblePinnedModel("codex", family_latest::Family::gpt_sol, "gpt-6.10-astra", astra, oldApproved));
+  EXPECT(family_latest::conversationPinKey("ubiquity/astra-latest", "same") != family_latest::conversationPinKey("ubiquity/sol-latest", "same"));
+}
+
+TEST("family latest: hidden Codex records are excluded from alias candidate ids") {
+  using namespace uos::models;
+  auto row = [](std::string_view slug, std::optional<std::string> visibility = std::nullopt, std::optional<bool> supported = std::nullopt) {
+    json::object value{{"slug", std::string(slug)}};
+    if (visibility) value["visibility"] = *visibility;
+    if (supported) value["supported_in_api"] = *supported;
+    return json::value(std::move(value));
+  };
+  const json::object snapshot{{"models", json::array{row("gpt-6.9-astra"), row("gpt-6.10-astra", " HIDE ", true), row("gpt-6.11-astra", "list", false)}}};
+  EXPECT_EQ(family_latest::snapshotModelIds(snapshot), (std::vector<std::string>{"gpt-6.9-astra", "gpt-6.11-astra"}));
+  EXPECT_EQ(family_latest::hiddenCodexModelIds(snapshot), (std::vector<std::string>{"gpt-6.10-astra"}));
+  std::vector<std::string> ids{"gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.11-astra"};
+  family_latest::excludeModelIds(ids, family_latest::hiddenCodexModelIds(snapshot));
+  EXPECT_EQ(ids, (std::vector<std::string>{"gpt-6.9-astra", "gpt-6.11-astra"}));
+}
