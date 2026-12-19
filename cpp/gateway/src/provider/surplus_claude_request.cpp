@@ -390,7 +390,8 @@ namespace uos::provider::surplus_claude_request {
     // A native system message must follow a complete user turn and precede the
     // next assistant (or end the request). Keep tool results together, even
     // when the client interleaves reminders with a parallel batch of results.
-    std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system) {
+    std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system,
+                                                   std::optional<std::size_t> firstMarkedMessage) {
       // If an instruction needs the top-level channel, all preceding
       // instructions must stay ahead of it, in their original order.
       std::size_t topLevelThrough = 0;
@@ -401,8 +402,9 @@ namespace uos::provider::surplus_claude_request {
         const bool afterUser = messages[i - 1].role == "user";
         const bool beforeAssistant = i + 1 == messages.size() || messages[i + 1].role == "assistant";
         if (!afterUser && beforeAssistant) topLevelThrough = i;
-        // Only a marker on this reminder constrains its placement. An
-        // unmarked tool-loop reminder can wait for the complete result batch.
+        // Do not defer instructions past the caller's first message boundary.
+        // Once a prefix is marked, keep later reminders out of that prefix.
+        if (!beforeAssistant && firstMarkedMessage == i + 1) topLevelThrough = i;
         for (const auto& block : messages[i].content) {
           const auto* control = rt::getObject(block, "cache_control");
           if (control && (!afterUser || !beforeAssistant || rt::getString(*control, "ttl") == "1h")) topLevelThrough = i;
@@ -606,22 +608,13 @@ namespace uos::provider::surplus_claude_request {
       return !retention || equals(retention, "in_memory");
     }
 
-    double explicitCacheBlocks(const std::vector<JsonRecord>& system, const std::vector<NativeMessage>& messages, const std::vector<JsonRecord>& tools) {
-      std::vector<const JsonRecord*> blocks;
-      for (const JsonRecord& block : system) blocks.push_back(&block);
-      for (const JsonRecord& block : tools) blocks.push_back(&block);
-      for (const NativeMessage& message : messages)
-        for (const JsonRecord& block : message.content) blocks.push_back(&block);
-      double controls = 0;
-      // The loop also visits the blocks it appends, like for...of over a growing array.
-      for (std::size_t index = 0; index < blocks.size(); ++index) {
-        const JsonRecord& block = *blocks[index];
-        if (has(block, "cache_control")) controls += 1;
-        const json::array* content = rt::getArray(block, "content");
-        if (equals(rt::get(block, "type"), "tool_result") && content) {
-          for (const json::value& nested : *content)
-            if (isRecord(&nested)) blocks.push_back(&nested.get_object());
-        }
+    double explicitCacheBlocks(const JsonRecord& block) {
+      double controls = has(block, "cache_control") ? 1 : 0;
+      // Native tool results may contain individually marked text and images.
+      if (equals(rt::get(block, "type"), "tool_result")) {
+        if (const auto* content = rt::getArray(block, "content"))
+          for (const auto& nested : *content)
+            if (isRecord(&nested)) controls += explicitCacheBlocks(nested.get_object());
       }
       return controls;
     }
@@ -630,11 +623,19 @@ namespace uos::provider::surplus_claude_request {
                                                       std::vector<JsonRecord>& tools, bool stableAnchors) {
       if (!supportedCachePolicy(body)) return std::nullopt;
       const json::value* options = rt::get(body, "prompt_cache_options");
-      const double explicitBreakpointCount = explicitCacheBlocks(system, messages, tools);
+      double explicitBreakpointCount = 0;
+      std::optional<std::size_t> firstMarkedMessage;
+      for (const auto& block : tools) explicitBreakpointCount += explicitCacheBlocks(block);
+      for (const auto& block : system) explicitBreakpointCount += explicitCacheBlocks(block);
+      for (std::size_t i = 0; i < messages.size(); ++i) {
+        const auto before = explicitBreakpointCount;
+        for (const auto& block : messages[i].content) explicitBreakpointCount += explicitCacheBlocks(block);
+        if (!firstMarkedMessage && explicitBreakpointCount > before) firstMarkedMessage = i;
+      }
       if (explicitBreakpointCount > 4) return std::nullopt;
       const bool declaredExplicit = isRecord(options) && equals(rt::get(*options, "mode"), "explicit");
       const bool explicit_ = explicitBreakpointCount > 0 || declaredExplicit;
-      if (stableAnchors) messages = placeSystemMessages(std::move(messages), system);
+      if (stableAnchors) messages = placeSystemMessages(std::move(messages), system, firstMarkedMessage);
       if (!explicit_) {
         std::optional<JsonRecord> control;
         if (has(body, "cache_control")) {
