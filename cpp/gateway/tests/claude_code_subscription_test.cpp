@@ -640,8 +640,7 @@ TEST("Claude never supplements explicit policy or exceeds four markers across na
   EXPECT_EQ(built->promptCacheMode, "explicit");
   EXPECT_EQ(built->explicitBreakpointCount, 4);
   const auto& messages = built->body.at("messages").as_array();
-  EXPECT_EQ(rt::getString(messages.at(1), "role"), "system");
-  EXPECT_EQ(rt::getString(messages.at(1).at("content").at(0).at("cache_control"), "ttl"), "5m");
+  EXPECT_EQ(rt::getString(built->body.at("system").at(1).at("cache_control"), "ttl"), "5m");
   EXPECT(!rt::get(messages.back().at("content").at(0), "cache_control"));
   request.at("input").as_array().back().as_object()["content"] = rt::jsonParse(
     R"([{"type":"input_text","text":"extra","cache_control":{"type":"ephemeral"}}])");
@@ -650,6 +649,42 @@ TEST("Claude never supplements explicit policy or exceeds four markers across na
     R"({"model":"claude-fable-5-2","prompt_cache_options":{"mode":"explicit"},"instructions":"rules","input":"hi"})"));
   ASSERT(none);
   EXPECT_EQ(rt::jsonStringify(none->body).find("cache_control"), std::string::npos);
+}
+
+TEST("Claude cache anchors skip empty instructions and keep unplaceable reminders in order") {
+  const auto empty = cc::buildClaudeCodeRequest(requestBody(
+    R"({"model":"claude-opus-5-5","instructions":"","input":"hello"})"));
+  ASSERT(empty);
+  EXPECT(!rt::get(empty->body.at("system").at(0), "cache_control"));
+  EXPECT(rt::get(empty->body.at("messages").at(0).at("content").at(0), "cache_control"));
+  const auto mixed = cc::buildClaudeCodeRequest(requestBody(R"({
+    "model":"claude-fable-5-2","input":[
+      {"role":"user","content":"question"},{"role":"developer","content":"A"},
+      {"role":"assistant","content":"commentary"},{"role":"system","content":"B"},
+      {"type":"function_call","name":"run","call_id":"c","arguments":"{}"},
+      {"type":"function_call_output","call_id":"c","output":"result"},
+      {"role":"developer","content":"C"}
+    ]})"));
+  ASSERT(mixed);
+  const auto& system = mixed->body.at("system").as_array();
+  EXPECT_EQ(rt::getString(system.at(0), "text"), "A");
+  EXPECT_EQ(rt::getString(system.at(1), "text"), "B");
+  const auto& messages = mixed->body.at("messages").as_array();
+  ASSERT_EQ(messages.size(), 4u);
+  EXPECT_EQ(rt::getString(messages.back().at("content").at(0), "text"), "C");
+}
+
+TEST("Claude keeps an explicit long-lived reminder before a short-lived user breakpoint") {
+  const auto built = cc::buildClaudeCodeRequest(requestBody(R"({
+    "model":"claude-opus-5-5","input":[
+      {"role":"user","content":"question"},
+      {"role":"developer","content":[{"type":"input_text","text":"policy","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+      {"role":"user","content":[{"type":"input_text","text":"more","cache_control":{"type":"ephemeral","ttl":"5m"}}]}
+    ]})"));
+  ASSERT(built);
+  EXPECT_EQ(built->explicitBreakpointCount, 2);
+  EXPECT_EQ(rt::getString(built->body.at("system").at(0).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(built->body.at("messages").at(0).at("content").at(1).at("cache_control"), "ttl"), "5m");
 }
 
 TEST("the subscription lane leads its system blocks with the native attribution") {

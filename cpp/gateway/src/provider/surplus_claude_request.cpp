@@ -390,22 +390,31 @@ namespace uos::provider::surplus_claude_request {
     // A native system message must follow a complete user turn and precede the
     // next assistant (or end the request). Keep tool results together, even
     // when the client interleaves reminders with a parallel batch of results.
-    std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system) {
+    std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system, bool explicitPolicy) {
+      // Keep the original projection for caller-selected boundaries (including
+      // mixed TTLs). If an instruction has no legal user turn, all preceding
+      // instructions must stay ahead of it, in their original order.
+      std::size_t topLevelThrough = explicitPolicy ? messages.size() : 0;
+      bool hasReminders = false;
+      for (std::size_t i = 1; i < messages.size(); ++i) {
+        if (messages[i].role != "system") continue;
+        hasReminders = true;
+        if (!explicitPolicy && messages[i - 1].role == "assistant" && (i + 1 == messages.size() || messages[i + 1].role == "assistant"))
+          topLevelThrough = i;
+      }
+      if (!hasReminders) return messages;
       std::vector<NativeMessage> placed;
       std::vector<JsonRecord> pending;
       const auto flush = [&] {
         if (pending.empty()) return;
-        if (!placed.empty() && placed.back().role == "user") {
-          appendMessage(placed, "system", std::move(pending));
-        } else {
-          // No user turn to attach to. Retain the existing top-level representation.
-          for (auto& block : pending) system.push_back(std::move(block));
-        }
+        appendMessage(placed, "system", std::move(pending));
         pending.clear();
       };
-      for (auto& message : messages) {
+      for (std::size_t i = 0; i < messages.size(); ++i) {
+        auto& message = messages[i];
         if (message.role == "system") {
-          for (auto& block : message.content) pending.push_back(std::move(block));
+          auto& destination = i <= topLevelThrough ? system : pending;
+          for (auto& block : message.content) destination.push_back(std::move(block));
         } else {
           if (message.role == "assistant") flush();
           appendMessage(placed, message.role, std::move(message.content));
@@ -434,7 +443,6 @@ namespace uos::provider::surplus_claude_request {
       }
       // Hosted tools and opaque OpenAI reasoning without a scope-bound receipt retain Responses transport.
       if (messages.empty()) return std::nullopt;
-      if (projection.midConversationSystem) return placeSystemMessages(std::move(messages), system);
       return messages;
     }
 
@@ -620,6 +628,7 @@ namespace uos::provider::surplus_claude_request {
       if (explicitBreakpointCount > 4) return std::nullopt;
       const bool declaredExplicit = isRecord(options) && equals(rt::get(*options, "mode"), "explicit");
       const bool explicit_ = explicitBreakpointCount > 0 || declaredExplicit;
+      if (stableAnchors) messages = placeSystemMessages(std::move(messages), system, explicit_);
       if (!explicit_) {
         std::optional<JsonRecord> control;
         if (has(body, "cache_control")) {
@@ -629,12 +638,15 @@ namespace uos::provider::surplus_claude_request {
           (*control)["type"] = "ephemeral";
         }
         if (!control) return std::nullopt;
+        const auto nonemptyText = [](const JsonRecord& block) {
+          return rt::getString(block, "text").value_or("").find_first_not_of(" \t\r\n") != std::string_view::npos;
+        };
         JsonRecord* last = nullptr;
         for (auto message = messages.rbegin(); message != messages.rend() && !last; ++message) {
           if (message->role == "system") continue;
           for (auto block = message->content.rbegin(); block != message->content.rend(); ++block) {
             const std::string type = rt::toString(rt::get(*block, "type"));
-            if (type == "text" || type == "image" || type == "tool_use" || type == "tool_result") {
+            if ((type == "text" && (!stableAnchors || nonemptyText(*block))) || type == "image" || type == "tool_use" || type == "tool_result") {
               last = &*block;
               break;
             }
@@ -644,12 +656,17 @@ namespace uos::provider::surplus_claude_request {
           // A changing reminder must not be the only way back to a stable
           // prefix. The tail can only look back 20 blocks on the next turn.
           if (!tools.empty()) rt::objectSet(tools.back(), "cache_control", json::value(*control));
-          if (!system.empty()) rt::objectSet(system.back(), "cache_control", json::value(*control));
+          for (auto block = system.rbegin(); block != system.rend(); ++block) {
+            if (!nonemptyText(*block)) continue;
+            rt::objectSet(*block, "cache_control", json::value(*control));
+            break;
+          }
+        } else {
+          if (!last && !system.empty()) last = &system.back();
+          if (!last && !tools.empty()) last = &tools.back();
+          if (!last) return std::nullopt;
         }
-        if (!last && !system.empty()) last = &system.back();
-        if (!last && !tools.empty()) last = &tools.back();
-        if (!last) return std::nullopt;
-        rt::objectSet(*last, "cache_control", json::value(std::move(*control)));
+        if (last) rt::objectSet(*last, "cache_control", json::value(std::move(*control)));
       }
       return CachePolicy{.promptCacheMode = explicit_ ? "explicit" : "implicit", .explicitBreakpointCount = explicitBreakpointCount};
     }

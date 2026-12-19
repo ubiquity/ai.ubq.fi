@@ -1207,6 +1207,11 @@ ASYNC_TEST("orchestrator handler: decision telemetry reaches request_terminal wi
   EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
   const std::string expected_attempts = std::string(ASTRA) + ":rate_limit," + std::string(SOL) + ":served";
   EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"), std::optional<std::string>(expected_attempts));
+  ASSERT_EQ(upstream.bodies.size(), 2u);
+  for (const auto& dispatched : upstream.bodies) {
+    EXPECT_EQ(rt::getString(dispatched, "prompt_cache_key"), private_key);
+    EXPECT(!rt::get(dispatched, "cache_control"));
+  }
   for (const auto& [name, value] : response.headers().entries()) {
     EXPECT(value.find(private_key) == std::string_view::npos);
     if (rt::startsWith(name, "x-uos-orchestrator-")) {

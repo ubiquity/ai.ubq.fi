@@ -84,6 +84,35 @@ ASYNC_TEST("lithos wiring: streams the translated Responses event sequence") {
 ASYNC_TEST("lithos wiring: serves /v1/responses through the shared profile translation") {
   Fixture fixture;Responder responder=[](const Call&,std::size_t){return rt::Response::json(completion(json::object{{"role","assistant"},{"content","Paris"},{"reasoning_content","Considered it."},{"tool_calls",nullptr}}));};json::object extra{{"input","Capital of France?"},{"reasoning",json::object{{"effort","high"}}},{"max_output_tokens",256}};auto task=run(false,false,MODEL,responder,extra);const auto value=co_await std::move(task);EXPECT_EQ(value.calls.size(),1U);const auto expected=rt::jsonParse(R"({"model":"deepseek-ai/DeepSeek-V4.1-Flash-ultra","messages":[{"role":"user","content":"Capital of France?"}],"stream":false,"max_tokens":256,"reasoning_effort":"high"})");EXPECT(rt::deepEqual(value.calls[0].body,expected));const auto payload=value.payload();EXPECT_EQ(rt::getString(payload,"object"),"response");EXPECT_EQ(rt::getString(payload,"status"),"completed");EXPECT_EQ(value.telemetry->outputTokenAllowance,std::optional<double>(256));EXPECT_EQ(value.telemetry->reasoning,std::optional<std::string>("high"));extra["reasoning"]=json::object{{"effort","ultra"}};auto rejectedTask=run(false,false,MODEL,responder,extra);const auto rejected=co_await std::move(rejectedTask);EXPECT(rejected.calls.empty());EXPECT_EQ(rejected.response.status(),400);EXPECT_EQ(rt::getString(*rt::get(rejected.payload(),"error"),"param"),"reasoning.effort");EXPECT(rt::includes(rejected.text,"not supported by LithosAI"));co_await h::settleHarness();
 }
+ASYNC_TEST("synthetic DeepSeek Flash preserves the Lithos prefix and cached-token count on a follow-up") {
+  Fixture fixture;
+  std::vector<json::value> prefixes;
+  Responder responder = [&](const Call& call, std::size_t) {
+    if (!rt::get(call.body, "messages")) return rt::Response::json(json::object{{"data", json::array{}}});
+    EXPECT_EQ(rt::getString(call.body, "model"), BASE);
+    EXPECT(rt::jsonStringify(call.body).find("cache_control") == std::string::npos);
+    prefixes.push_back(call.body.at("messages").at(0));
+    auto reply = completion(json::object{{"role", "assistant"}, {"content", "OK"}}, BASE);
+    reply.at("usage").at("prompt_tokens_details").at("cached_tokens") = prefixes.size() == 1 ? 0 : 64;
+    return rt::Response::json(reply);
+  };
+  json::array input{json::object{{"role", "user"}, {"content", "original question"}}};
+  for (const int cached : {0, 64}) {
+    auto task = run(false, false, "ubiquity/deepseek-flash", responder, json::object{{"input", input}});
+    const auto result = co_await std::move(task);
+    ASSERT_EQ(result.response.status(), 200);
+    EXPECT_EQ(result.response.headers().get("x-uos-attempted-providers"), "lithos");
+    ASSERT(result.telemetry);
+    EXPECT_EQ(result.telemetry->cachedInputTokens, cached);
+    EXPECT(!result.telemetry->claudeCacheBreakpoints);
+    EXPECT_EQ(rt::getNumber(result.payload().at("usage").at("input_tokens_details"), "cached_tokens"), cached);
+    input.emplace_back(json::object{{"role", "assistant"}, {"content", "OK"}});
+    input.emplace_back(json::object{{"role", "user"}, {"content", "follow-up"}});
+  }
+  ASSERT_EQ(prefixes.size(), 2u);
+  EXPECT(rt::deepEqual(prefixes.front(), prefixes.back()));
+  co_await h::settleHarness();
+}
 ASYNC_TEST("lithos wiring: maps the vendor's refusal semantics distinctly") {
   Fixture fixture;struct Case{double status;std::string body;std::string model;rt::Headers headers;std::string code;std::string type;std::string message;};
   const std::vector<Case> cases{{402,R"({"error":{"message":"Your organization has no credit remaining.","type":"insufficient_quota","code":"insufficient_quota"}})",MODEL,rt::Headers{{"x-should-retry","false"}},"insufficient_quota","insufficient_quota","Your organization has no credit remaining."},{429,R"({"error":{"message":"Rate limit exceeded for input_tokens.","type":"input_tokens","code":"rate_limit_exceeded"}})",BASE,rt::Headers{{"retry-after-ms","120000"},{"retry-after","17"},{"x-ratelimit-limit-requests","600"},{"x-ratelimit-remaining-requests","0"},{"x-ratelimit-reset-requests","12s"},{"x-ratelimit-limit-tokens","200000"},{"x-ratelimit-remaining-tokens","0"},{"x-ratelimit-reset-tokens","45s"},{"x-uos-provider-only","must-not-be-relayed"}},"rate_limit_exceeded","rate_limit_error","Rate limit exceeded for input_tokens."},{429,R"({"error":{"message":"The model is at capacity.","type":"provider_overloaded","code":"provider_overloaded"}})",MODEL,{},"provider_overloaded","rate_limit_error","The model is at capacity."},{404,R"({"error":{"message":"The model does not exist.","type":"invalid_request_error","code":"model_not_found"}})",MODEL,{},"model_not_found","invalid_request_error","The model does not exist."},{400,R"({"object":"error","message":"Invalid value for 'n': must be 1","type":"BadRequestError","code":400})",MODEL,{},"400","invalid_request_error","Invalid value for 'n': must be 1"},{500,"<html>provider-only-body</html>",MODEL,rt::Headers{{"content-type","text/html"}},"lithos_upstream_error","server_error","LithosAI upstream returned an error."}};

@@ -824,7 +824,11 @@ namespace uos::openai_telemetry {
       telemetry.promptCacheKeyPresent = details.promptCacheKeyPresent.value_or(false);
       telemetry.promptCacheMode = details.promptCacheMode.value_or("unspecified");
       telemetry.explicitBreakpointCount = details.explicitBreakpointCount.value_or(0);
-      telemetry.claudeCacheBreakpoints.reset();
+      if (telemetry.claudeCacheBreakpoints) {
+        telemetry.claudeCacheBreakpoints.reset();
+        telemetry.providerRequestId.reset();
+        telemetry.accountCohortId.reset();
+      }
     }
     return rt::Promise<void>::resolve();
   }
