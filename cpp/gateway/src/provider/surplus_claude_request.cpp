@@ -390,24 +390,19 @@ namespace uos::provider::surplus_claude_request {
     // A native system message must follow a complete user turn and precede the
     // next assistant (or end the request). Keep tool results together, even
     // when the client interleaves reminders with a parallel batch of results.
-    std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system,
-                                                   bool explicitPolicy) {
+    std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system) {
       // If an instruction needs the top-level channel, all preceding
       // instructions must stay ahead of it, in their original order.
       std::size_t topLevelThrough = 0;
       bool hasReminders = false;
-      bool initialTurn = true;
       for (std::size_t i = 1; i < messages.size(); ++i) {
-        if (messages[i - 1].role == "assistant") initialTurn = false;
         if (messages[i].role != "system") continue;
         hasReminders = true;
         const bool afterUser = messages[i - 1].role == "user";
         const bool beforeAssistant = i + 1 == messages.size() || messages[i + 1].role == "assistant";
         if (!afterUser && beforeAssistant) topLevelThrough = i;
-        // Keep interleaved initial instructions ahead of caller-marked input.
-        // After the first assistant, attach reminders to their own turn. The
-        // positions of rolling user breakpoints must never reproject history.
-        if (explicitPolicy && initialTurn && !beforeAssistant) topLevelThrough = i;
+        // A marker belongs to its own block. Only a marked reminder needs
+        // the legacy position when deferral would cross content or mix TTLs.
         for (const auto& block : messages[i].content) {
           const auto* control = rt::getObject(block, "cache_control");
           if (control && (!afterUser || !beforeAssistant || rt::getString(*control, "ttl") == "1h")) topLevelThrough = i;
@@ -639,7 +634,7 @@ namespace uos::provider::surplus_claude_request {
       if (explicitBreakpointCount > 4) return std::nullopt;
       const bool declaredExplicit = isRecord(options) && equals(rt::get(*options, "mode"), "explicit");
       const bool explicit_ = explicitBreakpointCount > 0 || declaredExplicit;
-      if (stableAnchors) messages = placeSystemMessages(std::move(messages), system, explicit_);
+      if (stableAnchors) messages = placeSystemMessages(std::move(messages), system);
       if (!explicit_) {
         std::optional<JsonRecord> control;
         if (has(body, "cache_control")) {
