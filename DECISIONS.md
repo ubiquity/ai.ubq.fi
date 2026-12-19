@@ -1,5 +1,13 @@
 # Gateway decisions
 
+## 2026-12-19 — Stable Claude conversation prefixes
+
+On the direct Claude Code path, Fable 5.2 and Opus 5.5 keep leading instructions in the top-level system prompt. Later developer and system reminders use [native system messages](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) after the complete user or tool-result turn and before the next assistant. This keeps their authority and avoids splitting tool-result batches. A reminder without a user turn to attach to retains the top-level representation. Other model and reseller projections are unchanged.
+
+Implicit caching marks the last tool, the end of the leading system prefix and the last eligible non-system message block when available. The default stays five minutes. Explicit controls and explicit mode without markers retain caller ownership. A pinned orchestrator probe reproduced a full rewrite after 2.5 seconds when a reminder was appended, followed by a full hit on identical input.
+
+For a successful Claude dispatch, `request_terminal` distinguishes caller-supplied breakpoints from the final native marker count, indexed positions and effective TTLs. It also records the request start time, existing opaque account cohort and provider request ID. Prefix hashes are compared only in synthetic test fixtures.
+
 ## 2026-12-18 — Dynamic family intelligence ranking and verified capacity
 
 `ubiquity/orchestrator` ranks each concrete family-latest resolution with the existing Artificial Analysis intelligence index instead of only the five static legacy ids. Artificial Analysis slugs are parsed strictly by exact stable family and numeric version components (`gpt-6-10-astra` maps to `gpt-6.10-astra` by exact dot-form conversion, while Claude ids keep their hyphen form), and the same canonical matching is used by candidate lookup, KV parsing and KV storage. Every numeric component is preserved verbatim, so `6.1`, `6.10` and `6.1.0` never share a score; trailing tags, unknown families, the removed `gpt-6.2-astra` and non-exact Luna variants remain unranked and excluded from the pool. Ranking pagination reads within the existing three-page bound without stopping at the legacy candidate count, and ranking storage retains at most the 64 highest scores deterministically so pagination and persistence remain bounded. The KV format is unchanged; absent or invalid scores keep the deterministic fallback order after scored candidates, and `ranking_scored` counts resolved candidates that have a score.

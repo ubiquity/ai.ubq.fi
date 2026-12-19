@@ -502,6 +502,31 @@ namespace uos::provider::claude_code {
       co_return response;
     }
 
+    // Read the final wire shape, after attribution and historical tool projection.
+    // Only generated indices and the two supported TTLs can enter telemetry.
+    json::array cacheBreakpoints(const json::object& body) {
+      json::array markers;
+      const auto visit = [&](const json::array& blocks, const std::string& path, const auto& self) -> void {
+        for (std::size_t i = 0; i < blocks.size(); ++i) {
+          const auto& block = blocks[i];
+          if (const auto* control = rt::getObject(block, "cache_control")) {
+            markers.emplace_back(json::object{{"path", path + "[" + std::to_string(i) + "]"},
+                                              {"ttl", rt::getString(*control, "ttl") == "1h" ? "1h" : "5m"}});
+          }
+          if (rt::getString(block, "type") == "tool_result") {
+            if (const auto* content = rt::getArray(block, "content"))
+              self(*content, path + "[" + std::to_string(i) + "].content", self);
+          }
+        }
+      };
+      if (const auto* tools = rt::getArray(body, "tools")) visit(*tools, "tools", visit);
+      if (const auto* system = rt::getArray(body, "system")) visit(*system, "system", visit);
+      const auto& messages = body.at("messages").as_array();
+      for (std::size_t i = 0; i < messages.size(); ++i)
+        visit(messages[i].at("content").as_array(), "messages[" + std::to_string(i) + "].content", visit);
+      return markers;
+    }
+
     std::optional<std::string> responseRequestId(const rt::Response& response) {
       std::optional<std::string> id = response.headers().get("request-id");
       if (!id) id = response.headers().get("x-request-id");
@@ -999,6 +1024,7 @@ namespace uos::provider::claude_code {
       .workspace = workspace,
       .prompt_cache_mode = native->promptCacheMode,
       .explicit_breakpoint_count = native->explicitBreakpointCount,
+      .cache_breakpoints = cacheBreakpoints(native->body),
       .quota = attempt.quota,
       .classification = attempt.classification,
     };

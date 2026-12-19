@@ -217,6 +217,7 @@ namespace uos::provider::claude_code {
     std::optional<claude_code_credentials::ClaudeCodeResolvedWorkspace> workspace;  // ... | null
     std::optional<openai_telemetry::PromptCacheMode> prompt_cache_mode{};
     std::optional<double> explicit_breakpoint_count{};
+    json::array cache_breakpoints{};
     std::optional<claude_code_quota::ClaudeCodeQuotaObservation> quota;  // ... | null
     ClaudeCodeResponseClassification classification;
   };

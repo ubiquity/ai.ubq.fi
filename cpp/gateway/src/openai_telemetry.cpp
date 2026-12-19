@@ -415,6 +415,7 @@ namespace uos::openai_telemetry {
       .upstreamFailureEvents = state.upstreamFailureEvents,
       .upstreamAuthFollowerStale = state.upstreamAuthFollowerStale,
       .orchestratorDecision = state.orchestratorDecision,
+      .claudeCacheBreakpoints = state.claudeCacheBreakpoints,
     };
   }
 
@@ -823,6 +824,7 @@ namespace uos::openai_telemetry {
       telemetry.promptCacheKeyPresent = details.promptCacheKeyPresent.value_or(false);
       telemetry.promptCacheMode = details.promptCacheMode.value_or("unspecified");
       telemetry.explicitBreakpointCount = details.explicitBreakpointCount.value_or(0);
+      telemetry.claudeCacheBreakpoints.reset();
     }
     return rt::Promise<void>::resolve();
   }

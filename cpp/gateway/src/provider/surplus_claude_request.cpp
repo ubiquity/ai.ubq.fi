@@ -25,6 +25,7 @@ namespace uos::provider::surplus_claude_request {
     // `Readonly<{ tools: JsonRecord[]; toolNames: Map<string, ClaudeToolName> }>`
     struct ToolProjection {
       bool directClaude = false;
+      bool midConversationSystem = false;
       std::vector<JsonRecord> tools;
       rt::OrderedMap<std::string, ClaudeToolName> toolNames;
     };
@@ -175,16 +176,19 @@ namespace uos::provider::surplus_claude_request {
       }
     }
 
-    bool appendInputMessage(const JsonRecord& item, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages) {
+    bool appendInputMessage(const JsonRecord& item, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages,
+                            bool midConversationSystem) {
       std::optional<std::vector<JsonRecord>> blocks = contentBlocks(rt::get(item, "content"));
       if (!blocks) return false;
       const json::value* role = rt::get(item, "role");
       if (equals(role, "system") || equals(role, "developer")) {
-        // Messages has one system channel. Preserve every developer/system text block
-        // there, retaining their relative order; the target has no interleaved role.
         for (const JsonRecord& block : *blocks)
           if (!equals(rt::get(block, "type"), "text")) return false;
-        for (JsonRecord& block : *blocks) system.push_back(std::move(block));
+        if (midConversationSystem && !messages.empty() && !blocks->empty()) {
+          appendMessage(messages, "system", std::move(*blocks));
+        } else {
+          for (JsonRecord& block : *blocks) system.push_back(std::move(block));
+        }
         return true;
       }
       if (!equals(role, "user") && !equals(role, "assistant")) return false;
@@ -342,7 +346,7 @@ namespace uos::provider::surplus_claude_request {
       if (!isRecord(&value)) return false;
       const JsonRecord& item = value.get_object();
       const json::value* type = rt::get(item, "type");
-      if (equals(type, "message") || !type) return appendInputMessage(item, system, messages);
+      if (equals(type, "message") || !type) return appendInputMessage(item, system, messages, projection.midConversationSystem);
       if (equals(type, "agent_message")) {
         std::optional<JsonRecord> block = nativeAgentMessage(item);
         if (!block) return false;
@@ -383,6 +387,34 @@ namespace uos::provider::surplus_claude_request {
       return true;
     }
 
+    // A native system message must follow a complete user turn and precede the
+    // next assistant (or end the request). Keep tool results together, even
+    // when the client interleaves reminders with a parallel batch of results.
+    std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system) {
+      std::vector<NativeMessage> placed;
+      std::vector<JsonRecord> pending;
+      const auto flush = [&] {
+        if (pending.empty()) return;
+        if (!placed.empty() && placed.back().role == "user") {
+          appendMessage(placed, "system", std::move(pending));
+        } else {
+          // No user turn to attach to. Retain the existing top-level representation.
+          for (auto& block : pending) system.push_back(std::move(block));
+        }
+        pending.clear();
+      };
+      for (auto& message : messages) {
+        if (message.role == "system") {
+          for (auto& block : message.content) pending.push_back(std::move(block));
+        } else {
+          if (message.role == "assistant") flush();
+          appendMessage(placed, message.role, std::move(message.content));
+        }
+      }
+      flush();
+      return placed;
+    }
+
     std::optional<std::vector<NativeMessage>> inputMessages(const json::value* input, std::vector<JsonRecord>& system, const ToolProjection& projection,
                                                             const std::vector<ClaudeNativeReplayEntry>* replayEntries) {
       if (input && input->is_string()) {
@@ -402,6 +434,7 @@ namespace uos::provider::surplus_claude_request {
       }
       // Hosted tools and opaque OpenAI reasoning without a scope-bound receipt retain Responses transport.
       if (messages.empty()) return std::nullopt;
+      if (projection.midConversationSystem) return placeSystemMessages(std::move(messages), system);
       return messages;
     }
 
@@ -580,7 +613,7 @@ namespace uos::provider::surplus_claude_request {
     }
 
     std::optional<CachePolicy> applyNativeCachePolicy(const JsonRecord& body, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages,
-                                                      std::vector<JsonRecord>& tools) {
+                                                      std::vector<JsonRecord>& tools, bool stableAnchors) {
       if (!supportedCachePolicy(body)) return std::nullopt;
       const json::value* options = rt::get(body, "prompt_cache_options");
       const double explicitBreakpointCount = explicitCacheBlocks(system, messages, tools);
@@ -598,6 +631,7 @@ namespace uos::provider::surplus_claude_request {
         if (!control) return std::nullopt;
         JsonRecord* last = nullptr;
         for (auto message = messages.rbegin(); message != messages.rend() && !last; ++message) {
+          if (message->role == "system") continue;
           for (auto block = message->content.rbegin(); block != message->content.rend(); ++block) {
             const std::string type = rt::toString(rt::get(*block, "type"));
             if (type == "text" || type == "image" || type == "tool_use" || type == "tool_result") {
@@ -605,6 +639,12 @@ namespace uos::provider::surplus_claude_request {
               break;
             }
           }
+        }
+        if (stableAnchors) {
+          // A changing reminder must not be the only way back to a stable
+          // prefix. The tail can only look back 20 blocks on the next turn.
+          if (!tools.empty()) rt::objectSet(tools.back(), "cache_control", json::value(*control));
+          if (!system.empty()) rt::objectSet(system.back(), "cache_control", json::value(*control));
         }
         if (!last && !system.empty()) last = &system.back();
         if (!last && !tools.empty()) last = &tools.back();
@@ -762,6 +802,8 @@ namespace uos::provider::surplus_claude_request {
     std::optional<ToolProjection> projection = nativeTools(rt::get(body, "tools"), options.omitHostedWebSearch == true);
     if (!projection) return std::nullopt;
     projection->directClaude = options.provider == "claude_code";
+    const auto model = rt::getString(body, "model");
+    projection->midConversationSystem = projection->directClaude && (model == "claude-fable-5-2" || model == "claude-opus-5-5");
     std::optional<std::vector<NativeMessage>> messages = nativeRequestMessages(body, *system, *projection, options);
     if (!messages) return std::nullopt;
     const std::optional<JsonRecord> reasoning =
@@ -772,7 +814,7 @@ namespace uos::provider::surplus_claude_request {
     if (format.rejected) return std::nullopt;
     const std::optional<JsonRecord> choice = parallelToolChoice(body, *projection);
     if (!choice) return std::nullopt;
-    const std::optional<CachePolicy> policy = applyNativeCachePolicy(body, *system, *messages, projection->tools);
+    const std::optional<CachePolicy> policy = applyNativeCachePolicy(body, *system, *messages, projection->tools, projection->midConversationSystem);
     if (!policy) return std::nullopt;
     const double maxTokenCount = rt::toNumber(*maxTokens);
     return SurplusClaudeRequest{

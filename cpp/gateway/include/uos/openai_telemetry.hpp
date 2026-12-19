@@ -196,6 +196,7 @@ namespace uos::openai_telemetry {
     json::array upstreamFailureEvents{};
     bool upstreamAuthFollowerStale = false;
     std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
+    std::optional<json::array> claudeCacheBreakpoints{};
     friend bool operator==(const ResponseTelemetry&, const ResponseTelemetry&) = default;
   };
 
@@ -254,6 +255,7 @@ namespace uos::openai_telemetry {
     json::array upstreamFailureEvents{};
     bool upstreamAuthFollowerStale = false;
     std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
+    std::optional<json::array> claudeCacheBreakpoints{};
     friend bool operator==(const ResponseTelemetryState&, const ResponseTelemetryState&) = default;
   };
 

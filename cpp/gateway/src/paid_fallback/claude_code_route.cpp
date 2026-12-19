@@ -342,7 +342,17 @@ namespace uos::paid_fallback::claude_code_route {
       const auto outcomeAccount = result.account_binding.value_or(account);
       rt::Promise<void> recording(recordAccountOutcome(store, outcomeAccount, result, options.model));
       co_await recording.wait();
-      if (result.classification.kind == "ok") co_return SubscriptionAttempt{routedClaudeResponse(result.response)};
+      if (result.classification.kind == "ok") {
+        if (options.usageContext && options.usageContext->responseTelemetry) {
+          auto& telemetry = *options.usageContext->responseTelemetry;
+          telemetry.providerRequestId = result.request_id ? upstream_wire::normalizeProviderRequestId(std::string_view(*result.request_id)) : std::nullopt;
+          telemetry.accountCohortId = outcomeAccount.account_cohort_id;
+          if (result.prompt_cache_mode) telemetry.promptCacheMode = *result.prompt_cache_mode;
+          if (result.explicit_breakpoint_count) telemetry.explicitBreakpointCount = *result.explicit_breakpoint_count;
+          telemetry.claudeCacheBreakpoints = std::move(result.cache_breakpoints);
+        }
+        co_return SubscriptionAttempt{routedClaudeResponse(result.response)};
+      }
       rt::Promise<std::string> advancing(advanceAfterOutcome(store, outcomeAccount, options, selection));
       const auto advance = co_await advancing.wait();
       if (advance == "retry") {

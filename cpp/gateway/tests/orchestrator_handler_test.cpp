@@ -28,6 +28,7 @@
 
 #include "uos/rt/clock.hpp"
 #include "uos/rt/console.hpp"
+#include "uos/rt/crypto.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/kv.hpp"
@@ -1093,6 +1094,91 @@ ASYNC_TEST("orchestrator handler: a whitelist naming only removed candidates fai
   co_await response.text();
 }
 
+ASYNC_TEST("orchestrator handler: a late developer reminder preserves the Claude prefix and logs the actual cache policy") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  co_await fixture.setWhitelist(std::vector<std::string>{"claude-fable-5-2"});
+  FakeUpstream upstream([](const std::string&, const json::object&) { return rt::Response("unexpected provider", {.status = 500}); });
+  upstream.claude_models = {"claude-fable-5-2"};
+  // Compare synthetic wire prefixes only in the mock. The moving marker
+  // itself is metadata and is excluded from the message content hash.
+  const auto digest = [](const json::value& value) {
+    return rt::crypto::createHash("sha256").update(rt::jsonStringify(value)).digest("hex");
+  };
+  std::vector<std::vector<std::string>> prefixes;
+  upstream.claude_handler = [&](const json::object& native) {
+    EXPECT(!rt::get(native, "prompt_cache_key"));
+    auto messages = native.at("messages").as_array();
+    const bool first = prefixes.empty();
+    EXPECT_EQ(messages.size(), first ? 2u : 5u);
+    EXPECT_EQ(rt::getString(messages.back(), "role"), "system");
+    EXPECT(!rt::get(messages.back().at("content").at(0), "cache_control"));
+    EXPECT_EQ(messages.at(0).at("content").at(0).as_object().erase("cache_control"), first ? 1u : 0u);
+    if (!first) messages.resize(2);
+    prefixes.push_back({digest(native.at("tools")), digest(native.at("system")), digest(messages)});
+    auto response = claudeServedSse("claude-fable-5-2", "OK");
+    response.headers().set("request-id", first ? "req_first" : "req_next");
+    return response;
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  auto body = rt::jsonParse(R"({
+    "model":"ubiquity/orchestrator","instructions":"private-rules","reasoning":{"effort":"low"},
+    "prompt_cache_key":"private-conversation","tools":[{"type":"function","name":"private_tool","parameters":{"type":"object"}}],
+    "input":[{"role":"user","content":"private-question"},{"role":"developer","content":"private-reminder"}]
+  })").as_object();
+  for (const bool first : {true, false}) {
+    body["stream"] = first;
+    if (!first) {
+      auto& input = body.at("input").as_array();
+      input.emplace_back(json::object{{"role", "assistant"}, {"content", "OK"}});
+      input.emplace_back(json::object{{"role", "user"}, {"content", "again"}});
+      input.emplace_back(json::object{{"role", "developer"}, {"content", "private-next"}});
+    }
+    auto context = paid_context(first ? "first" : "next");
+    rt::Request turn("https://ai.ubq.fi/v1/responses",
+                     {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+    auto response = co_await uos::responses_handler::handleResponses(turn, &context);
+    ASSERT_EQ(response.status(), 200);
+    rt::console::Capture logs({rt::console::Method::info});
+    uos::handler::terminal_log::WithTerminalRequestLogInput log;
+    log.route = "responses";
+    log.requestId = *context.requestId;
+    log.requestStartedAtMs = context.startedAtMs;
+    log.startedAtMonotonicMs = rt::performanceNow();
+    log.authenticatedRequest = false;
+    auto logging = uos::handler::terminal_log::withTerminalRequestLog(std::move(response), std::move(log));
+    auto logged = co_await logging.wait();
+    auto reading = logged.text();
+    const auto text = co_await std::move(reading);
+    EXPECT(text.find("OK") != std::string::npos);
+    std::size_t count = 0;
+    for (const auto& call : logs.calls()) {
+      if (call.args.size() < 2 || call.args[0] != "[ai.ubq.fi] request_terminal") continue;
+      ++count;
+      const auto line = call.args[1].string();
+      for (const auto secret : {"private-", "private_tool", "claude-orchestrator-token", "wrkspc_orchestrator"})
+        EXPECT(line.find(secret) == std::string::npos);
+      const auto record = rt::jsonParse(line);
+      EXPECT_EQ(rt::getNumber(record, "request_started_at_ms"), context.startedAtMs);
+      EXPECT_EQ(rt::getString(record, "account_cohort_id"), "22222222-2222-4222-8222-222222222222");
+      EXPECT_EQ(rt::getString(record, "provider_request_id"), first ? "req_first" : "req_next");
+      EXPECT_EQ(rt::getString(record, "prompt_cache_mode"), "implicit");
+      EXPECT_EQ(rt::getNumber(record, "explicit_breakpoint_count"), 0);
+      EXPECT_EQ(rt::getNumber(record, "cache_breakpoint_count"), 3);
+      const auto& markers = record.at("cache_breakpoints").as_array();
+      ASSERT_EQ(markers.size(), 3u);
+      EXPECT_EQ(rt::getString(markers[0], "path"), "tools[0]");
+      EXPECT_EQ(rt::getString(markers[1], "path"), "system[1]");
+      EXPECT_EQ(rt::getString(markers[2], "path"), first ? "messages[0].content[0]" : "messages[3].content[0]");
+      for (const auto& marker : markers) EXPECT_EQ(rt::getString(marker, "ttl"), "5m");
+    }
+    EXPECT_EQ(count, 1u);
+  }
+  ASSERT_EQ(prefixes.size(), 2u);
+  EXPECT_EQ(prefixes.front(), prefixes.back());
+  EXPECT(upstream.models.empty() && upstream.paid.empty());
+}
+
 ASYNC_TEST("orchestrator handler: decision telemetry reaches request_terminal without private keys") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA), std::string(SOL), std::string("gpt-6-luna")}, false, true, false);
@@ -1177,6 +1263,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry reaches request_terminal wi
   EXPECT_EQ(rt::getString(*terminal, "request_id"), std::optional<std::string_view>("orchestrator-decision-trace-request"));
   // The candidate's ordinary Responses tail already overwrites `model` with the dispatched model.
   EXPECT_EQ(rt::getString(*terminal, "model"), std::optional<std::string_view>(SOL));
+  EXPECT(!rt::get(*terminal, "cache_breakpoints"));
   const auto* orchestrator_record = rt::getObject(*terminal, "orchestrator");
   ASSERT(orchestrator_record);
   EXPECT_EQ(rt::getString(*orchestrator_record, "ranking_source"), std::optional<std::string_view>("kv"));

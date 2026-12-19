@@ -585,6 +585,73 @@ TEST("the native request builder defaults max_tokens, strips router hints, and r
   EXPECT(!cc::buildClaudeCodeRequest(requestBody(R"({"model":"gpt-5.6-sol","input":"hi"})")).has_value());
 }
 
+TEST("Claude anchors keep the requested TTL, tool order and authoritative post-result reminders") {
+  auto request = requestBody(R"({
+    "model":"claude-opus-5-5","cache_control":{"type":"ephemeral","ttl":"1h"},
+    "tools":[{"type":"function","name":"z"},{"type":"function","name":"a"}],
+    "instructions":"policy","input":[
+      {"role":"developer","content":"static"},
+      {"role":"user","content":"run both"},
+      {"type":"function_call","name":"z","call_id":"z1","arguments":"{}"},
+      {"type":"function_call","name":"a","call_id":"a1","arguments":"{}"},
+      {"role":"developer","content":"before results"},
+      {"type":"function_call_output","call_id":"z1","output":"one"},
+      {"role":"system","content":"between results"},
+      {"type":"function_call_output","call_id":"a1","output":"two"}
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
+  ASSERT(built);
+  const auto& tools = built->body.at("tools").as_array();
+  const auto& system = built->body.at("system").as_array();
+  const auto& messages = built->body.at("messages").as_array();
+  EXPECT_EQ(rt::getString(tools.at(0), "name"), "z");
+  EXPECT_EQ(rt::getString(tools.at(1), "name"), "a");
+  EXPECT(!rt::get(tools.at(0), "cache_control"));
+  EXPECT(!rt::get(system.at(0), "cache_control"));
+  EXPECT_EQ(rt::getString(tools.at(1).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(system.at(1).at("cache_control"), "ttl"), "1h");
+  ASSERT_EQ(messages.size(), 4u);
+  const auto& results = messages.at(2).at("content").as_array();
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(rt::getString(results.at(0), "tool_use_id"), "z1");
+  EXPECT_EQ(rt::getString(results.at(1), "tool_use_id"), "a1");
+  EXPECT_EQ(rt::getString(results.at(1).at("cache_control"), "ttl"), "1h");
+  EXPECT(rt::deepEqual(messages.back(), rt::jsonParse(R"({"role":"system","content":[
+    {"type":"text","text":"before results"},{"type":"text","text":"between results"}]})")));
+  request["model"] = "claude-unknown";
+  const auto other = cc::buildClaudeCodeRequest(request);
+  ASSERT(other);
+  EXPECT_EQ(other->body.at("system").as_array().size(), 4u);
+  EXPECT_EQ(other->body.at("messages").as_array().size(), 3u);
+}
+
+TEST("Claude never supplements explicit policy or exceeds four markers across native sections") {
+  auto request = requestBody(R"({
+    "model":"claude-fable-5-2","prompt_cache_options":{"mode":"explicit"},
+    "tools":[{"type":"function","name":"lookup","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+    "instructions":[{"type":"input_text","text":"rules","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+    "input":[
+      {"role":"user","content":[{"type":"input_text","text":"question","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+      {"role":"developer","content":[{"type":"input_text","text":"hint","cache_control":{"type":"ephemeral","ttl":"5m"}}]},
+      {"role":"assistant","content":"answer"},{"role":"user","content":"more"}
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
+  ASSERT(built);
+  EXPECT_EQ(built->promptCacheMode, "explicit");
+  EXPECT_EQ(built->explicitBreakpointCount, 4);
+  const auto& messages = built->body.at("messages").as_array();
+  EXPECT_EQ(rt::getString(messages.at(1), "role"), "system");
+  EXPECT_EQ(rt::getString(messages.at(1).at("content").at(0).at("cache_control"), "ttl"), "5m");
+  EXPECT(!rt::get(messages.back().at("content").at(0), "cache_control"));
+  request.at("input").as_array().back().as_object()["content"] = rt::jsonParse(
+    R"([{"type":"input_text","text":"extra","cache_control":{"type":"ephemeral"}}])");
+  EXPECT(!cc::buildClaudeCodeRequest(request));
+  const auto none = cc::buildClaudeCodeRequest(requestBody(
+    R"({"model":"claude-fable-5-2","prompt_cache_options":{"mode":"explicit"},"instructions":"rules","input":"hi"})"));
+  ASSERT(none);
+  EXPECT_EQ(rt::jsonStringify(none->body).find("cache_control"), std::string::npos);
+}
+
 TEST("the subscription lane leads its system blocks with the native attribution") {
   cc::BuildClaudeCodeRequestOptions subscriptionOptions;
   subscriptionOptions.systemAttribution = true;

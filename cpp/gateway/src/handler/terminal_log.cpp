@@ -157,6 +157,11 @@ namespace uos::handler::terminal_log {
         terminal.emplace("prompt_cache_key_present", telemetry ? telemetry->promptCacheKeyPresent : false);
         terminal.emplace("prompt_cache_mode", telemetry ? std::string_view(telemetry->promptCacheMode) : "unspecified");
         terminal.emplace("explicit_breakpoint_count", rt::makeNumber(telemetry ? telemetry->explicitBreakpointCount : 0));
+        if (provider == "claude_code" && telemetry && telemetry->claudeCacheBreakpoints) {
+          putOptional("request_started_at_ms", input.requestStartedAtMs);
+          terminal.emplace("cache_breakpoint_count", telemetry->claudeCacheBreakpoints->size());
+          terminal.emplace("cache_breakpoints", *telemetry->claudeCacheBreakpoints);
+        }
         putTelemetry("account_slot", &ResponseTelemetry::accountSlot);
         putOptional("account_cohort_id", accountCohortId);
         putTelemetry("active_generation", &ResponseTelemetry::activeGeneration);
