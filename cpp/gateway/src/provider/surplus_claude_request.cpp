@@ -391,16 +391,27 @@ namespace uos::provider::surplus_claude_request {
     // next assistant (or end the request). Keep tool results together, even
     // when the client interleaves reminders with a parallel batch of results.
     std::vector<NativeMessage> placeSystemMessages(std::vector<NativeMessage> messages, std::vector<JsonRecord>& system, bool explicitPolicy) {
-      // Keep the original projection for caller-selected boundaries (including
-      // mixed TTLs). If an instruction has no legal user turn, all preceding
+      // If an instruction needs the top-level channel, all preceding
       // instructions must stay ahead of it, in their original order.
-      std::size_t topLevelThrough = explicitPolicy ? messages.size() : 0;
+      std::size_t topLevelThrough = 0;
       bool hasReminders = false;
       for (std::size_t i = 1; i < messages.size(); ++i) {
         if (messages[i].role != "system") continue;
         hasReminders = true;
-        if (!explicitPolicy && messages[i - 1].role == "assistant" && (i + 1 == messages.size() || messages[i + 1].role == "assistant"))
+        const bool afterUser = messages[i - 1].role == "user";
+        const bool beforeAssistant = i + 1 == messages.size() || messages[i + 1].role == "assistant";
+        if (explicitPolicy) {
+          // Never move a caller boundary across another user block. Keep
+          // one-hour controls ahead of five-minute controls, but leave a
+          // short-lived reminder after a long-lived tool result in place.
+          if (!afterUser || !beforeAssistant) topLevelThrough = i;
+          for (const auto& block : messages[i].content) {
+            const auto* control = rt::getObject(block, "cache_control");
+            if (control && rt::getString(*control, "ttl") == "1h") topLevelThrough = i;
+          }
+        } else if (!afterUser && beforeAssistant) {
           topLevelThrough = i;
+        }
       }
       if (!hasReminders) return messages;
       std::vector<NativeMessage> placed;
@@ -655,12 +666,18 @@ namespace uos::provider::surplus_claude_request {
         if (stableAnchors) {
           // A changing reminder must not be the only way back to a stable
           // prefix. The tail can only look back 20 blocks on the next turn.
-          if (!tools.empty()) rt::objectSet(tools.back(), "cache_control", json::value(*control));
+          bool marked = false;
+          if (!tools.empty()) {
+            rt::objectSet(tools.back(), "cache_control", json::value(*control));
+            marked = true;
+          }
           for (auto block = system.rbegin(); block != system.rend(); ++block) {
             if (!nonemptyText(*block)) continue;
             rt::objectSet(*block, "cache_control", json::value(*control));
+            marked = true;
             break;
           }
+          if (!last && !marked) return std::nullopt;
         } else {
           if (!last && !system.empty()) last = &system.back();
           if (!last && !tools.empty()) last = &tools.back();

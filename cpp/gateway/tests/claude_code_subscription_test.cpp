@@ -391,7 +391,9 @@ TEST("standard per-family rate limits are captured for API-key credentials") {
 
 TEST("response classification keeps durable exhaustion, transient limits, and auth failures apart") {
   EXPECT(classified(cc::classifyClaudeCodeResponse(200, rt::Headers()), "ok", std::nullopt, std::nullopt, std::nullopt));
-  const rt::Headers durable{{"anthropic-ratelimit-unified-5h-status", "limited"}, {"anthropic-ratelimit-unified-5h-reset", "1783180800"}};
+  const rt::Headers limited{{"anthropic-ratelimit-unified-5h-status", "limited"}, {"anthropic-ratelimit-unified-5h-reset", "1783180800"}};
+  EXPECT_EQ(cc::classifyClaudeCodeResponse(429, limited).kind, "transient_rate_limited");
+  const rt::Headers durable{{"anthropic-ratelimit-unified-5h-status", "rejected"}, {"anthropic-ratelimit-unified-5h-reset", "1783180800"}};
   EXPECT(classified(cc::classifyClaudeCodeResponse(429, durable), "durable_exhaustion",
                     quota::ClaudeCodeQuotaExhaustion{.window = "5h", .reset_at_ms = 1'783'180'800'000}, std::nullopt, std::nullopt));
   const rt::Headers utilizationFull{{"anthropic-ratelimit-unified-7d-utilization", "1"}, {"anthropic-ratelimit-unified-7d-reset", "1783180800"}};
@@ -640,7 +642,8 @@ TEST("Claude never supplements explicit policy or exceeds four markers across na
   EXPECT_EQ(built->promptCacheMode, "explicit");
   EXPECT_EQ(built->explicitBreakpointCount, 4);
   const auto& messages = built->body.at("messages").as_array();
-  EXPECT_EQ(rt::getString(built->body.at("system").at(1).at("cache_control"), "ttl"), "5m");
+  EXPECT_EQ(rt::getString(messages.at(1), "role"), "system");
+  EXPECT_EQ(rt::getString(messages.at(1).at("content").at(0).at("cache_control"), "ttl"), "5m");
   EXPECT(!rt::get(messages.back().at("content").at(0), "cache_control"));
   request.at("input").as_array().back().as_object()["content"] = rt::jsonParse(
     R"([{"type":"input_text","text":"extra","cache_control":{"type":"ephemeral"}}])");
@@ -652,6 +655,7 @@ TEST("Claude never supplements explicit policy or exceeds four markers across na
 }
 
 TEST("Claude cache anchors skip empty instructions and keep unplaceable reminders in order") {
+  EXPECT(!cc::buildClaudeCodeRequest(requestBody(R"({"model":"claude-fable-5-2","input":[{"role":"user","content":[]}]})")));
   const auto empty = cc::buildClaudeCodeRequest(requestBody(
     R"({"model":"claude-opus-5-5","instructions":"","input":"hello"})"));
   ASSERT(empty);
@@ -685,6 +689,23 @@ TEST("Claude keeps an explicit long-lived reminder before a short-lived user bre
   EXPECT_EQ(built->explicitBreakpointCount, 2);
   EXPECT_EQ(rt::getString(built->body.at("system").at(0).at("cache_control"), "ttl"), "1h");
   EXPECT_EQ(rt::getString(built->body.at("messages").at(0).at("content").at(1).at("cache_control"), "ttl"), "5m");
+}
+
+TEST("a short-lived Claude reminder stays after a long-lived tool result") {
+  const auto built = cc::buildClaudeCodeRequest(requestBody(R"({
+    "model":"claude-fable-5-2","input":[
+      {"role":"user","content":"question"},
+      {"type":"function_call","name":"run","call_id":"c","arguments":"{}"},
+      {"type":"function_call_output","call_id":"c","output":"result","cache_control":{"type":"ephemeral","ttl":"1h"}},
+      {"role":"developer","content":[{"type":"input_text","text":"reminder","prompt_cache_breakpoint":{"mode":"explicit"}}]}
+    ]})"));
+  ASSERT(built);
+  EXPECT_EQ(built->explicitBreakpointCount, 2);
+  EXPECT(!rt::get(built->body, "system"));
+  const auto& messages = built->body.at("messages").as_array();
+  EXPECT_EQ(rt::getString(messages.at(2).at("content").at(0).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(messages.at(3), "role"), "system");
+  EXPECT(rt::deepEqual(messages.at(3).at("content").at(0).at("cache_control"), rt::jsonParse(R"({"type":"ephemeral"})")));
 }
 
 TEST("the subscription lane leads its system blocks with the native attribution") {

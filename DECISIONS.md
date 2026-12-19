@@ -2,7 +2,7 @@
 
 ## 2026-12-19 — Stable Claude conversation prefixes
 
-On the direct Claude Code path, Fable 5.2 and Opus 5.5 keep leading instructions in the top-level system prompt. With implicit caching, later developer and system reminders use [native system messages](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) after the complete user or tool-result turn and before the next assistant. This keeps their authority and avoids splitting tool-result batches. A reminder without a user turn to attach to and all earlier reminders retain their original top-level order. Explicit cache policies, other models and resellers retain the previous instruction placement.
+On the direct Claude Code path, Fable 5.2 and Opus 5.5 keep leading instructions in the top-level system prompt. Later developer and system reminders use [native system messages](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) after the complete user or tool-result turn and before the next assistant. This keeps their authority and avoids splitting tool-result batches. A reminder without a user turn to attach to and all earlier reminders retain their original top-level order. Explicit controls keep the longer TTL first and never move behind later user content. Other models and resellers retain their previous instruction placement.
 
 Implicit caching marks the last tool, the end of the leading system prefix and the last eligible non-system message block when available. The default stays five minutes. Explicit controls and explicit mode without markers retain caller ownership. A pinned orchestrator probe reproduced a full rewrite after 2.5 seconds when a reminder was appended, followed by a full hit on identical input.
 
