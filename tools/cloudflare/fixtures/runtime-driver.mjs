@@ -263,7 +263,7 @@ const signPassport = async (code) => {
   const now = Math.floor(Date.now() / 1000);
   const admin = code.startsWith("admin");
   const claims = {
-    iss: "https://passport.ubq.fi",
+    iss: "https://auth.ubq.fi",
     sub: `fixture-${code}`,
     handle: admin ? "fixture-admin" : "fixture-user",
     isAdmin: admin,

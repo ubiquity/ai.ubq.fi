@@ -1171,7 +1171,7 @@ fn audit_never_persists_credential_material() -> TestResult {
         token: Some(Secret::new("passport-jwt-must-not-persist".into())),
         method: AuthMethod::PassportSession {
             claims: gateway_auth::passport::PassportClaims {
-                iss: "https://passport.ubq.fi".into(),
+                iss: "https://auth.ubq.fi".into(),
                 sub: "passport-subject".into(),
                 handle: "passport-handle".into(),
                 is_admin: true,

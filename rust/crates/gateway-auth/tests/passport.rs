@@ -30,7 +30,7 @@ fn login_redirect_contains_the_exact_fixed_authorize_contract() -> TestResult {
     let location = url::Url::parse(&response.headers["location"]).must()?;
     assert_eq!(
         location.origin().ascii_serialization(),
-        "https://passport.ubq.fi"
+        "https://auth.ubq.fi"
     );
     assert_eq!(location.path(), "/authorize");
     let query = location.query_pairs().collect::<BTreeMap<_, _>>();

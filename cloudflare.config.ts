@@ -1,4 +1,4 @@
-import { bindings, defineConfig, exports } from "cf/config";
+import { bindings, defineConfig, exports, triggers } from "cf/config";
 
 const workerName = "uos-ai-rust-candidate";
 
@@ -15,15 +15,15 @@ export default defineConfig({
       GatewayAuthority: exports.durableObject({ storage: "sqlite" }),
       InitialControlInstaller: exports.worker(),
     },
+    triggers: [triggers.fetch({ pattern: "rust-candidate.ai.ubq.fi/*", zone: "ubq.fi" }), triggers.fetch({ pattern: "ai.ubq.fi/*", zone: "ubq.fi" })],
     env: {
       AUTHORITY: bindings.durableObject({ worker: workerName, exportName: "GatewayAuthority" }),
       ASSETS: bindings.assets(),
-      // Isolated rust-candidate direct-provider path. Production ai.ubq.fi keeps
-      // its provider credentials on the VPS. This Worker never holds a Codex
-      // refresh token: the optional UOS_NATIVE_CARRIER secret pins the HTTPS
-      // origin, the transport identity and the fixed renewal-owner registry of
-      // the one native owner that keeps Codex credential custody and performs
-      // refresh. It is set by the operator with `cf workers secrets update`
+      // Cloudflare can serve ai.ubq.fi while the VPS is unavailable. This Worker
+      // never holds a Codex refresh token: the optional UOS_NATIVE_CARRIER
+      // secret pins the HTTPS origin, transport identity and fixed renewal-owner
+      // registry of the one native owner that keeps Codex credential custody and
+      // performs refresh. It is set by the operator with `cf workers secrets update`
       // once that owner exists; the pinned cf CLI treats every declared secret
       // as required, so it is deliberately not declared here.
       UOS_AI_TOKEN: bindings.secret(),

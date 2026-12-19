@@ -3,8 +3,8 @@ use crate::binding::Binding;
 use gateway_core::error::GatewayError;
 use std::future::Future;
 
-pub const PASSPORT_SESSION_URL: &str = "https://passport.ubq.fi/api/auth/sso/session";
-pub const PASSPORT_SESSION_REVOKE_URL: &str = "https://passport.ubq.fi/api/auth/sso/session/revoke";
+pub const PASSPORT_SESSION_URL: &str = "https://auth.ubq.fi/api/auth/sso/session";
+pub const PASSPORT_SESSION_REVOKE_URL: &str = "https://auth.ubq.fi/api/auth/sso/session/revoke";
 /// Source `readJson` bound for an introspection reply.
 pub const PASSPORT_SESSION_MAX_BYTES: usize = 65_536;
 

@@ -361,7 +361,7 @@ fn logout_revokes_local_authority_first_and_rejects_foreign_origins() -> TestRes
     assert_eq!(store.rows.borrow().len(), 0);
     assert_eq!(
         host.session_calls.borrow().as_slice(),
-        ["https://passport.ubq.fi/api/auth/sso/session/revoke"]
+        ["https://auth.ubq.fi/api/auth/sso/session/revoke"]
     );
     let response = run(auth.handle_auth_route(&same)).must()?.must()?;
     assert_eq!(

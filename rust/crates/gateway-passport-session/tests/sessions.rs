@@ -171,7 +171,7 @@ impl SessionHost for Host<'_> {
         if call.is_revoke() {
             assert_eq!(
                 call.url(),
-                "https://passport.ubq.fi/api/auth/sso/session/revoke"
+                "https://auth.ubq.fi/api/auth/sso/session/revoke"
             );
             self.revokes.set(self.revokes.get() + 1);
             let status = if self.status.get() == 200 {
@@ -184,7 +184,7 @@ impl SessionHost for Host<'_> {
                 body: Vec::new(),
             });
         }
-        assert_eq!(call.url(), "https://passport.ubq.fi/api/auth/sso/session");
+        assert_eq!(call.url(), "https://auth.ubq.fi/api/auth/sso/session");
         self.reads.set(self.reads.get() + 1);
         if self.revoke_during_read.get() {
             self.store.rows.borrow_mut().clear();

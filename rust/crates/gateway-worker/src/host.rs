@@ -52,8 +52,9 @@ pub fn auth_config(env: &Env) -> AuthConfig {
         .collect();
     // The entrypoint independently validates the compile-time full Git identity.
     let mut config = AuthConfig::from_source_values(&values, true);
-    // This Rust Worker deployment targets the isolated candidate. Trust comes
-    // from its fixed composition, never a request header or discovered origin.
+    // This Rust Worker deployment serves the candidate and ai.ubq.fi fallback
+    // route. Trust comes from its fixed composition, never a request header or
+    // discovered origin.
     config.candidate_passkeys = true;
     config
         .extra_relay_origins

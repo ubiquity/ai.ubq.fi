@@ -6,6 +6,14 @@ higher authority.
 
 Provider routing decisions are maintained separately in `docs/provider-decision-journal.md`.
 
+## Cloudflare gateway verifies Passport at auth.ubq.fi - 2026-12-19
+
+The Cloudflare-hosted AI gateway uses `https://auth.ubq.fi` for browser authorization, SSO exchange, JWKS verification, and persistent session introspection and revocation. `passport.ubq.fi` remains only the compatibility redirect and is not a token issuer. Browser login uses client `ai`, origin `https://ai.ubq.fi`, and redirect URI `https://ai.ubq.fi/auth/callback`.
+
+Reason: the VPS is unavailable for the foreseeable future and the Cloudflare Passport Worker is the canonical identity service. Keeping the retired issuer caused the gateway to reject valid Cloudflare-issued tokens. The Worker keeps the `rust-candidate.ai.ubq.fi/*` route and adds `ai.ubq.fi/*` so production traffic can use the Cloudflare-hosted gateway while the VPS is unavailable; this is a traffic switch with no identity-store migration or old-issuer compatibility.
+
+Reversal risk: returning to the redirect host as the issuer breaks sign-in against the canonical Worker. Accepting both issuers would retain trust in a retired origin and is not allowed.
+
 ## Direct Claude Messages omits the unsupported hosted web_search - 2026-11-05
 
 The direct Claude subscription and native Messages lane omits every hosted `web_search` declaration from the upstream request instead of rejecting the whole turn. This includes Codex's default `external_web_access:true` declaration, which the TUI restores after a per-thread disable. Function, namespace, MCP and other representable tools remain unchanged. Surplus and other reseller adapters retain their existing rejection of an enabled hosted declaration.

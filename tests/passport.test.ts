@@ -10,7 +10,7 @@ import { setKvForTest } from "../src/kv.ts";
 import { base64UrlEncode } from "../src/utils.ts";
 
 const ORIGIN = "https://ai.ubq.fi";
-const ISSUER = "https://passport.ubq.fi";
+const ISSUER = "https://auth.ubq.fi";
 const SESSION_COOKIE = "__Host-uos_ai_passport_session";
 const STATE_COOKIE = "__Host-uos_ai_passport_state";
 const VERIFIER_COOKIE = "__Host-uos_ai_passport_verifier";
