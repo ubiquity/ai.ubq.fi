@@ -24,7 +24,7 @@ import { createAdminSnapshotCache } from "./admin-cache.js?v=admin-indexeddb-cac
 import { bindForegroundRefresh } from "./foreground-refresh.js";
 import { setReasoningPlaceholder, updateReasoningSelectForModel } from "./reasoning-select.js";
 import { toast } from "./toast.js?v=passport-design-20260922";
-import { createSupervisorView } from "./admin-supervisor.js?v=unified-subscriptions-20261130";
+import { createSupervisorView } from "./admin-supervisor.js?v=admin-ui-slop-20261219";
 const STORAGE_KEYS = {
   rememberToken: AUTH_STORAGE_KEYS.rememberToken,
   token: AUTH_STORAGE_KEYS.token,
@@ -428,9 +428,14 @@ let kernelPolicyState = {
   repoLimits: new Map(),
 };
 
+const RESTING_BADGE_LABELS = new Set(["idle", "not loaded", "waiting", "not checked", "not sampled"]);
 const setBadge = (badge, state, text) => {
+  const label = String(text ?? "").trim();
+  const resting = !label || RESTING_BADGE_LABELS.has(label.toLowerCase());
   badge.dataset.state = state;
-  badge.textContent = text;
+  if (resting) badge.dataset.resting = "true";
+  else delete badge.dataset.resting;
+  badge.textContent = resting ? "" : text;
 };
 
 const loadingStatusElements = {
@@ -1148,7 +1153,8 @@ const renderGeminiQuota = (snapshot) => {
   const observed = snapshot?.status === "observed";
   const buckets = observed ? Object.entries(snapshot.quota) : [];
   const refreshSupported = snapshot?.refresh_supported === true;
-  const age = typeof snapshot?.age_ms === "number" ? ` · Observed ${formatGeminiQuotaAge(snapshot.age_ms)}` : "";
+  const age = typeof snapshot?.age_ms === "number" ? `Observed ${formatGeminiQuotaAge(snapshot.age_ms)}` : "";
+  const ageSuffix = age ? ` · ${age}` : "";
   geminiQuotaCard.hidden = buckets.length === 0 && !refreshSupported;
   geminiQuotaRefresh.hidden = !refreshSupported;
   geminiQuotaStatus.hidden = !geminiQuotaCard.hidden || snapshot === null;
@@ -1164,16 +1170,24 @@ const renderGeminiQuota = (snapshot) => {
         observed: "Gemini subscription reported no quota buckets",
       }[snapshot?.status] ?? "Local Gemini subscription snapshot unavailable";
     if (geminiQuotaCard.hidden) {
-      if (snapshot !== null) geminiQuotaStatus.textContent = `Gemini subscription · ${message}${age}`;
+      if (snapshot !== null) geminiQuotaStatus.textContent = `Gemini subscription · ${message}${ageSuffix}`;
     } else {
       setBadge(geminiQuotaBadge, "unknown", message);
-      geminiQuotaDetails.textContent = `Antigravity subscription · ${message}${age}`;
+      geminiQuotaDetails.textContent = `Antigravity subscription · ${message}${ageSuffix}`;
     }
     return;
   }
   const stale = snapshot.age_ms >= 300_000;
   setBadge(geminiQuotaBadge, stale ? "unknown" : "ok", stale ? "Stale observation" : "Local observation");
-  geminiQuotaDetails.textContent = `Antigravity subscription · ${snapshot.plan_tier ?? "Plan not reported"}${age} (${formatCapacityTimestamp(snapshot.observed_at_ms)})`;
+  const planTier =
+    typeof snapshot.plan_tier === "string" &&
+    snapshot.plan_tier.trim() &&
+    snapshot.plan_tier.trim().toLowerCase() !== "antigravity subscription"
+      ? snapshot.plan_tier.trim()
+      : "";
+  geminiQuotaDetails.textContent = [planTier, age, formatCapacityTimestamp(snapshot.observed_at_ms)]
+    .filter(Boolean)
+    .join(" · ");
   geminiQuotaBuckets.append(...buckets.map((bucket) => renderGeminiQuotaBucket(bucket, snapshot)));
 };
 
@@ -1945,12 +1959,12 @@ const claudeHistorySummary = (snapshot, nowMs) => {
     (point) => point.account_id === accountId && isClaudeHeaderCapacityPoint(point)
   );
   if (!points.length)
-    return `Claude history: waiting for actual upstream quota observations; no backfill.${view.truncated ? " INCOMPLETE: scan truncated." : ""}`;
+    return `Waiting for Claude quota observations. Missing history is not backfilled.${view.truncated ? " History is incomplete." : ""}`;
   const times = points
     .map((point) => point.source_observed_at_ms)
     .filter((time) => typeof time === "number" && Number.isFinite(time));
   const last = times.length ? Math.max(...times) : null;
-  return `Claude: ${points.length} retained header observations · last observed ${formatCapacityTimestamp(last)}${last === null ? " · observation time unknown" : nowMs - last > view.stale_after_ms ? " · stale" : ""}${view.truncated ? " · INCOMPLETE: scan truncated" : ""} · downsampled to at most 6 events per 15-minute account/cohort bucket; latest 200 markers per window. Observed is gateway response-header receipt, not the provider clock. Gaps and reset/cohort changes are not interpolated.`;
+  return `Claude: ${points.length} observation${points.length === 1 ? "" : "s"} · last observed ${formatCapacityTimestamp(last)}${last === null ? " · observation time unknown" : nowMs - last > view.stale_after_ms ? " · stale" : ""}${view.truncated ? " · history incomplete" : ""}. Times are when the gateway received response headers; gaps are not interpolated.`;
 };
 
 const capacityChartFailureIsDowntime = (source) =>
@@ -2924,7 +2938,7 @@ const renderProviderCapacityChart = (snapshot, sources, fiveXxBuckets = []) => {
     preserveAspectRatio: "xMinYMin meet",
     role: "img",
     "aria-label":
-      "Observed Codex and Claude provider capacity and cached input percentage over seven days; missing Claude observations and identity/reset gaps are not interpolated",
+      "Observed Codex and Claude capacity and cached input over seven days; missing observations and resets are not interpolated",
     focusable: "false",
   });
   svg.dataset.capacityChartSvg = "";
@@ -3672,7 +3686,7 @@ const subscriptionSelectionIdProvider = (selectionId) => {
   return "";
 };
 const claudeCredentialSourceLabel = (source) => {
-  if (source === "kv") return "Stored in KV";
+  if (source === "kv") return "Gateway settings";
   if (source === "CLAUDE_API_KEY") return "Environment · CLAUDE_API_KEY";
   if (source === "CLAUDE_CODE_OAUTH_TOKEN") return "Environment · CLAUDE_CODE_OAUTH_TOKEN";
   return source ? String(source) : "Not configured";
@@ -3738,10 +3752,16 @@ const renderAccessSubscriptions = () => {
   if (!latestSubscriptions) {
     const empty = document.createElement("p");
     empty.dataset.empty = "access-subscriptions";
-    empty.textContent = subscriptionsError || "Subscription accounts are not loaded.";
+    empty.textContent =
+      subscriptionsError ||
+      (subscriptionsLoading ? "Loading subscription accounts..." : "Subscription accounts are not loaded.");
     accessSubscriptions.append(empty);
     if (accessSubscriptionsUpdated)
-      accessSubscriptionsUpdated.textContent = subscriptionsError ? "Unavailable" : "Not loaded";
+      accessSubscriptionsUpdated.textContent = subscriptionsError
+        ? "Unavailable"
+        : subscriptionsLoading
+          ? "Loading..."
+          : "Not loaded";
     return;
   }
   for (const meta of SUBSCRIPTION_PROVIDERS) {
@@ -4038,18 +4058,14 @@ const subscriptionAddForm = (providerId) => {
     auth.required = true;
     auth.placeholder = '{ "tokens": { "access_token": "...", "refresh_token": "...", "account_id": "..." } }';
     grid.append(
-      field(
-        "Codex auth.json",
-        auth,
-        "Paste a fresh auth.json. It is sent directly to the gateway and is never placed in the browser snapshot cache."
-      )
+      field("Codex auth.json", auth, "Paste a Codex auth.json. The credential is stored on the gateway.")
     );
   } else if (providerId === "claude_code") {
     grid.append(
       field(
         "Credential",
         textInput("credential", { type: "password", placeholder: "sk-ant-..." }),
-        "An Anthropic Console API key or Claude Code OAuth token. Import does not grant access."
+        "Anthropic Console API key or Claude Code OAuth token. Importing does not grant access."
       ),
       field("Local label (optional)", textInput("label", { placeholder: "Team account" })),
       field("Workspace id (optional)", textInput("workspace_id", { placeholder: "wrkspc_..." }))
@@ -4066,12 +4082,12 @@ const subscriptionAddForm = (providerId) => {
       field(
         "Credential document (JSON)",
         credentialDocument,
-        "Paste one credential document. It is parsed in the browser and sent directly to the gateway; JSON takes precedence over the fields below."
+        "Paste one Antigravity credential JSON. JSON takes precedence over the fields below."
       ),
       field(
         "Access token",
         textInput("access_token", { type: "password" }),
-        "The gateway-owned access token is stored server-side and never returned in account views."
+        "Stored by the gateway; account views do not display it."
       ),
       field("Refresh token (optional)", textInput("refresh_token", { type: "password" })),
       field(
@@ -4106,8 +4122,7 @@ const claudeAccessPolicy = () => {
   body.dataset.subscriptionAccessBody = "";
   const help = document.createElement("p");
   help.dataset.fieldHelp = "";
-  help.textContent =
-    "Allowed API key IDs are global to Claude Code. Empty denies everyone; saving clears the staged draft.";
+  help.textContent = "Applies to all Claude Code access. An empty list denies every API key.";
   const input = document.createElement("textarea");
   input.rows = 3;
   input.dataset.claudeAccessInput = "";
@@ -4123,12 +4138,12 @@ const claudeAccessPolicy = () => {
   const source = document.createElement("p");
   source.dataset.fieldHelp = "";
   source.textContent = access
-    ? `Access source: ${access.source === "kv" ? "stored policy" : "environment"} · ${
+    ? `${access.source === "kv" ? "Managed here" : "Set by environment"} · ${
         access.allowed_key_ids?.length ?? 0
       } allowed key IDs.`
     : latestClaudeAdminState
-      ? "Access policy unavailable on this server."
-      : "Access policy loading.";
+      ? "Access policy unavailable."
+      : "Loading access policy...";
   const actions = document.createElement("div");
   actions.dataset.actionRow = "";
   const save = document.createElement("button");
@@ -4169,7 +4184,7 @@ const subscriptionAccountRow = (providerId, account, accounts) => {
   }
   const hint = document.createElement("span");
   hint.dataset.subscriptionHint = "";
-  hint.textContent = account.hint ? `Masked key ${account.hint}` : "Masked credential not reported";
+  hint.textContent = account.hint ? `Key ${account.hint}` : "No credential preview";
   identity.append(title, hint);
   const stateBadge = document.createElement("span");
   stateBadge.dataset.badge = "";
@@ -4472,7 +4487,7 @@ const clearClaudeSubscriptionGuards = async (accountId) => {
   const accountCohortId = legacyAccount?.account_cohort_id;
   if (typeof accountCohortId !== "string" || !accountCohortId) {
     toast.error("Clear guards unavailable", {
-      description: "Refresh the Claude account metadata so its generation is known.",
+      description: "Refresh the Claude account, then try again.",
     });
     return;
   }
@@ -6779,7 +6794,6 @@ const appendUsagePill = (container, label, value = "", options = {}) => {
 const SPARKLINE_MIN_WIDTH = 240;
 const SPARKLINE_HEIGHT = 96;
 const SPARKLINE_PAD_Y = 6;
-let sparklineCounter = 0;
 const buildUsageSparkline = (usage, options = {}) => {
   const dailyKey = options.dailyKey ?? "daily_requests";
   const daily = Array.isArray(usage?.[dailyKey]) ? usage[dailyKey] : null;
@@ -6839,58 +6853,12 @@ const buildUsageSparkline = (usage, options = {}) => {
   const avgPath = avgPoints.map((point, index) => `${index === 0 ? "M" : "L"}${point.x},${point.y}`).join(" ");
 
   const svg = document.createElementNS("http://www.w3.org/2000/svg", "svg");
-  const gradientId = `sparkline-${++sparklineCounter}`;
-  const areaGradientId = `${gradientId}-area`;
   svg.setAttribute("viewBox", `0 0 ${width} ${height}`);
   svg.setAttribute("width", String(width));
   svg.setAttribute("height", String(height));
   svg.setAttribute("preserveAspectRatio", "none");
   svg.setAttribute("role", "img");
   svg.setAttribute("aria-label", `Last ${count} days ${options.ariaLabel ?? "requests"}`);
-
-  const defs = document.createElementNS("http://www.w3.org/2000/svg", "defs");
-  const gradient = document.createElementNS("http://www.w3.org/2000/svg", "linearGradient");
-  gradient.setAttribute("id", gradientId);
-  gradient.setAttribute("x1", "0");
-  gradient.setAttribute("y1", "0");
-  gradient.setAttribute("x2", "1");
-  gradient.setAttribute("y2", "0");
-
-  const stopStart = document.createElementNS("http://www.w3.org/2000/svg", "stop");
-  stopStart.setAttribute("offset", "0%");
-  stopStart.style.setProperty("stop-color", "var(--accent)");
-  stopStart.setAttribute("stop-opacity", "0");
-
-  const stopEnd = document.createElementNS("http://www.w3.org/2000/svg", "stop");
-  stopEnd.setAttribute("offset", "100%");
-  stopEnd.style.setProperty("stop-color", "var(--accent)");
-  stopEnd.setAttribute("stop-opacity", "0.9");
-
-  gradient.appendChild(stopStart);
-  gradient.appendChild(stopEnd);
-
-  const areaGradient = document.createElementNS("http://www.w3.org/2000/svg", "linearGradient");
-  areaGradient.setAttribute("id", areaGradientId);
-  areaGradient.setAttribute("x1", "0");
-  areaGradient.setAttribute("y1", "0");
-  areaGradient.setAttribute("x2", "0");
-  areaGradient.setAttribute("y2", "1");
-
-  const areaStart = document.createElementNS("http://www.w3.org/2000/svg", "stop");
-  areaStart.setAttribute("offset", "0%");
-  areaStart.style.setProperty("stop-color", "var(--accent)");
-  areaStart.setAttribute("stop-opacity", "0.24");
-
-  const areaEnd = document.createElementNS("http://www.w3.org/2000/svg", "stop");
-  areaEnd.setAttribute("offset", "100%");
-  areaEnd.style.setProperty("stop-color", "var(--accent)");
-  areaEnd.setAttribute("stop-opacity", "0");
-
-  areaGradient.appendChild(areaStart);
-  areaGradient.appendChild(areaEnd);
-  defs.appendChild(gradient);
-  defs.appendChild(areaGradient);
-  svg.appendChild(defs);
 
   [0.25, 0.5, 0.75].forEach((offset) => {
     const y = baseline - drawHeight * offset;
@@ -6918,7 +6886,8 @@ const buildUsageSparkline = (usage, options = {}) => {
 
   const area = document.createElementNS("http://www.w3.org/2000/svg", "path");
   area.setAttribute("d", areaPath);
-  area.setAttribute("fill", `url(#${areaGradientId})`);
+  area.style.fill = "var(--accent)";
+  area.setAttribute("fill-opacity", "0.2");
   area.dataset.usageSparkArea = "area";
   svg.appendChild(area);
 
@@ -6935,7 +6904,7 @@ const buildUsageSparkline = (usage, options = {}) => {
   const linePathEl = document.createElementNS("http://www.w3.org/2000/svg", "path");
   linePathEl.setAttribute("d", linePath);
   linePathEl.setAttribute("fill", "none");
-  linePathEl.setAttribute("stroke", `url(#${gradientId})`);
+  linePathEl.style.stroke = "var(--accent)";
   linePathEl.setAttribute("stroke-width", "2.2");
   linePathEl.setAttribute("stroke-linecap", "round");
   linePathEl.setAttribute("stroke-linejoin", "round");
@@ -7937,13 +7906,13 @@ const renderKeys = (keys, view = "all") => {
     const paidFallbackWarning = document.createElement("p");
     paidFallbackWarning.dataset.paidFallbackWarning = "warning";
     paidFallbackWarning.textContent =
-      "Enabling fallback can send prompts, code, tools, and attachments to Metered. Pricing is checked only when this key is enabled; re-enabling checks it again. Ordinary requests never recheck it.";
+      "Enabling fallback can send prompts, code, tools, and attachments to Metered. Pricing is checked when fallback is enabled.";
 
     const paidFallbackLimitControl = document.createElement("div");
     paidFallbackLimitControl.dataset.limitControl = "true";
     const paidFallbackLimitHelp = document.createElement("small");
     paidFallbackLimitHelp.dataset.fieldHelp = "true";
-    paidFallbackLimitHelp.textContent = "Unchecked uses the finite credit cap; checked removes the window cap.";
+    paidFallbackLimitHelp.textContent = "Leave unchecked to use the credit cap. Check to remove the window cap.";
 
     paidFallbackLimitControl.appendChild(paidFallbackLimitField);
     paidFallbackLimitControl.appendChild(paidLimitUnlimited.label);
@@ -8911,7 +8880,7 @@ const loadAdminErrors = async () => {
     renderAdminErrors(records);
     renderErrorsRetention(data);
     errorsLoadedAt = Date.now();
-    setBadge(errorsBadge, records.length ? "bad" : "ok", `${records.length} errors`);
+    setBadge(errorsBadge, records.length ? "bad" : "ok", formatPlural(records.length, "error"));
     errorsUpdated.textContent = `Updated ${formatDate(errorsLoadedAt)}`;
   } catch (error) {
     if (loadId !== errorsLoadId) return;
@@ -9648,7 +9617,7 @@ const loadKeyChanges = async (options = {}) => {
       options.append
         ? `Showing ${formatPlural(events.length, "older change")}`
         : `${formatPlural(events.length, "change")} shown`
-    } · retained ${retentionDays} days · audit coverage begins at deployment`;
+    } · retained ${retentionDays} days`;
     setBadge(keyChangesBadge, "ok", options.append ? "Loaded older" : formatPlural(events.length, "change"));
   } catch {
     setBadge(keyChangesBadge, "bad", "Offline");
@@ -10375,7 +10344,7 @@ const modelsCatalogWarning = () => {
   const warnings = [];
   if (unconfigured.length) {
     warnings.push(
-      `Inference is disabled for ${unconfigured.join(", ")} until provider credentials are configured. The discovered models remain listed.`
+      `Add credentials for ${unconfigured.join(", ")} to enable inference. The discovered models remain listed.`
     );
   }
   if (unavailable.length) {
@@ -10414,11 +10383,11 @@ const modelsMetadataStatus = () => {
   if (enrichment && enrichment.configured !== false) {
     const rows = formatNumber(enrichment.count ?? 0);
     const updatedAt = toNumber(enrichment.updated_at_ms);
-    if (!updatedAt) statuses.push(`Model metadata: ${rows} rows enriched, not fetched yet.`);
+    if (!updatedAt) statuses.push(`Model metadata: ${rows} models, not fetched yet.`);
     else {
       const minutes = Math.max(0, Math.round((Date.now() - updatedAt) / 60_000));
       const ago = minutes === 0 ? "just now" : minutes === 1 ? "1 minute ago" : `${formatNumber(minutes)} minutes ago`;
-      statuses.push(`Model metadata: ${rows} rows enriched, updated ${ago}.`);
+      statuses.push(`Model metadata: ${rows} models updated ${ago}.`);
     }
   }
   for (const entry of providerRoster) {
@@ -10426,7 +10395,7 @@ const modelsMetadataStatus = () => {
     if (source?.configured !== false || toNumber(source.count) <= 0) continue;
     const rows = formatNumber(source.count);
     const updatedAt = toNumber(source.updated_at_ms);
-    if (!updatedAt) statuses.push(`${entry.label}: ${rows} models discovered, not fetched yet.`);
+    if (!updatedAt) statuses.push(`${entry.label}: ${rows} models; metadata not fetched yet.`);
     else {
       const minutes = Math.max(0, Math.round((Date.now() - updatedAt) / 60_000));
       const ago = minutes === 0 ? "just now" : minutes === 1 ? "1 minute ago" : `${formatNumber(minutes)} minutes ago`;
@@ -11036,8 +11005,8 @@ const providerHealthFor = (entry) => {
 
 const providerRoutingText = (id, checked) => {
   if (checked !== isProviderChecked(id, providersSavedSelection))
-    return checked ? "Allow routing on save" : "Block routing on save";
-  return checked ? "Routing allowed" : "Routing blocked";
+    return checked ? "Enable routing on save" : "Disable routing on save";
+  return checked ? "Routing enabled" : "Routing disabled";
 };
 
 const buildProviderOption = (entry) => {
@@ -11081,7 +11050,11 @@ const buildProviderOption = (entry) => {
   if (health) {
     const healthBadge = document.createElement("span");
     healthBadge.dataset.providerHealthBadge = health.state ?? "unknown";
-    healthBadge.textContent = health.configured === false ? "Not configured" : `Health ${health.state ?? "unknown"}`;
+    const healthLabel = health.state ? providerStateLabel(health) : "unknown";
+    healthBadge.textContent =
+      health.configured === false
+        ? "Not configured"
+        : `${healthLabel.charAt(0).toUpperCase()}${healthLabel.slice(1)}`;
     badges.append(healthBadge);
   }
   body.append(badges);
@@ -11175,7 +11148,7 @@ const invalidateProviderSelection = (message) => {
 
 const providersEmptyWarning = () =>
   providerRoster.length && providersSelectionIsEmpty()
-    ? "Nothing is checked. An empty selection removes the filter instead of disabling everything, so check the providers that should stay active."
+    ? "Nothing is checked. Saving an empty selection removes the filter and allows every configured provider."
     : "";
 
 const providersRoutingWarnings = () => {
@@ -11184,16 +11157,16 @@ const providersRoutingWarnings = () => {
   const codex = providerCodexSelection();
   if (!providerSelection.has("codex") && codex.total && codex.selected > 0) {
     warnings.push(
-      `Codex is limited to ${formatNumber(codex.selected)} of ${formatNumber(
+      `Only ${formatNumber(codex.selected)} of ${formatNumber(
         codex.total
-      )} subscriptions; the other accounts stay unused.`
+      )} Codex subscriptions are enabled; the rest stay unused.`
     );
   }
   if (!isProviderChecked("codex")) {
-    warnings.push("Codex is off; Codex subscription capacity stays unused.");
+    warnings.push("Codex is off, so its subscription capacity is unused.");
   }
   if (!isProviderChecked("surplus") && !isProviderChecked("openlux")) {
-    warnings.push("Both paid tiers are off; no paid fallback is available after subscription routing.");
+    warnings.push("Both paid tiers are off, so no paid fallback is available after subscriptions are exhausted.");
   }
   return warnings;
 };
@@ -11211,9 +11184,9 @@ const providersHealthWarning = () => {
   const labels = missing.map((entry) => entry.label ?? entry.id);
   return `${labels.join(", ")} ${
     labels.length === 1 ? "is" : "are"
-  } allowed without a configured credential, so requests to ${
+  } enabled without credentials. Requests to ${
     labels.length === 1 ? "it" : "them"
-  } will fail until a key is stored.`;
+  } will fail until a key is added.`;
 };
 
 const updateProvidersStatus = () => {
@@ -11246,7 +11219,7 @@ const updateProvidersStatus = () => {
   } else if (selected === 0) {
     providersSummary.textContent = "Nothing checked. Select the providers the gateway may use.";
   } else if (!filterActive) {
-    providersSummary.textContent = "No provider filter is saved. The gateway can route to any configured provider.";
+    providersSummary.textContent = "No provider filter is saved. Any configured provider may be used.";
   } else {
     const allowedList = allowedLabels.length ? ` · ${allowedLabels.join(", ")}` : "";
     providersSummary.textContent =

@@ -18,28 +18,19 @@ body[data-page="admin"] #view-supervisor [data-supervisor-controls] select {
   width: 100%;
 }
 
-/* The shared [data-muted] micro-label style is for labels, but these lines are sentences:
-   they stay sentence case at a legible size instead of shouting in tracked caps. */
+/* Shared label typography comes from admin.css; sentences stay calmer in weight. */
 body[data-page="admin"] #supervisor-summary,
 body[data-page="admin"] #supervisor-updated,
 body[data-page="admin"] #supervisor-follow-status,
 body[data-page="admin"] #supervisor-brief-status {
   color: var(--muted);
   font-weight: 500;
-  letter-spacing: normal;
-  text-transform: none;
 }
 
 /* Counts are read at a glance, so the figures line up instead of drifting. */
 body[data-page="admin"] #supervisor-summary {
   margin: 0;
-  font-size: 12px;
   font-variant-numeric: tabular-nums;
-}
-
-body[data-page="admin"] #supervisor-updated {
-  color: var(--muted-2);
-  font-size: 11px;
 }
 
 body[data-page="admin"] #supervisor-notice {
@@ -57,23 +48,20 @@ body[data-page="admin"] #supervisor-notice [data-tone="warning"] {
   font-size: 13px;
 }
 
-/* Quota is context, not the headline: one calm surface with aligned numbers. */
+/* Quota is context, separated by rules rather than another card. */
 body[data-page="admin"] #supervisor-quota {
   display: grid;
   gap: 6px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface-2);
+  padding: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-bottom: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 
 body[data-page="admin"] #supervisor-quota [data-quota-scope] {
   margin: 0;
-  color: var(--muted-2);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
 }
 
 body[data-page="admin"] #supervisor-quota [data-quota-list] {
@@ -239,11 +227,6 @@ body[data-page="admin"] #supervisor-list [data-role="supervisor-machine"] {
   overflow: hidden;
   text-overflow: ellipsis;
   white-space: nowrap;
-  color: var(--muted-2);
-  font-size: 11px;
-  font-weight: 600;
-  letter-spacing: 0.07em;
-  text-transform: uppercase;
 }
 
 body[data-page="admin"] #supervisor-list [data-role="supervisor-place"] {
@@ -264,13 +247,13 @@ body[data-page="admin"] #supervisor-list [data-role="supervisor-state"] {
   display: inline-flex;
   align-items: center;
   gap: 6px;
-  padding: 1px 9px 1px 7px;
-  border-radius: 999px;
-  background: var(--surface-3);
+  padding: 0;
+  border-radius: 0;
+  background: transparent;
   color: var(--muted);
-  font-size: 11px;
+  font-size: 12px;
   font-weight: 600;
-  letter-spacing: 0.02em;
+  letter-spacing: normal;
   white-space: nowrap;
 }
 
@@ -282,9 +265,17 @@ body[data-page="admin"] #supervisor-list [data-role="supervisor-state"]::before 
   background: currentColor;
 }
 
-body[data-page="admin"] #supervisor-list [data-role="supervisor-state"][data-state="active"] {
-  background: var(--success-fill);
-  color: var(--success);
+body[data-page="admin"]
+  #supervisor-list
+  [data-role="supervisor-state"][data-state="active"]:not([data-waiting="true"])::before {
+  background: var(--success);
+}
+
+body[data-page="admin"] #supervisor-list [data-role="supervisor-state"][data-state="active"][data-waiting="true"],
+body[data-page="admin"] #supervisor-list [data-role="supervisor-state"][data-state="stale"],
+body[data-page="admin"] #supervisor-list [data-role="supervisor-state"][data-state="system_error"] {
+  padding: 1px 9px 1px 7px;
+  border-radius: 999px;
 }
 
 body[data-page="admin"] #supervisor-list [data-role="supervisor-state"][data-state="active"][data-waiting="true"] {
@@ -508,10 +499,11 @@ body[data-page="admin"] #supervisor-follow-log {
 body[data-page="admin"] #supervisor-follow-log [data-follow-entry] {
   display: grid;
   gap: 5px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
+  padding: 10px 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 
 body[data-page="admin"] #supervisor-follow-log [data-follow-entry] p {
@@ -551,19 +543,15 @@ body[data-page="admin"] #supervisor-brief-body {
 body[data-page="admin"] #supervisor-brief [data-brief-section] {
   display: grid;
   gap: 4px;
-  padding: 10px 12px;
-  border: 1px solid var(--border);
-  border-radius: var(--radius-sm);
-  background: var(--surface);
+  padding: 10px 0 0;
+  border: 0;
+  border-top: 1px solid var(--border);
+  border-radius: 0;
+  background: transparent;
 }
 
 body[data-page="admin"] #supervisor-brief [data-brief-section] h3 {
   margin: 0;
-  color: var(--muted-2);
-  font-size: 11px;
-  font-weight: 700;
-  letter-spacing: 0.08em;
-  text-transform: uppercase;
 }
 
 body[data-page="admin"] #supervisor-brief [data-brief-section] p {

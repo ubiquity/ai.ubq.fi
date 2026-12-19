@@ -568,8 +568,8 @@ TEST("admin analytics view places capacity history before current providers") {
   EXPECT_MATCH(adminHtml, R"re(id="card-provider-capacity">Provider analytics)re", "");
   EXPECT_MATCH(adminHtml, R"re(id="view-tab-analytics"[\s\S]*?>\s*Analytics\s*<)re", "");
   EXPECT_NO_MATCH(adminHtml, R"re(Fifteen-minute capacity, cached-input, and cache-write history)re", "");
-  EXPECT_MATCH(adminHtml, R"re(admin\.css\?v=unified-subscriptions-20261130)re", "");
-  EXPECT_MATCH(adminHtml, R"re(admin\.js\?v=unified-subscriptions-20261130)re", "");
+  EXPECT_MATCH(adminHtml, R"re(admin\.css\?v=admin-ui-slop-20261219)re", "");
+  EXPECT_MATCH(adminHtml, R"re(admin\.js\?v=admin-ui-slop-20261219)re", "");
   EXPECT_MATCH(adminScript, R"re(endpoints\.has\("\/v1\/decisions"\))re", "");
   EXPECT_MATCH(adminScript, R"re(toLocaleString\(undefined,)re", "");
   EXPECT_MATCH(adminScript, R"re(timeZoneName: "short")re", "");
@@ -581,8 +581,8 @@ TEST("admin analytics view places capacity history before current providers") {
     rt::slice(adminScript, static_cast<double>(rt::indexOf(adminScript, "const formatCreditExpiry")), static_cast<double>(rt::indexOf(adminScript, "const creditExpiryHint")));
   EXPECT_MATCH(expiryFormatter, R"re(timeZoneName: "short")re", "");
   EXPECT_NO_MATCH(expiryFormatter, R"re(dateStyle|timeStyle)re", "");
-  EXPECT_MATCH(adminHtml, R"re(admin-supervisor\.css\?v=admin-permissions-20261005)re", "");
-  EXPECT_MATCH(adminScript, R"re(from "\.\/admin-supervisor\.js\?v=unified-subscriptions-20261130";)re", "");
+  EXPECT_MATCH(adminHtml, R"re(admin-supervisor\.css\?v=admin-ui-slop-20261219)re", "");
+  EXPECT_MATCH(adminScript, R"re(from "\.\/admin-supervisor\.js\?v=admin-ui-slop-20261219";)re", "");
   EXPECT_NO_MATCH(adminScript, R"re(super-admin)re", "");
   EXPECT_NO_MATCH(adminHtml, R"re(removed_provider-failover|debug-routing)re", "");
   EXPECT_NO_MATCH(adminScript, R"re(RemovedProviderFailover|refresh=live)re", "");
