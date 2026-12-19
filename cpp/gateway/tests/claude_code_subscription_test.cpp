@@ -692,13 +692,14 @@ TEST("Claude keeps an explicit long-lived reminder before a short-lived user bre
 }
 
 TEST("a short-lived Claude reminder stays after a long-lived tool result") {
-  const auto built = cc::buildClaudeCodeRequest(requestBody(R"({
+  auto request = requestBody(R"({
     "model":"claude-fable-5-2","input":[
       {"role":"user","content":"question"},
       {"type":"function_call","name":"run","call_id":"c","arguments":"{}"},
       {"type":"function_call_output","call_id":"c","output":"result","cache_control":{"type":"ephemeral","ttl":"1h"}},
       {"role":"developer","content":[{"type":"input_text","text":"reminder","prompt_cache_breakpoint":{"mode":"explicit"}}]}
-    ]})"));
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
   ASSERT(built);
   EXPECT_EQ(built->explicitBreakpointCount, 2);
   EXPECT(!rt::get(built->body, "system"));
@@ -706,6 +707,19 @@ TEST("a short-lived Claude reminder stays after a long-lived tool result") {
   EXPECT_EQ(rt::getString(messages.at(2).at("content").at(0).at("cache_control"), "ttl"), "1h");
   EXPECT_EQ(rt::getString(messages.at(3), "role"), "system");
   EXPECT(rt::deepEqual(messages.at(3).at("content").at(0).at("cache_control"), rt::jsonParse(R"({"type":"ephemeral"})")));
+  auto& input = request.at("input").as_array();
+  input.emplace_back(rt::jsonParse(R"({"type":"function_call","name":"run","call_id":"d","arguments":"{}"})"));
+  input.emplace_back(rt::jsonParse(R"({"role":"developer","content":"next reminder"})"));
+  input.emplace_back(rt::jsonParse(R"({"type":"function_call_output","call_id":"d","output":"more"})"));
+  const auto next = cc::buildClaudeCodeRequest(request);
+  ASSERT(next);
+  EXPECT_EQ(next->explicitBreakpointCount, 2);
+  EXPECT(!rt::get(next->body, "system"));
+  const auto& extended = next->body.at("messages").as_array();
+  ASSERT_EQ(extended.size(), 7u);
+  for (std::size_t i = 0; i < messages.size(); ++i) EXPECT(rt::deepEqual(messages[i], extended[i]));
+  EXPECT_EQ(rt::getString(extended.at(5).at("content").at(0), "tool_use_id"), "d");
+  EXPECT_EQ(rt::getString(extended.at(6), "role"), "system");
 }
 
 TEST("the subscription lane leads its system blocks with the native attribution") {
