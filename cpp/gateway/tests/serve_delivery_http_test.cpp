@@ -33,8 +33,11 @@
 //   tests/helpers/counting_kv.cpp tests/helpers/loopback_http.cpp src/runtime/http.cpp src/runtime/http_body.cpp src/runtime/http_upgrade.cpp
 #include "tests/helpers/terminal_log_harness.hpp"
 #include "tests/helpers/loopback_http.hpp"
+#include "runtime/paths.hpp"
+#include "uos/rt/fs.hpp"
 #include "uos/runtime/http.hpp"
 #include "uos/runtime/http_tasks.hpp"
+#include "uos/handler/index.hpp"
 #include "uos/handler/serve_handler.hpp"
 #include "uos/rt/limits.hpp"
 #include "uos/rt/memory.hpp"
@@ -98,6 +101,51 @@ ASYNC_TEST("dropping a delivery handoff releases its request signal") {
   EXPECT(observer.expired());
   completed.resolve();
   co_await rt::microtask();
+}
+
+ASYNC_TEST("catalog reads are public while inference and admin authentication stay enforced") {
+  fixture::Isolation isolation;
+  ScopedLoopbackFetch network;
+  uos::runtime::paths::setResourceRoot(rt::path::resolve(rt::path::dirname(__FILE__), "../../.."));
+  const auto savedConfig = config::config;
+  const auto restore = rt::scopeExit([savedConfig] { config::config = savedConfig; });
+  config::config.isDeploy = true;
+  config::config.isProductionTimeline = true;
+  config::config.authTokens = {"fixture-catalog-public"};
+  kv::setKvForTest(std::make_shared<rt::MemoryKv>(rt::dateNow));
+
+  const auto server = wire::serveHttp(loopbackOptions(), handler::serve_handler::createServeHandler());
+  const auto address = co_await server.ready.wait();
+  const std::string base = origin(address);
+
+  auto anonymousTask = rt::fetch(base + "/v1/models");
+  auto anonymous = co_await std::move(anonymousTask);
+  EXPECT_EQ(anonymous.status(), 200);
+  auto anonymousBodyTask = anonymous.text();
+  const std::string anonymousBody = co_await std::move(anonymousBodyTask);
+
+  rt::RequestInit authenticatedInit;
+  authenticatedInit.headers = rt::Headers{{"Authorization", "Bearer fixture-catalog-public"}};
+  auto authenticatedTask = rt::fetch(base + "/v1/models", std::move(authenticatedInit));
+  auto authenticated = co_await std::move(authenticatedTask);
+  EXPECT_EQ(authenticated.status(), 200);
+  auto authenticatedBodyTask = authenticated.text();
+  EXPECT_EQ(co_await std::move(authenticatedBodyTask), anonymousBody);
+
+  rt::RequestInit inferenceInit;
+  inferenceInit.method = "POST";
+  inferenceInit.body = rt::BodyInit(std::string("{}"));
+  inferenceInit.headers = rt::Headers{{"Content-Type", "application/json"}};
+  auto inferenceTask = rt::fetch(base + "/v1/responses", std::move(inferenceInit));
+  auto inference = co_await std::move(inferenceTask);
+  EXPECT_EQ(inference.status(), 401);
+
+  auto adminTask = rt::fetch(base + "/admin/models/whitelist");
+  auto admin = co_await std::move(adminTask);
+  EXPECT_EQ(admin.status(), 401);
+
+  const auto stopped = server.shutdown();
+  co_await stopped.wait();
 }
 
 ASYNC_TEST("the gateway rejects oversized Chat uploads at the head with the normal authenticated response") {

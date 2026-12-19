@@ -20,8 +20,8 @@ Authentication: Authorization: Bearer <UOS_AI_TOKEN>
 
 Use the UbiquityOS AI Gateway when an approved UbiquityOS application or autonomous agent needs
 OpenAI-compatible inference, runtime model discovery, streaming Responses or Chat Completions, or documented function
-tools. Start with the OpenAPI contract, query `/v1/models` before choosing a model, and call the `/v1` endpoints with an
-approved bearer token.
+tools. Start with the OpenAPI contract, query the public `/v1/models` catalog before choosing a model, and call the
+inference endpoints with an approved bearer token.
 
 Do not use this service to create credentials, administer API keys, access private admin or provider-health routes, or
 guess model names. The browser chat playground is an authenticated test surface for a token already issued to the user;

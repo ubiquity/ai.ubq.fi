@@ -17,6 +17,7 @@
 #include "uos/synthetic/orchestrator.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/models/codex_models_fetch.hpp"
+#include "uos/models/family_latest.hpp"
 #include "uos/openai.hpp"
 #include "uos/input_normalization.hpp"
 #include "uos/request_policy.hpp"
@@ -28,6 +29,7 @@
 #include "uos/utils.hpp"
 #include "uos/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/clock.hpp"
 #include "uos/rt/limits.hpp"
 #include "uos/rt/string.hpp"
 
@@ -51,6 +53,10 @@ namespace {
   rt::Response invalid(const std::string& message, std::optional<std::string> param = std::nullopt) {
     http::OpenaiErrorOptions options; if (param) options.param = param;
     return http::openaiError(400, message, "invalid_request_error", options);
+  }
+  rt::Response familyAliasUnavailable(std::string_view model) {
+    http::OpenaiErrorOptions options; options.param = std::optional<std::string>("model");
+    return http::openaiError(404, "The model '" + std::string(model) + "' does not exist or is not available through this gateway. Use /v1/models for supported models.", "model_not_found", options);
   }
   json::object recordOf(const json::value& value) {
     if (value.is_object()) return value.as_object();
@@ -178,7 +184,9 @@ namespace {
     co_await tel::recordErrorUsage(context).wait(); co_return upstream_wire::toPreHeaderErrorResponse(error, type, context && context->responseTelemetry ? context->responseTelemetry->provider : std::nullopt);
   }
   rt::Task<rt::Response> respondChatCompletionsUpstreamHttpFailure(rt::Response upstream, std::string provider, rt::AbortSignal signal, const tel::UsageContext* context, tel::MeteredTransportLifecycle lifecycle, std::function<void()> clear) {
-    lifecycle.terminal("response.failed", std::nullopt); tel::recordStreamTerminalType(context, "response.failed"); co_await tel::recordErrorUsage(context).wait();
+    // Settlement still needs a failed lifecycle terminal, but no Responses SSE
+    // terminal was observed: expose the actual HTTP failure to telemetry/Sentinel.
+    lifecycle.terminal("response.failed", std::nullopt); tel::recordStreamTerminalType(context, "http.error"); co_await tel::recordErrorUsage(context).wait();
     auto cleanup = rt::scopeExit(clear); rt::Promise<rt::Response> pending(upstream_wire::toOpenAiUpstreamErrorResponse(upstream, provider, signal)); const auto normalized = co_await pending.wait();
     co_return tel::attachResponseTelemetry(normalized, context && context->responseTelemetry ? context->responseTelemetry : tel::createResponseTelemetryState());
   }
@@ -309,27 +317,40 @@ namespace {
     co_return Dispatched{*preflight, provider, lifecycle, signal, resolve, warnings};
   }
   rt::Task<rt::Response> handleInternal(rt::Request req, std::optional<tel::UsageContext> usageContext) {
-    const auto* context = usageContext ? &*usageContext : nullptr;
+    const tel::UsageContext* context = usageContext ? &*usageContext : nullptr;
     rt::Promise<Step<Envelope>> envelopePending(parseChatCompletionsEnvelope(req)); auto envelopeResult = co_await envelopePending.wait(); if (const auto* error = std::get_if<NotOk>(&envelopeResult)) co_return error->response; auto& envelope = std::get<Envelope>(envelopeResult);
-    auto modelTask = resolveChatCompletionsModel(envelope.rawRecord, context); rt::Promise<Step<Model>> modelPending(std::move(modelTask)); const auto modelResult = co_await modelPending.wait(); if (const auto* error = std::get_if<NotOk>(&modelResult)) co_return error->response; const auto model = std::get<Model>(modelResult);
-    if (provider::venice::isVeniceModel(model.model)) {
+    auto modelTask = resolveChatCompletionsModel(envelope.rawRecord, context); rt::Promise<Step<Model>> modelPending(std::move(modelTask)); const auto modelResult = co_await modelPending.wait(); if (const auto* error = std::get_if<NotOk>(&modelResult)) co_return error->response; auto model = std::get<Model>(modelResult);
+    const bool familyAlias = models::family_latest::isAlias(model.model);
+    std::optional<models::family_latest::AliasDefinition> aliasDefinition;
+    std::string aliasConversationKey;
+    if (familyAlias) {
+      aliasDefinition = models::family_latest::aliasDefinition(model.model);
+      aliasConversationKey = synthetic::orchestrator::conversationKey(req, envelope.rawRecord);
+      auto resolveTask = models::family_latest::resolveAlias(model.model, aliasConversationKey); auto resolved = co_await std::move(resolveTask);
+      if (!resolved) co_return familyAliasUnavailable(model.modelRaw);
+      model.model = resolved->model; model.modelRaw = resolved->model; envelope.rawRecord["model"] = resolved->model;
+      if (!usageContext) usageContext.emplace();
+      usageContext->paidFallbackEnabled = false; context = &*usageContext;
+      if (context->responseTelemetry) context->responseTelemetry->model = model.modelRaw;
+    }
+    if (!familyAlias && provider::venice::isVeniceModel(model.model)) {
       const bool enabled = sel::isProviderEnabled(provider::venice::PROVIDER_ID, envelope.selection);
       if (enabled) { if (auto denial = co_await meteredDenial(context, provider::venice::PROVIDER_ID, model.model)) co_return std::move(*denial); }
       auto task = provider::venice::handleTextRequest(req, std::move(envelope.rawRecord), model.modelRaw,
         provider::venice::Endpoint::chatCompletions, enabled, context);
       co_return co_await std::move(task);
     }
-    if (provider::gemini::isGeminiModel(model.model) && sel::isProviderEnabled("gemini", envelope.selection)) {
+    if (!familyAlias && provider::gemini::isGeminiModel(model.model) && sel::isProviderEnabled("gemini", envelope.selection)) {
       auto task = provider::gemini::handleGeminiChatCompletions(req, envelope.rawRecord, model.modelRaw, context);
       rt::Promise<rt::Response> pending(std::move(task));
       auto response = co_await pending.wait();
       co_return response;
     }
-    const auto cerebras = provider::cerebras::cerebrasUpstreamModelFor(model.model);
-    if (sel::isProviderEnabled("cerebras", envelope.selection) && cerebras) { if (auto denial = co_await meteredDenial(context, "cerebras", model.model)) co_return std::move(*denial); auto task = provider::cerebras_handlers::handleCerebrasChatCompletions(req, envelope.rawRecord, model.modelRaw, context, *cerebras); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
-    if (sel::isProviderEnabled("deepseek", envelope.selection) && deepseek::index::deepSeekUpstreamModelFor(model.model)) { if (auto denial = co_await meteredDenial(context, "deepseek", model.model)) co_return std::move(*denial); auto task = deepseek::handlers::handleDeepSeekChatCompletions(req, std::move(envelope.rawRecord), model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
-    if (sel::isProviderEnabled("lithos", envelope.selection) && provider::lithos::lithosUpstreamModelFor(model.model)) { if (auto denial = co_await meteredDenial(context, "lithos", model.model)) co_return std::move(*denial); auto task = provider::lithos_handlers::handleLithosChatCompletions(req, envelope.rawRecord, model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
-    if (sel::isProviderEnabled("openrouter", envelope.selection)) { rt::Promise<std::optional<std::string>> lookup(provider::openrouter::resolveOpenRouterUpstreamModel(model.model)); const auto upstream = co_await lookup.wait(); if (upstream) { if (auto denial = co_await meteredDenial(context, "openrouter", model.model)) co_return std::move(*denial); auto task = provider::openrouter_handlers::handleOpenRouterChatCompletions(req, envelope.rawRecord, model.model, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; } }
+    std::optional<std::string> cerebras; if (!familyAlias) cerebras = provider::cerebras::cerebrasUpstreamModelFor(model.model);
+    if (!familyAlias && sel::isProviderEnabled("cerebras", envelope.selection) && cerebras) { if (auto denial = co_await meteredDenial(context, "cerebras", model.model)) co_return std::move(*denial); auto task = provider::cerebras_handlers::handleCerebrasChatCompletions(req, envelope.rawRecord, model.modelRaw, context, *cerebras); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
+    if (!familyAlias && sel::isProviderEnabled("deepseek", envelope.selection) && deepseek::index::deepSeekUpstreamModelFor(model.model)) { if (auto denial = co_await meteredDenial(context, "deepseek", model.model)) co_return std::move(*denial); auto task = deepseek::handlers::handleDeepSeekChatCompletions(req, std::move(envelope.rawRecord), model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
+    if (!familyAlias && sel::isProviderEnabled("lithos", envelope.selection) && provider::lithos::lithosUpstreamModelFor(model.model)) { if (auto denial = co_await meteredDenial(context, "lithos", model.model)) co_return std::move(*denial); auto task = provider::lithos_handlers::handleLithosChatCompletions(req, envelope.rawRecord, model.modelRaw, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; }
+    if (!familyAlias && sel::isProviderEnabled("openrouter", envelope.selection)) { rt::Promise<std::optional<std::string>> lookup(provider::openrouter::resolveOpenRouterUpstreamModel(model.model)); const auto upstream = co_await lookup.wait(); if (upstream) { if (auto denial = co_await meteredDenial(context, "openrouter", model.model)) co_return std::move(*denial); auto task = provider::openrouter_handlers::handleOpenRouterChatCompletions(req, envelope.rawRecord, model.model, context); rt::Promise<rt::Response> pending(std::move(task)); auto response = co_await pending.wait(); co_return response; } }
     auto optionsTask = validateChatCompletionsOptions(model.model, model.modelRaw, envelope.rawRecord); rt::Promise<Step<Options>> optionsPending(std::move(optionsTask)); const auto optionsResult = co_await optionsPending.wait(); if (const auto* error = std::get_if<NotOk>(&optionsResult)) co_return error->response; const auto options = std::get<Options>(optionsResult);
     const auto inputResult = normalizeChatCompletionsInput(options.messagesRaw, model, options, envelope.rawRecord); if (const auto* error = std::get_if<NotOk>(&inputResult)) co_return error->response; const auto input = std::get<Input>(inputResult);
     auto buildTask = buildChatCompletionsCodexBody(model, input, options, envelope); rt::Promise<Built> builtPending(std::move(buildTask)); const auto built = co_await builtPending.wait(); const auto reasoning = policy::resolveReasoningLabelFromEffort(options.reasoningEffort, built.defaultReasoningLabel);
@@ -340,7 +361,12 @@ namespace {
     tel::recordFirstSemanticCommitment(context); std::optional<rt::Response> response;
     if (options.stream) response = completions::streamChatCompletions(dispatched.preflight, model.model, options.includeUsage, context, dispatched.provider, dispatched.lifecycle, dispatched.signal, downstream, dispatched.resolveCodexProbe);
     else { auto task = completions::completeChatCompletions(dispatched.preflight, model.model, context, dispatched.provider, dispatched.lifecycle, dispatched.signal, downstream, dispatched.combinedWarnings, dispatched.resolveCodexProbe); rt::Promise<rt::Response> completed(std::move(task)); response = co_await completed.wait(); }
-    co_return policy::withUosWarning(*response, dispatched.combinedWarnings);
+    auto result = policy::withUosWarning(*response, dispatched.combinedWarnings);
+    if (familyAlias && result.ok() && aliasDefinition && !aliasConversationKey.empty()) {
+      synthetic::orchestrator::recordConversationPin(
+          models::family_latest::conversationPinKey(aliasDefinition->id, aliasConversationKey), model.model, rt::dateNow());
+    }
+    co_return result;
   }
 }
 rt::Task<rt::Response> handleChatCompletionsInternal(rt::Request req, const tel::UsageContext* context) { return handleInternal(req, context ? std::optional(*context) : std::nullopt); }

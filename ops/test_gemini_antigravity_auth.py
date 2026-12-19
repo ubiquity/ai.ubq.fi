@@ -75,6 +75,10 @@ class ShellTest(unittest.TestCase):
     def setUp(self):
         self.dir = Path(tempfile.mkdtemp(prefix="agy-auth test "))
         self.addCleanup(shutil.rmtree, self.dir)
+        self.repo = self.dir / "repo"
+        self.sh = self.repo / "ops" / SH.name
+        self.sh.parent.mkdir(parents=True)
+        shutil.copyfile(SH, self.sh)
         self.home = self.dir / "home"
         (self.home / ".config/deno-deploy/tokens").mkdir(parents=True, mode=0o700)
         self.token = self.home / ".gemini/antigravity-cli/antigravity-oauth-token"
@@ -83,16 +87,74 @@ class ShellTest(unittest.TestCase):
         token.write_text("DENO_DEPLOY_TOKEN=ddo_test\n")
 
     def run_bash(self, snippet: str, **env) -> subprocess.CompletedProcess:
-        script = (f'set -euo pipefail\nsource "{SH}" __source_only__\n{snippet}\n')
+        script = (f'set -euo pipefail\nsource "{self.sh}" __source_only__\n{snippet}\n')
         merged = {**os.environ, "HOME": str(self.home), "PATH": os.environ["PATH"],
                   "REAL_HOME": str(self.home),
                   "ADMIN_TOKEN_FILE": str(self.dir / "deno")}
         merged.update(env)
-        return subprocess.run(["bash", "-c", script], capture_output=True, text=True, env=merged)
+        return subprocess.run(["bash", "-c", script], capture_output=True, text=True,
+                              env=merged, cwd=self.home)
 
     def write_token(self, expiry):
         self.token.write_text(json.dumps({"token": {"access_token": "a", "expiry": expiry}}))
         self.token.chmod(0o600)
+
+    def test_client_secret_from_environment(self):
+        out = self.run_bash("phase_client", OAUTH_CLIENT_SECRET="test-from-environment")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        client = self.token.parent / "oauth-client.json"
+        self.assertEqual(json.loads(client.read_text())["client_secret"], "test-from-environment")
+        self.assertEqual(stat.S_IMODE(client.stat().st_mode), 0o600)
+        self.assertNotIn("test-from-environment", out.stdout + out.stderr)
+
+    def test_client_secret_from_repository_env(self):
+        for value in ("test-from-file", "'test-from-file'", '"test-from-file"'):
+            with self.subTest(value=value):
+                (self.repo / ".env").write_text(f"export OAUTH_CLIENT_SECRET={value}\r\n")
+                out = self.run_bash("phase_client", OAUTH_CLIENT_SECRET="")
+                self.assertEqual(out.returncode, 0, out.stderr)
+                client = self.token.parent / "oauth-client.json"
+                self.assertEqual(json.loads(client.read_text())["client_secret"], "test-from-file")
+                self.assertNotIn("test-from-file", out.stdout + out.stderr)
+
+    def test_environment_client_secret_wins_over_repository_env(self):
+        (self.repo / ".env").write_text("OAUTH_CLIENT_SECRET=test-from-file\n")
+        out = self.run_bash("phase_client", OAUTH_CLIENT_SECRET="test-from-environment")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        client = self.token.parent / "oauth-client.json"
+        self.assertEqual(json.loads(client.read_text())["client_secret"], "test-from-environment")
+
+    def test_repository_env_is_not_executed(self):
+        marker = self.dir / "executed"
+        (self.repo / ".env").write_text(
+            f'touch "{marker}"\nOAUTH_CLIENT_SECRET=test-from-file\n')
+        out = self.run_bash("phase_client", OAUTH_CLIENT_SECRET="")
+        self.assertEqual(out.returncode, 0, out.stderr)
+        self.assertFalse(marker.exists())
+
+    def test_missing_client_secret_fails_before_writes_or_upload(self):
+        for phase in ("phase_client", "phase_push"):
+            with self.subTest(phase=phase):
+                out = self.run_bash(phase, OAUTH_CLIENT_SECRET="")
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn("OAUTH_CLIENT_SECRET is required", out.stderr)
+                self.assertIn("repository-root .env", out.stderr)
+                self.assertFalse((self.token.parent / "oauth-client.json").exists())
+
+    def test_all_requires_client_secret_before_sign_in(self):
+        out = self.run_bash(f'bash "{self.sh}" all', OAUTH_CLIENT_SECRET="", AGY="/bin/false")
+        self.assertNotEqual(out.returncode, 0)
+        self.assertIn("OAUTH_CLIENT_SECRET is required", out.stderr)
+        self.assertFalse((self.token.parent / "oauth-client.json").exists())
+
+    def test_empty_repository_client_secret_fails(self):
+        for value in ("", "''", '""'):
+            with self.subTest(value=value):
+                (self.repo / ".env").write_text(f"OAUTH_CLIENT_SECRET={value}\n")
+                out = self.run_bash("phase_client", OAUTH_CLIENT_SECRET="")
+                self.assertNotEqual(out.returncode, 0)
+                self.assertIn("OAUTH_CLIENT_SECRET is required", out.stderr)
+                self.assertFalse((self.token.parent / "oauth-client.json").exists())
 
     def test_admin_token_comes_from_file(self):
         out = self.run_bash("admin_token")
