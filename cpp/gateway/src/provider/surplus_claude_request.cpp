@@ -404,7 +404,7 @@ namespace uos::provider::surplus_claude_request {
         if (!afterUser && beforeAssistant) topLevelThrough = i;
         // Do not defer instructions past the caller's first message boundary.
         // Once a prefix is marked, keep later reminders out of that prefix.
-        if (!beforeAssistant && firstMarkedMessage == i + 1) topLevelThrough = i;
+        if (!beforeAssistant && firstMarkedMessage && i < *firstMarkedMessage) topLevelThrough = i;
         for (const auto& block : messages[i].content) {
           const auto* control = rt::getObject(block, "cache_control");
           if (control && (!afterUser || !beforeAssistant || rt::getString(*control, "ttl") == "1h")) topLevelThrough = i;

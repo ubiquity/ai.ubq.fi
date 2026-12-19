@@ -692,17 +692,30 @@ TEST("Claude keeps an explicit long-lived reminder before a short-lived user bre
 }
 
 TEST("the first explicit user breakpoint covers preceding unmarked Claude reminders") {
-  const auto built = cc::buildClaudeCodeRequest(requestBody(R"({
+  auto request = requestBody(R"({
     "model":"claude-fable-5-2","input":[
       {"role":"user","content":"first"},{"role":"developer","content":"include this"},
       {"role":"user","content":[{"type":"input_text","text":"second","prompt_cache_breakpoint":{"mode":"explicit"}}]}
-    ]})"));
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
   ASSERT(built);
   EXPECT_EQ(built->explicitBreakpointCount, 1);
   EXPECT_EQ(rt::getString(built->body.at("system").at(0), "text"), "include this");
   const auto& messages = built->body.at("messages").as_array();
   ASSERT_EQ(messages.size(), 1u);
   EXPECT(rt::get(messages.at(0).at("content").at(1), "cache_control"));
+  auto& input = request.at("input").as_array();
+  input.at(2).at("content").at(0).as_object().erase("prompt_cache_breakpoint");
+  input.emplace_back(rt::jsonParse(R"({"role":"assistant","content":"answer"})"));
+  input.emplace_back(rt::jsonParse(R"({"role":"user","content":[{"type":"input_text","text":"third","prompt_cache_breakpoint":{"mode":"explicit"}}]})"));
+  const auto next = cc::buildClaudeCodeRequest(request);
+  ASSERT(next);
+  EXPECT_EQ(next->explicitBreakpointCount, 1);
+  EXPECT(rt::deepEqual(built->body.at("system"), next->body.at("system")));
+  auto prefix = messages.at(0);
+  prefix.at("content").at(1).as_object().erase("cache_control");
+  EXPECT(rt::deepEqual(prefix, next->body.at("messages").at(0)));
+  EXPECT(rt::get(next->body.at("messages").at(2).at("content").at(0), "cache_control"));
 }
 
 TEST("a short-lived Claude reminder stays after a long-lived tool result") {
