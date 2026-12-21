@@ -520,9 +520,9 @@ namespace uos::provider::lithos {
 
     /** One SSE frame is a single generated chunk; bound it so a peer cannot pin memory. */
     constexpr double MAX_LITHOS_SSE_FRAME_BYTES = 4 * 1024 * 1024;
-    // `/\r\n\r\n|\n\n|\r\r/` and `/\r\n|\r|\n/`, compiled on first use.
+    // Mixed SSE line endings are valid, but one CRLF is not a blank line.
     const rt::Regex& LITHOS_SSE_FRAME_BOUNDARY() {
-      static const rt::Regex regex("\\r\\n\\r\\n|\\n\\n|\\r\\r");
+      static const rt::Regex regex("(?:\\r\\n|\\r(?!\\n)|\\n)(?:\\r\\n?|\\n)");
       return regex;
     }
     const rt::Regex& LITHOS_SSE_LINE_BOUNDARY() {

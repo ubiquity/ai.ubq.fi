@@ -12,6 +12,8 @@
 #include "uos/rt/stream.hpp"
 #include "uos/rt/test_async.hpp"
 #include "uos/rt/text_codec.hpp"
+#include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <string>
 #include <string_view>
@@ -108,4 +110,47 @@ namespace {
     }
     return true;
   }();
+}
+
+ASYNC_TEST("mixed SSE line endings survive every byte split without splitting a single CRLF") {
+  CredentialScope isolation;
+  const std::string data = "data: {\"id\":\"fixture\",\"created\":0,\"choices\":[\r\n"
+                           "data: {\"index\":0,\"delta\":{\"content\":\"hi 😀\"},\"finish_reason\":null}]}";
+  const json::value choices = rt::jsonParse(R"([{"index":0,"delta":{"content":"hi 😀"},"finish_reason":null}])");
+  for (const std::string ending : {"\n\n", "\r\r", "\r\n\r\n", "\r\n\n", "\n\r\n", "\r\n\r", "\n\r", "\r\r\n"}) {
+    const std::string wire = ": keep-alive\r\n: second" + ending + data + ending + "data: [DONE]" + ending;
+    // Zero selects one byte per read; all other cases split into two reads.
+    for (std::size_t split = 0; split <= wire.size(); ++split) {
+      auto fixture = std::make_shared<Fixture>();
+      if (split == 0) {
+        for (const char byte : wire)
+          fixture->chunks.push_back(rt::ByteChunk{static_cast<std::uint8_t>(byte)});
+      } else {
+        fixture->chunks.push_back(rt::ByteChunk(wire.begin(), wire.begin() + static_cast<std::ptrdiff_t>(split)));
+        if (split < wire.size())
+          fixture->chunks.push_back(rt::ByteChunk(wire.begin() + static_cast<std::ptrdiff_t>(split), wire.end()));
+      }
+      rt::UnderlyingSource<rt::ByteChunk> source;
+      source.pull = [fixture](rt::ReadableStreamDefaultController<rt::ByteChunk> controller) {
+        if (fixture->index < fixture->chunks.size())
+          controller.enqueue(fixture->chunks[fixture->index++]);
+        else
+          controller.close();
+      };
+      const rt::ByteStream body(source, {.highWaterMark = 0});
+      auto iterator = stream::iterateDeepSeekChatCompletionStream(rt::Response(rt::BodyInit(body)), "deepseek-flash");
+      std::vector<stream::DeepSeekStreamFrame> frames;
+      for (;;) {
+        const auto next = co_await iterator.next();
+        if (next.done)
+          break;
+        frames.push_back(*next.value);
+      }
+      ASSERT_EQ(frames.size(), std::size_t{3});
+      EXPECT_EQ(std::get<stream::DeepSeekStreamFrameComment>(frames[0]).text, std::string(": keep-alive\n: second"));
+      EXPECT(rt::deepEqual(*rt::get(std::get<stream::DeepSeekStreamFrameChunk>(frames[1]).value, "choices"), choices));
+      EXPECT(std::holds_alternative<stream::DeepSeekStreamFrameDone>(frames[2]));
+      EXPECT(!body.locked());
+    }
+  }
 }
