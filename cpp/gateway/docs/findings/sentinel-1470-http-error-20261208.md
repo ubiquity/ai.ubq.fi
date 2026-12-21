@@ -20,6 +20,41 @@ This is **not evidence of a failing homepage GET**. The incident export maps
 the original request path. The fingerprint contains no provider, model, error
 body or upstream failure kind. Different unrecognized paths can share it.
 
+## Duplicate report #1537 (December 10, 2026)
+
+Rechecked at base `9500251f8e6866807a93061fab51424f0d7ee61e`. Issue #1537
+repeats this report's incident ID, fingerprint, observation timestamps, count
+(48) and failing revision. Its issue number is not evidence of a new failure
+or recurrence after the attribution repair: all supplied observations predate
+that repair. The base already contains the #1470 normalization fix and its
+`tests/sentinel_incident_index_test.cpp` regression coverage; no second runtime
+change is justified by the duplicate report alone.
+
+The offline lookup reproduces the classification above:
+
+```sh
+python3 -I -B cpp/gateway/tools/incident-fingerprint.py --compact \
+  5f2b1a0c6cbf78cb35f9b91b28a0b00ffef28985278ec5cfa9b00df00f5946d0
+```
+
+The historical `src/sentinel/incident-outbox.ts` at the supplied failing
+revision confirms the same classification fields and query-only endpoint
+normalization. The current C++ implementation additionally normalizes accepted
+trailing slashes as described below. This comparison verifies the fingerprint
+interpretation, not the original route, provider failure or current health.
+
+For further diagnosis, an authorized owner must retrieve the issue's exact
+capture, not a similarly grouped request:
+
+- Evidence: `artifact://sentinel/provider-df578b6b-cde1-4aef-bc90-284e31489264/7386e389-7294-469d-9038-3ad589aa06d6`
+- Required digest: `7563f90cdde07b53ff11568c8a2a698a964f807c0704302f399339235d3ab323`
+
+Verify that digest before privately inspecting the original path, response
+error code and provider-attempt sequence against the matching revision. A
+503 alone cannot distinguish unavailable capacity from transient upstream or
+local failures, and must not be treated as proof of quota exhaustion. Do not
+publish raw captures, prompts or credentials. No live recovery is claimed.
+
 ## Reproduced attribution defect and repair
 
 The dispatcher strips trailing slashes before matching an inference route.

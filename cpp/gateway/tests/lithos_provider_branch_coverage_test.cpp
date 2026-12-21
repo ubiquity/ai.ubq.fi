@@ -381,6 +381,19 @@ TEST("lithos chunk normalization validates delta fields and the chunk envelope")
   EXPECT(rt::deepEqual(*rt::get(totals, "usage"), USAGE()));
 }
 
+ASYNC_TEST("lithos SSE accepts mixed line endings without merging data and DONE") {
+  const json::object value = chunk(rt::jsonParse(R"([{"index":0,"delta":{"content":"hi"}}])"));
+  const std::string payload = rt::jsonStringify(json::value(value));
+  const std::size_t comma = payload.find(',') + 1;
+  const std::string data = "data: " + payload.substr(0, comma) + "\r\ndata: " + payload.substr(comma);
+  for (const std::string ending : {"\n\n", "\r\r", "\r\n\r\n", "\r\n\n", "\n\r\n", "\r\n\r", "\n\r", "\r\r\n"}) {
+    auto collecting = collectFrames(sseResponse(": keep-alive" + ending + data + ending + "data: [DONE]" + ending), std::nullopt);
+    const std::vector<json::object> frames = co_await std::move(collecting);
+    ASSERT_EQ(frames.size(), std::size_t{1});
+    EXPECT(rt::deepEqual(json::value(frames[0]), json::value(normalizedChunk(value))));
+  }
+}
+
 ASYNC_TEST("lithos SSE framing skips a data-free frame and rejects a bare data line") {
   const std::string payload = rt::jsonStringify(json::value(chunk(rt::jsonParse(R"([{"index":0,"delta":{"content":"hi"}}])"))));
   // A leading blank frame carries no `data:` line and is skipped, not relayed.
