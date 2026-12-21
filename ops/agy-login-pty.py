@@ -11,9 +11,10 @@ argv: <agy> <token-file> <raw-log-file> [timeout-seconds]
 Prints the auth URL on stdout as soon as it appears. A code is taken from
 <token-file>.code (written by the shell) once that file is newer than this run,
 so the operator can paste it from any shell instead of the pty. Exits 0 once the
-token file exists, 2 on timeout, 3 if the CLI exits first.
+token file changes or a new keychain session appears, 2 on timeout, 3 if the
+CLI exits first.
 """
-import os, re, select, sys, time
+import os, re, select, subprocess, sys, time
 
 START = b"https://accounts.google.com/o/oauth2/auth?"
 ALLOWED = set(b"abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789"
@@ -44,6 +45,20 @@ def extract(flat: bytes):
     match = STATE.search(bytes(out))
     return bytes(out)[:match.end()] if match else None
 
+def keychain_entry():
+    """Read item attributes, not the password; unavailable keychains are optional."""
+    env = os.environ.copy()
+    if env.get("REAL_HOME"):
+        env["HOME"] = env["REAL_HOME"]
+    try:
+        result = subprocess.run(
+            ["security", "find-generic-password", "-s", "gemini", "-a", "antigravity"],
+            stdout=subprocess.PIPE, stderr=subprocess.DEVNULL, env=env, timeout=1.0)
+    except (OSError, subprocess.TimeoutExpired):
+        return None
+    return result.stdout if result.returncode == 0 else None
+
+
 def main() -> int:
     agy, token_file, raw_log = sys.argv[1], sys.argv[2], sys.argv[3]
     wait = float(sys.argv[4]) if len(sys.argv) > 4 else 300.0
@@ -60,6 +75,7 @@ def main() -> int:
     except OSError:
         code_mtime = 0
     before = os.stat(token_file).st_mtime if os.path.exists(token_file) else 0
+    before_keychain = keychain_entry()
 
     pid, fd = os.forkpty()
     if pid == 0:
@@ -81,6 +97,7 @@ def main() -> int:
 
     buffer = bytearray()
     next_key = 0.0
+    next_keychain = 0.0
     announced = False
     deadline = time.time() + wait
     status = 1
@@ -137,8 +154,21 @@ def main() -> int:
             if os.stat(token_file).st_size > 0:
                 status = 0
                 break
+        # Redraws can arrive continuously, so rate-limit the external probe.
+        if time.monotonic() >= next_keychain:
+            current_keychain = keychain_entry()
+            if current_keychain and current_keychain != before_keychain:
+                status = 0
+                break
+            next_keychain = time.monotonic() + 1.0
     else:
         status = 2
+
+    # A successful CLI may close the pty before the next scheduled probe.
+    if status != 0:
+        current_keychain = keychain_entry()
+        if current_keychain and current_keychain != before_keychain:
+            status = 0
 
     log.close()
     try:

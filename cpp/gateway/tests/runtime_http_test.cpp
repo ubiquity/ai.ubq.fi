@@ -410,6 +410,66 @@ ASYNC_TEST("HTTP gracefully drains an active stream before finished resolves") {
   co_await std::move(stopping6_);
 }
 
+ASYNC_TEST("HTTP active mock stream drains and replacement health is ready within 20 seconds") {
+  const ScopedLoopbackFetch loopback;
+  const auto release = rt::withResolvers<void>();
+  const auto started = rt::withResolvers<void>();
+  const HttpServer server = serveHttp(loopbackOptions(), [releasePromise = release.promise, resolveStarted = started.resolve](rt::Request, ServeHandlerInfo) -> rt::Task<rt::Response> {
+    rt::UnderlyingSource<rt::ByteChunk> source;
+    source.start = [releasePromise, resolveStarted](rt::ReadableStreamDefaultController<rt::ByteChunk> controller) -> rt::Task<void> {
+      controller.enqueue(bytes("first"));
+      resolveStarted();
+      co_await releasePromise.wait();
+      controller.enqueue(bytes("last"));
+      controller.close();
+    };
+    co_return streamResponse(std::move(source), rt::ResponseInit{});
+  });
+  const NetAddr address = co_await server.ready.wait();
+  auto fetching = fetchUrl(origin(address));
+  const rt::Response response = co_await std::move(fetching);
+  co_await started.promise.wait();
+
+  // Keep a real stream active when shutdown starts. It must settle naturally,
+  // without systemd's 15s kill, and leave time for a listener inside mobile retry.
+  const double stoppingAt = rt::performanceNow();
+  const rt::Promise<void> stopping = server.shutdown();
+  const auto deadline = rt::withResolvers<void>();
+  const auto timeout = rt::setTimeout([reject = deadline.reject] {
+    reject(rt::makeReason(rt::JsError("HTTP drain/replacement exceeded the 20s mobile-retry budget")));
+  },
+                                      20'000);
+  const auto finishStream = rt::setTimeout([resolve = release.resolve] { resolve(); }, 50);
+  const rt::Promise<void> restarted(rt::async([stopping, address, response, stoppingAt]() -> rt::Task<void> {
+    co_await stopping.wait();
+    EXPECT(rt::performanceNow() - stoppingAt < 15'000);
+    auto reading = textOf(response);
+    EXPECT_EQ(co_await std::move(reading), "firstlast");
+
+    ServeHttpOptions options = loopbackOptions();
+    options.port = address.port;
+    const HttpServer replacement = serveHttp(options, [](rt::Request request, ServeHandlerInfo) -> rt::Task<rt::Response> {
+      EXPECT_EQ(rt::URL(request.url()).pathname(), "/health");
+      co_return rt::Response(rt::BodyInit(std::string("ok")));
+    });
+    const NetAddr ready = co_await replacement.ready.wait();
+    EXPECT_EQ(ready.port, address.port);
+    auto checking = fetchUrl(origin(ready) + "/health");
+    const rt::Response health = co_await std::move(checking);
+    EXPECT_EQ(health.status(), 200);
+    auto body = textOf(health);
+    EXPECT_EQ(co_await std::move(body), "ok");
+    EXPECT(rt::performanceNow() - stoppingAt < 20'000);
+    const rt::Promise<void> closing = replacement.shutdown();
+    co_await closing.wait();
+  }));
+  auto result = rejectionOf(rt::race(restarted, deadline.promise));
+  const std::optional<std::string> failure = co_await std::move(result);
+  rt::clearTimeout(timeout);
+  rt::clearTimeout(finishStream);
+  EXPECT(!failure.has_value());
+}
+
 ASYNC_TEST("HTTP shutdown waits for delivery-triggered durable application writes") {
   const ScopedLoopbackFetch loopback;
   auto writeStarted = rt::withResolvers<void>();
