@@ -303,7 +303,7 @@ namespace uos::input_normalization {
         {"max_context_window_tokens", rt::makeNumber(contract.context_window)},
         {"auto_compact_token_limit_tokens", rt::makeNumber(recent_model_context::deriveAutoCompactTokenLimit(contract.context_window))},
         {"effective_context_window_percent", rt::makeNumber(synthetic::orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT)},
-        {"context_source", "synthetic_intersection"},
+        {"context_source", "synthetic_alias"},
         {"reasoning_source", "synthetic_intersection"},
       }};
     }
