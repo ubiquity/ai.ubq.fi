@@ -16,6 +16,8 @@ Restart=no
 # 512 active client/upstream pairs, queued clients, idle pools and runtime headroom.
 # Budget and fresh-unit verification: cpp/gateway/ops/README.md
 LimitNOFILE=4096
+# Mobile pending-steer retries tolerate roughly 30s; never extend this drain.
+# release.py verifies the effective manager value, including runtime drop-ins.
 TimeoutStopSec=15
 UMask=0077
 NoNewPrivileges=true

@@ -98,6 +98,17 @@ def require_systemctl(*arguments):
         raise Failure("systemctl " + arguments[0] + " failed")
 
 
+def require_stop_timeout(service):
+    # Mobile clients tolerate only roughly 30s of pending steer. Check the manager,
+    # not the packaged unit: /run drop-ins can override TimeoutStopSec=15.
+    result = systemctl("show", "--property=TimeoutStopUSec", "--value", service)
+    if result.returncode:
+        raise Failure("Cannot verify effective TimeoutStopUSec=15s; refusing activation")
+    if result.stdout.strip() != b"15s":
+        raise Failure("Refusing activation: effective TimeoutStopUSec must be exactly 15s "
+                      "(mobile-retry compatibility bound)")
+
+
 def health(service, url, expected_sha=None, timeout=3):
     if systemctl("is-active", "--quiet", service, timeout=timeout).returncode:
         raise Failure("Service is not active")
@@ -189,11 +200,14 @@ def cutover(options):
     regular(launcher)
     selection = ("[Service]\nExecStart=\nExecStart=" + quote(str(launcher)) + " " + quote(str(launch)) + "\n").encode()
     write_new(launch, (json.dumps(candidate, indent=2) + "\n").encode(), owner.st_uid, owner.st_gid)
+    restart_attempted = False
     try:
         replace_file(options.drop_in, selection, os.geteuid(), os.getegid())
         require_systemctl("daemon-reload")
         # Recheck the installed inode immediately before any service restart.
         regular(launch, private=True, owner=owner.st_uid)
+        require_stop_timeout(options.service)
+        restart_attempted = True
         require_systemctl("restart", options.service)
         wait_ready(options.service, url, options.git_sha, options.timeout)
     except (Exception, KeyboardInterrupt) as failure:
@@ -205,13 +219,17 @@ def cutover(options):
                 replace_file(options.drop_in, previous, previous_info.st_uid, previous_info.st_gid,
                              stat.S_IMODE(previous_info.st_mode))
             require_systemctl("daemon-reload")
-            regular(options.current_launch, private=True, owner=owner.st_uid)
-            require_systemctl("reset-failed", options.service)
-            require_systemctl("restart", options.service)
+            if restart_attempted:
+                regular(options.current_launch, private=True, owner=owner.st_uid)
+                require_stop_timeout(options.service)
+                require_systemctl("reset-failed", options.service)
+                require_systemctl("restart", options.service)
             wait_ready(options.service, url, previous_sha, options.timeout)
         except (Exception, KeyboardInterrupt) as rollback:
-            raise Failure("Cutover failed AND rollback did not become healthy; operator action required") from rollback
-        raise Failure("Cutover failed; previous service selection restored and healthy") from failure
+            detail = ": " + str(rollback) if isinstance(rollback, Failure) else ""
+            raise Failure("Cutover failed AND rollback did not become healthy; operator action required" + detail) from rollback
+        detail = ": " + str(failure) if isinstance(failure, Failure) else ""
+        raise Failure("Cutover failed; previous service selection restored and healthy" + detail) from failure
     print(f"Cutover ready: {options.service} {options.git_sha}")
 
 

@@ -46,6 +46,8 @@ class ReleaseTests(unittest.TestCase):
         self.status = "available"
         self.notifications = []
         self.calls = []
+        self.main_pid = 100
+        self.stop_timeout = b"15s"
         fixture = self
 
         class Handler(http.server.BaseHTTPRequestHandler):
@@ -74,6 +76,8 @@ class ReleaseTests(unittest.TestCase):
         self.service = "fixture.service"
         self.drop_in = self.root / (self.service + ".d") / "50-native-release.conf"
         self.drop_in.parent.mkdir()
+        self.runtime_override = self.root / "run/systemd/system" / (self.service + ".d") / "90-drain.conf"
+        self.runtime_override.parent.mkdir(parents=True)
         self.current = self.root / "launch.previous.json"
         self.candidate = self.root / "candidate.json"
         for name in ("old-package", "new-package"):
@@ -105,7 +109,20 @@ class ReleaseTests(unittest.TestCase):
         self.calls.append(arguments)
         if arguments[0] == "is-active":
             return SimpleNamespace(returncode=0 if self.active else 3)
+        if arguments[0] == "daemon-reload":
+            self.stop_timeout = b"15s"  # Packaged unit; later drop-ins win.
+            for drop_in in (self.drop_in, self.runtime_override):
+                if drop_in.exists():
+                    for line in drop_in.read_bytes().splitlines():
+                        if line.startswith(b"TimeoutStopSec="):
+                            self.stop_timeout = line.split(b"=", 1)[1]
+                            if self.stop_timeout.isdigit():
+                                self.stop_timeout += b"s"
+        if arguments[0] == "show":
+            self.assertEqual(arguments, ("show", "--property=TimeoutStopUSec", "--value", self.service))
+            return SimpleNamespace(returncode=0, stdout=self.stop_timeout + b"\n")
         if arguments[0] == "restart":
+            self.main_pid += 1
             selected = self.drop_in.exists() and str(self.launch) in self.drop_in.read_text()
             if selected:
                 self.assertEqual(stat.S_IMODE(self.launch.stat().st_mode), 0o600)
@@ -123,6 +140,81 @@ class ReleaseTests(unittest.TestCase):
                                        "--url", self.url, "--ntfy-url", self.ntfy]):
             with contextlib.redirect_stderr(io.StringIO()):
                 return release.main()
+
+    def cutover_main(self):
+        arguments = ["release.py", "cutover", "--service", self.service, "--ntfy-url", self.ntfy,
+                     "--release", "candidate", "--git-sha", NEW_SHA, "--timeout", "1"]
+        for flag, value in (("current-launch", self.current), ("candidate", self.candidate),
+                            ("drop-in", self.drop_in), ("lock", self.options.lock)):
+            arguments.extend(["--" + flag, str(value)])
+        with patch.object(sys, "argv", arguments), contextlib.redirect_stderr(io.StringIO()):
+            return release.main()
+
+    def test_runtime_180_second_override_refuses_activation_without_restart(self):
+        previous = b"[Service]\nTimeoutStopSec=15\n# previous selection\n"
+        self.drop_in.write_bytes(previous)
+        override = b"[Service]\nTimeoutStopSec=180s\n"
+        self.runtime_override.write_bytes(override)
+        pid = self.main_pid
+        self.assertEqual(self.cutover_main(), 1)
+        self.assertNotIn(("restart", self.service), self.calls)
+        self.assertNotIn(("reset-failed", self.service), self.calls)
+        self.assertEqual(self.main_pid, pid)
+        self.assertEqual(self.stop_timeout, b"180s")
+        self.assertEqual(self.drop_in.read_bytes(), previous)
+        self.assertEqual(self.runtime_override.read_bytes(), override)
+        self.assertEqual(release.health(self.service, self.url), OLD_SHA)
+        self.assertIn(b"TimeoutStopUSec must be exactly 15s", self.notifications[0][1])
+
+    def test_normal_activation_timeout_check_is_read_only(self):
+        self.deploy()
+        pid = self.main_pid
+        self.calls.clear()
+        release.require_stop_timeout(self.service)
+        self.assertEqual(self.stop_timeout, b"15s")
+        self.assertEqual(self.main_pid, pid)
+        self.assertEqual(self.calls, [("show", "--property=TimeoutStopUSec", "--value", self.service)])
+        self.assertEqual(release.health(self.service, self.url), NEW_SHA)
+
+    def test_stop_timeout_query_fails_closed(self):
+        for code, output in ((0, b""), (0, b"14s\n"), (0, b"16s\n"), (0, b"180s\n"),
+                             (0, b"infinity\n"), (0, b"15s\n180s\n"), (1, b"15s\n")):
+            with self.subTest(code=code, output=output):
+                result = SimpleNamespace(returncode=code, stdout=output)
+                with patch.object(release, "systemctl", return_value=result) as command:
+                    with self.assertRaises(release.Failure):
+                        release.require_stop_timeout(self.service)
+                command.assert_called_once_with("show", "--property=TimeoutStopUSec", "--value", self.service)
+
+    def test_unreadable_stop_timeout_prevents_any_restart(self):
+        original = self.systemctl
+
+        def unreadable(*arguments, **kwargs):
+            result = original(*arguments, **kwargs)
+            return SimpleNamespace(returncode=1) if arguments[0] == "show" else result
+
+        with patch.object(release, "systemctl", side_effect=unreadable):
+            self.assertEqual(self.cutover_main(), 1)
+        self.assertNotIn(("restart", self.service), self.calls)
+        self.assertEqual(self.sha, OLD_SHA)
+        self.assertFalse(self.drop_in.exists())
+
+    def test_rollback_rechecks_runtime_stop_timeout_before_restart(self):
+        self.fail_new = True
+        original = self.systemctl
+
+        def override_after_restart(*arguments, **kwargs):
+            result = original(*arguments, **kwargs)
+            if arguments[0] == "restart":
+                self.runtime_override.write_text("[Service]\nTimeoutStopSec=180s\n")
+            return result
+
+        with patch.object(release, "systemctl", side_effect=override_after_restart):
+            self.assertEqual(self.cutover_main(), 1)
+        self.assertEqual(self.calls.count(("restart", self.service)), 1)
+        self.assertNotIn(("reset-failed", self.service), self.calls)
+        self.assertIn(b"rollback did not become healthy", self.notifications[0][1])
+        self.assertIn(b"TimeoutStopUSec must be exactly 15s", self.notifications[0][1])
 
     def test_private_creation_independent_of_umask(self):
         for mask in (0, 0o022, 0o777):
@@ -193,7 +285,7 @@ class ReleaseTests(unittest.TestCase):
             with self.assertRaisesRegex(release.Failure, "restored and healthy"):
                 self.deploy()
         self.assertEqual(self.sha, OLD_SHA)
-        self.assertEqual(self.calls.count(("restart", self.service)), 1)
+        self.assertNotIn(("restart", self.service), self.calls)
 
     def test_unhealthy_rollback_is_a_failure(self):
         self.fail_new = self.fail_rollback = True
