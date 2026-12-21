@@ -4,7 +4,8 @@
 Covers the two pieces that are easy to break and hard to notice: recovering the
 auth URL from the wrapping TUI stream, and the shell script's credential and
 token-file handling. A fake CLI and keychain exercise the real pty harness;
-a real sign-in remains the end-to-end check.
+a real sign-in remains the end-to-end check. Non-blocking browser launches are
+also covered.
 """
 
 import base64
@@ -14,6 +15,7 @@ import os
 from pathlib import Path
 import re
 import shutil
+import signal
 import stat
 import subprocess
 import sys
@@ -199,7 +201,7 @@ class ShellTest(unittest.TestCase):
                   "ADMIN_TOKEN_FILE": str(self.dir / "deno")}
         merged.update(env)
         return subprocess.run(["bash", "-c", script, str(script_name)],
-                              capture_output=True, text=True, env=merged, cwd=self.home)
+                              capture_output=True, text=True, env=merged, cwd=self.home, timeout=10)
 
     def write_token(self, expiry):
         self.token.write_text(json.dumps({"token": {"access_token": "a", "expiry": expiry}}))
@@ -372,6 +374,48 @@ class ShellTest(unittest.TestCase):
     def test_code_argument_without_code_fails(self):
         out = self.run_bash("phase_code 'https://x/y'", TOKEN_FILE=str(self.token))
         self.assertNotEqual(out.returncode, 0)
+
+    def test_login_instructions_print_while_browser_is_running(self):
+        apps = self.dir / "Applications"
+        browser = apps / "Chromium.app/Contents/MacOS/Chromium"
+        browser.parent.mkdir(parents=True)
+        browser.write_text("#!/bin/sh\n"
+                           "printf '%s\\n' \"$@\" > \"$BROWSER_ARGS_FILE\"\n"
+                           "printf '%s\\n' \"$$\" > \"$BROWSER_PID_FILE\"\n"
+                           "exec sleep 30\n")
+        browser.chmod(0o755)
+        pid_file = self.dir / "browser.pid"
+        args_file = self.dir / "browser.args"
+        profile = self.dir / "browser profile"
+        # Remap macOS app locations to the fixture, keeping the real launch logic.
+        snippet = r'''
+eval "$(declare -f maybe_open | sed "s|/Applications/|$TEST_APPLICATIONS/|g")"
+import_from_keychain() { return 1; }
+find_agy() { printf 'unused\n'; }
+token_valid_secs() { echo 3600; }
+python3() {
+  printf 'https://example.invalid/auth\n'
+  : > "$TOKEN_FILE"
+}
+phase_login
+for i in {1..100}; do
+  [ -s "$BROWSER_PID_FILE" ] && break
+  sleep 0.01
+done
+kill -0 "$(cat "$BROWSER_PID_FILE")"
+'''
+        try:
+            out = self.run_bash(snippet, NO_OPEN="", TEST_APPLICATIONS=str(apps),
+                                BROWSER_PID_FILE=str(pid_file), BROWSER_ARGS_FILE=str(args_file),
+                                BROWSER_PROFILE=str(profile))
+            self.assertEqual(out.returncode, 0, out.stderr)
+            self.assertIn("copy the full address bar URL", out.stderr)
+            self.assertIn("paste it into this terminal", out.stderr)
+            self.assertEqual(args_file.read_text().splitlines(),
+                             [f"--user-data-dir={profile}", "https://example.invalid/auth"])
+        finally:
+            if pid_file.exists():
+                os.kill(int(pid_file.read_text()), signal.SIGTERM)
 
 
 class KeychainTest(unittest.TestCase):
