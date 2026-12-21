@@ -25,6 +25,7 @@
 // src/cache/prompt_analytics_read.cpp src/storage/native_kv.cpp src/codex/overage_settings.cpp
 // Port of tests/codex-catalog-metered-enrichment.test.ts; real paid-only catalog path and metadata fetch seam.
 #include "uos/catalog/index.hpp"
+#include "uos/catalog/models.hpp"
 #include "uos/config.hpp"
 #include "uos/kv.hpp"
 #include "uos/models/openrouter_models.hpp"
@@ -41,4 +42,9 @@ ASYNC_TEST("metered-only Codex catalog fallback starts OpenRouter enrichment") {
   metered::setMeteredModelsFetchForTest(rt::Fetch([](rt::RequestInfo, rt::RequestInit) { return rt::Response::json(json::object{{"data", json::array{json::object{{"id", "metered-only-model"}, {"owned_by", "openlux"}, {"supported_endpoint_types", json::array{"openai-response"}}}}}}); }));
   openrouter::setOpenRouterModelsFetchForTest(rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++openRouterFetches; return rt::Response::json(json::object{{"data", json::array{}}}); })); auto cleanup = rt::scopeExit([&] { metered::setMeteredModelsFetchForTest({}); openrouter::setOpenRouterModelsFetchForTest({}); metered::resetMeteredModelsCacheForTest(); openrouter::resetOpenRouterModelsCacheForTest(); uos::provider::selection::resetProviderSelectionCacheForTest(); uos::kv::setKvForTest(nullptr); uos::config::config.codexAuthJsonB64 = savedAuth; });
   rt::Request request("https://ai.ubq.fi/v1/models?client_version=0.250.0"); const std::string version = "0.250.0"; AWAIT(response, uos::catalog::index::handleCodexCatalogModels(request, version)); EXPECT_EQ(response.status(), 200); AWAIT(payload, response.json()); const auto* models = rt::getArray(payload, "models"); ASSERT(models); bool found = false; for (const auto& model : *models) if (rt::getString(model, "slug") == "metered-only-model") found = true; EXPECT(found); EXPECT_EQ(openRouterFetches, 1);
+}
+
+TEST("the orchestrator Codex catalog record uses a decodable web search type") {
+  const auto row = uos::catalog::models::buildOrchestratorCodexRecord();
+  EXPECT_EQ(rt::getString(row, "web_search_tool_type"), std::optional<std::string>("text"));
 }

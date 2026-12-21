@@ -8,6 +8,7 @@
 #include "uos/provider/lithos_models.hpp"
 #include "uos/provider/metered.hpp"
 #include "uos/provider/surplus.hpp"
+#include "uos/provider/venice.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/kv.hpp"
@@ -41,6 +42,7 @@ namespace uos::admin::codex {
     std::function<rt::Task<std::optional<provider::surplus::SurplusModelsSnapshot>>(provider::surplus::FetchSurplusModelsOptions)> refreshSurplus{};
     std::function<rt::Task<std::optional<provider::lithos_models::LithosModelsSnapshot>>(provider::lithos_models::FetchLithosModelsOptions)> refreshLithos{};
     std::function<rt::Task<std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>>(provider::claude_code_models::CatalogOptions)> refreshClaude{};
+    std::function<rt::Task<std::shared_ptr<const provider::venice::ModelsSnapshot>>(provider::venice::FetchTextModelsOptions)> refreshVenice{};
   };
   rt::Task<rt::Response> handleAdminModelsRefresh();
   rt::Task<rt::Response> handleAdminModelsRefresh(ModelsRefreshDependencies dependencies);

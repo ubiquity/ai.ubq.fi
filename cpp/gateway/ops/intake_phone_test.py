@@ -35,12 +35,16 @@ class PhoneTests(unittest.TestCase):
             conn.executemany("INSERT INTO logs VALUES(?,?,?,?)", [
                 (12, "codex_http_client::client", thread, msg),
                 (12, "codex_http_client::client", unrelated, msg.replace(request, unrelated)),
+                (15, "codex_http_client::client", thread, msg.replace("7999/", "7200/").replace(request, unrelated)),
                 (30, "codex_http_client::client", thread, msg.replace(request, unrelated))])
             conn.commit()
             conn.close()
             turns = phone.turn_records(db, thread, 10, 20)
             self.assertFalse(turns["records"][0]["started_in_window"])
             http = phone.http_records(db, thread, 10, 20)
+            alternate = phone.http_records(db, thread, 10, 20, port=7200)
+            self.assertEqual([r["request_id"] for r in alternate["records"]], [unrelated])
+            self.assertEqual(phone.http_records(db, thread, 10, 20, port=None)["status"], "invalid_port")
             self.assertEqual([(r["request_id"], r["turn_id"], r["http_status"]) for r in http["records"]],
                              [(request, turn, 200)])
             journal = b"\n".join(("[ai.ubq.fi] request_terminal " + json.dumps({

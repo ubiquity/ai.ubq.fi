@@ -120,7 +120,7 @@ class Scripted:
             body = response.read()
             require(response.status == 200 and response.getheader("x-uos-cache") in ("hit", "stale"), "Exact-version catalog did not hit durable state")
             rows = json.loads(body)["models"]
-            require(len(rows) == 15 and rows[0]["slug"] == MODEL, "Exact-version catalog shape changed")
+            require(len(rows) == 16 and rows[0]["slug"] == MODEL, "Exact-version catalog shape changed")
             return body
 
     def request(self, items, instructions, *, failure=False):

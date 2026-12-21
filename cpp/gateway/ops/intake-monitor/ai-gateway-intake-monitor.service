@@ -1,5 +1,5 @@
 [Unit]
-Description=Seven-day native gateway intake monitor
+Description=Persistent passive gateway health and memory monitor
 
 [Service]
 Type=simple

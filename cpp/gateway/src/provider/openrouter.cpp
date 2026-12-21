@@ -101,6 +101,8 @@ namespace uos::provider::openrouter {
       }
       if (dispatch) dispatch->markTransportStarted();
       if (input.hooks && input.hooks->onDispatch) input.hooks->onDispatch();
+      std::optional<sentinel::upstream_capture::SentinelUpstreamAttemptHandle> upstreamAttempt;
+      if (input.hooks && input.hooks->sentinelUpstreamRecorder) upstreamAttempt = input.hooks->sentinelUpstreamRecorder->startAttempt("openrouter");
       const auto fetcher = input.fetcher ? input.fetcher : rt::globalFetch();
       rt::Response response;
       try {
@@ -113,9 +115,11 @@ namespace uos::provider::openrouter {
         rt::Promise<rt::Response> transport(fetcher(destination, request));
         response = co_await transport.wait();
       } catch (...) {
+        if (upstreamAttempt) upstreamAttempt->recordFetchError();
         if (input.signal && input.signal->aborted()) throw;
         throw OpenRouterError("openrouter_upstream_unreachable", 502);
       }
+      if (upstreamAttempt) response = upstreamAttempt->wrap(response);
       if (input.hooks && input.hooks->onHeaders) input.hooks->onHeaders();
       if (!response.ok()) {
         if (const auto body = response.body()) {

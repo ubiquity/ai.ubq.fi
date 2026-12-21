@@ -53,9 +53,9 @@ namespace uos::sentinel::replay_limits {
   /**
    * Derived upper bound for the metadata JSON that carries the whole upstream
    * trace plus per-chunk timing, safe headers and the bounded downstream body.
-   * base64(4 MiB) = 5,592,408; timing 4,096 x 16 = 65,536; per-attempt fields
+   * base64(4 MiB) = 5,592,408; timing 16,384 x 16 = 262,144; per-attempt fields
    * 8 x 8 KiB = 65,536; base64(64 KiB) = 87,384; 64 KiB framing slack
-   * => about 5.6 MiB, so the published 8 MiB bound is demonstrably sufficient.
+   * => about 5.8 MiB, so the published 8 MiB bound is demonstrably sufficient.
    */
   inline constexpr double SENTINEL_REPLAY_METADATA_DERIVED_BYTES = detail::base64Chars(SENTINEL_REPLAY_MAX_UPSTREAM_BYTES) +
                                                                    SENTINEL_REPLAY_MAX_UPSTREAM_CHUNKS * 16 +

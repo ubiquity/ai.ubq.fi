@@ -61,9 +61,13 @@ def turn_records(path, thread, lo, hi):
                   (thread, hi, lo, LIMIT + 1), project)
 
 
-def http_records(path, thread, lo, hi):
+def http_records(path, thread, lo, hi, *, port=7999):
+    if type(port) is not int or not 1 <= port <= 65535:
+        return {"status": "invalid_port"}
+    endpoint = f"http://127.0.0.1:{port}/v1/responses"
+
     def project(ts, message):
-        if not isinstance(message, str) or "http://127.0.0.1:7999/v1/responses" not in message:
+        if not isinstance(message, str) or endpoint not in message:
             return None
 
         def field(name, pattern):

@@ -3,6 +3,7 @@
 #include "uos/api_key_policy.hpp"
 #include "uos/embeddings/ledger.hpp"
 #include "uos/embeddings/voyage.hpp"
+#include "uos/provider/metered_access.hpp"
 #include "uos/http.hpp"
 #include "uos/kv.hpp"
 #include "uos/openai.hpp"
@@ -378,6 +379,9 @@ namespace uos::embeddings::handlers {
       state.vectorsByIndex.resize(state.parsed.inputs.size());
       co_await jsAwait(state.loadCachedVectorsAndMissing());
       if (!state.missing.empty()) {
+        const std::string accessKeyId = context && context->keyId ? *context->keyId : std::string();
+        auto access = co_await provider::metered_access::authorize(accessKeyId, "voyage", state.parsed.model);
+        if (!access.ok) co_return std::move(access.response);
         const auto failure = co_await jsAwait(state.fillMissingVectors());
         if (failure) co_return *failure;
       }

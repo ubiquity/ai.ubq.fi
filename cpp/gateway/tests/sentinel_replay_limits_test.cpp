@@ -39,9 +39,9 @@ using namespace uos::sentinel::replay_limits;
 using namespace uos::sentinel::upstream_capture;
 
 namespace {
-  /** A trace at the chunk-count and byte ceilings: 4,096 chunks of 1,023 raw bytes. */
+  /** A trace at both ceilings: 16,384 chunks of 256 raw bytes. */
   SentinelUpstreamTrace maximalTrace() {
-    const std::string chunk = rt::repeat("b", 1'023);
+    const std::string chunk = rt::repeat("b", static_cast<std::size_t>(SENTINEL_REPLAY_MAX_UPSTREAM_BYTES / SENTINEL_REPLAY_MAX_UPSTREAM_CHUNKS));
     const std::vector<std::string> chunks(static_cast<std::size_t>(SENTINEL_REPLAY_MAX_UPSTREAM_CHUNKS), chunk);
     std::vector<std::string> chunksBase64;
     for (const std::string& text : chunks) chunksBase64.push_back(rt::btoa(text));

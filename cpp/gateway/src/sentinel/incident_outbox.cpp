@@ -603,7 +603,10 @@ namespace uos::sentinel::incident_outbox {
 
   std::string normalizeSentinelIncidentEndpoint(const std::string& endpoint) {
     const std::vector<std::string> parts = rt::split(endpoint, "?", 1);
-    const std::string path = parts.empty() ? std::string() : parts[0];
+    std::string path = parts.empty() ? std::string() : parts[0];
+    // Match handler::http::normalizePath: accepted trailing-slash aliases must
+    // retain the same incident group and canonical wire endpoint as the route.
+    while (path.size() > 1 && path.back() == '/') path.pop_back();
     return isIndexEndpoint(path) ? path : "other";
   }
 

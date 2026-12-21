@@ -169,5 +169,9 @@ boundary is unavailable):
 python3 -B cpp/gateway/ops/release_test.py
 ```
 
-For a seven-day VPS watch with concurrent streamed intake probes, process-memory samples
-and phone send correlation, see the [intake monitor runbook](intake-monitor/README.md).
+The VPS intake monitor passively samples health and memory every five minutes until
+stopped. For a reported failure, run the read-only `intake_incident.py --at <UTC>`
+on the VPS. Adding `--thread <UUID>` correlates the time with Codex and gateway records.
+Only an explicit manual `burst` runs concurrent inference. Scheduled bursts in older
+reports are historical observations.
+[Installation, memory trends and incident reports](intake-monitor/README.md)
