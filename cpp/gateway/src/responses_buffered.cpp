@@ -100,7 +100,12 @@ rt::Task<rt::Response> collectBufferedResponses(responses_attempts::PreparedResp
       trackBufferedResponseId(accumulator, event); accumulateBufferedResponsesEvent(accumulator, event, options.warningModel);
       if (event.type == "error") {
         if (options.onTerminal) options.onTerminal(event);
-        terminalError = openai_telemetry::streamErrorResponse(502, std::string(rt::getString(event.value, "message").value_or("Upstream Responses stream ended unexpectedly.")), std::string(rt::getString(event.value, "code").value_or("server_error")), attempt.provider, {}); break;
+        // Use the same flat-or-nested error payload as telemetry.
+        const auto &payload = *rs::responsesFailurePayload(event);
+        terminalError = openai_telemetry::streamErrorResponse(
+            502, std::string(rt::getString(payload, "message").value_or("Upstream Responses stream ended unexpectedly.")),
+            std::string(rt::getString(payload, "code").value_or("server_error")), attempt.provider, {});
+        break;
       }
       if (event.type == "response.completed" || event.type == "response.failed" || event.type == "response.incomplete") if (const auto* response = rt::getObject(event.value, "response")) {
         if (options.onTerminal) { options.onTerminal(event); } finalResponse = *response; break;

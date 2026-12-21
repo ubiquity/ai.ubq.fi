@@ -16,6 +16,7 @@
  * no sanitization and no causal-success attestation; replayed raw bytes remain
  * restricted capture evidence.
  */
+#include "uos/rt/error.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/prelude.hpp"
 #include "uos/sentinel/upstream_capture.hpp"
@@ -40,6 +41,12 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
     std::function<RecordedUpstreamReplaySnapshot()> snapshot;
   };
 
+  enum class RecordedUpstreamReplayMode { strict, streaming };
+
+  struct RecordedUpstreamUnsupportedMime final : rt::JsError {
+    RecordedUpstreamUnsupportedMime();
+  };
+
   /**
    * Build the replayed upstream transport for one parsed trace. The trace is
    * cloned and re-validated with the real exported parser; the caller's input
@@ -47,12 +54,13 @@ namespace uos::tests::helpers::sentinel_recorded_upstream {
    * provider enums to distinct exact HTTPS endpoint strings (there must be no
    * ambiguity where one endpoint could belong to two providers).
    *
-   * The returned transport is unavailable (creation throws) for a trace with no
-   * attempts, truncation flags, or any pending attempt, and for attempts whose
-   * evidence cannot be reproduced exactly (headerless or unsupported MIME,
-   * informational final status, inconsistent bodyless terminal).
+   * Invalid or incomplete evidence fails before any attempt can be dispatched.
+   * For body-bearing responses, streaming mode supplies a synthetic SSE MIME
+   * for the recorded category "other". Strict mode reports this category with
+   * RecordedUpstreamUnsupportedMime after validating the rest of the trace.
    *
    * `routes` is the Readonly<Record<SentinelUpstreamProvider, string>> object.
    */
-  RecordedUpstreamReplay createRecordedUpstreamReplay(const sentinel::upstream_capture::SentinelUpstreamTrace& trace, const json::object& routes);
+  RecordedUpstreamReplay createRecordedUpstreamReplay(const sentinel::upstream_capture::SentinelUpstreamTrace& trace, const json::object& routes,
+                                                       RecordedUpstreamReplayMode mode = RecordedUpstreamReplayMode::strict);
 }

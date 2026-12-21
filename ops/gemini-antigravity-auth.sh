@@ -24,7 +24,8 @@
 #                 deno-deploy token file
 #   AGY           CLI binary                      auto-detected
 #   ACCOUNT_ID    roster account id               gemini-main
-#   OAUTH_CLIENT_ID / OAUTH_CLIENT_SECRET         Antigravity installed client
+#   OAUTH_CLIENT_ID                             Antigravity installed client
+#   OAUTH_CLIENT_SECRET                         environment or repo-root .env
 #   LOGIN_WAIT    seconds to wait for sign-in     300
 #   NO_OPEN       set to skip launching a browser
 #   BROWSER_PROFILE  browser profile dir for opening
@@ -67,7 +68,7 @@ CLI_DIR="$HOME/.gemini/antigravity-cli"
 TOKEN_FILE="$CLI_DIR/antigravity-oauth-token"
 CLIENT_FILE="$CLI_DIR/oauth-client.json"
 CLIENT_ID="${OAUTH_CLIENT_ID:-1071006060591-tmhssin2h21lcre235vtolojh4g403ep.apps.googleusercontent.com}"
-CLIENT_SECRET="${OAUTH_CLIENT_SECRET:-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}"
+CLIENT_SECRET="${OAUTH_CLIENT_SECRET:-}"
 LOGIN_WAIT="${LOGIN_WAIT:-300}"
 REAL_HOME="${REAL_HOME:-$HOME}"
 
@@ -76,6 +77,23 @@ die() { log "FAIL: $*"; exit 1; }
 
 need() { command -v "$1" >/dev/null 2>&1 || die "missing dependency: $1"; }
 need curl; need jq
+
+require_client_secret() {
+  if [ -z "$CLIENT_SECRET" ]; then
+    local env_file
+    env_file="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/.." && pwd)/.env"
+    if [ -r "$env_file" ]; then
+      CLIENT_SECRET=$(awk '
+        /^[[:space:]]*(export[[:space:]]+)?OAUTH_CLIENT_SECRET[[:space:]]*=/ {
+          sub(/^[^=]*=[[:space:]]*/, ""); sub(/[[:space:]]*$/, ""); print; exit
+        }' "$env_file")
+      case "$CLIENT_SECRET" in
+        \"*\"|\'*\') CLIENT_SECRET="${CLIENT_SECRET:1:${#CLIENT_SECRET}-2}" ;;
+      esac
+    fi
+  fi
+  [ -n "$CLIENT_SECRET" ] || die "OAUTH_CLIENT_SECRET is required: export it or set it in the repository-root .env"
+}
 
 admin_token() {
   if [ -n "${ADMIN_TOKEN:-}" ]; then printf '%s' "$ADMIN_TOKEN"; return; fi
@@ -235,6 +253,7 @@ phase_code() {
 }
 
 phase_client() {
+  require_client_secret
   mkdir -p "$CLI_DIR"
   printf '{"client_id":"%s","client_secret":"%s"}\n' "$CLIENT_ID" "$CLIENT_SECRET" > "$CLIENT_FILE"
   chmod 600 "$CLIENT_FILE"
@@ -245,6 +264,7 @@ phase_client() {
 # account "antigravity") as base64 JSON, not in the JSON token file. Read it
 # when the file is absent or stale so a completed sign-in is still usable.
 phase_push() {
+  require_client_secret
   if [ ! -f "$TOKEN_FILE" ] || [ "$(token_valid_secs)" -le 0 ]; then
     import_from_keychain || true
   fi
@@ -308,6 +328,6 @@ case "$cmd" in
   url) phase_url ;;
   code) shift; phase_code "$@" ;;
   remove) shift; phase_remove "$@" ;;
-  all) phase_login; phase_client; phase_push; phase_verify ;;
+  all) require_client_secret; phase_login; phase_client; phase_push; phase_verify ;;
   *) die "usage: $0 [all|login|code <x>|client|push|verify|status|url|remove <id>]" ;;
 esac

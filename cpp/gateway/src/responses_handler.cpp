@@ -1007,6 +1007,7 @@ namespace {
     AttemptDisposition disposition = AttemptDisposition::retry;
     FailureClass failure_class = FailureClass::upstream;
     rt::Response response;
+    bool recordSharedCooldown = true;
   };
 
   rt::Task<Attempt> attemptCandidate(const OrchestratorOptions& options, rt::Request req, const CandidateDefinition& candidate_value,
@@ -1030,7 +1031,8 @@ namespace {
     const auto code = co_await responseErrorCode(*response);
     const auto disposition = attemptDisposition(response->status(), code, false);
     if (disposition != AttemptDisposition::delivered) {
-      co_return Attempt{disposition, failureClassForStatus(response->status(), code), std::move(*response)};
+      const bool principalDenied = candidate_value.provider == "claude_code" && response->status() == 403 && code == "claude_code_access_denied";
+      co_return Attempt{disposition, failureClassForStatus(response->status(), code), std::move(*response), !principalDenied};
     }
     auto gated = co_await gateStreamingHop(std::move(*response), req.signal());
     if (!gated.committed) {
@@ -1146,10 +1148,12 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, providerRoute(candidate_value->provider));
     }
     if (!fallback_reason) fallback_reason = "orchestrator:" + token;
-    const auto headers = final_response ? final_response->headers() : rt::Headers{};
-    std::optional<std::string> generation;
-    if (attempt.failure_class == FailureClass::auth) generation = co_await providerGeneration(*candidate_value);
-    co_await suppressCandidate(*candidate_value, attempt.failure_class, headers, rt::dateNow(), std::move(generation));
+    if (attempt.recordSharedCooldown) {
+      const auto headers = final_response ? final_response->headers() : rt::Headers{};
+      std::optional<std::string> generation;
+      if (attempt.failure_class == FailureClass::auth) generation = co_await providerGeneration(*candidate_value);
+      co_await suppressCandidate(*candidate_value, attempt.failure_class, headers, rt::dateNow(), std::move(generation));
+    }
     first_attempt = false;
   }
 

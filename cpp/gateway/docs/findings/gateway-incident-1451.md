@@ -1,4 +1,4 @@
-# Incident #1451: non-streaming HTTP 403 classification
+# Incidents #1451 and #1489: non-streaming HTTP 403 classification
 
 Investigation date: 2026-12-08. Checkout: `be0ac6d3c8bc81a4b1dae58885804c02d539390d`.
 Reported failing revision: `9e23045ebefa5140141d62f6f5118a1a4360012d`.
@@ -64,3 +64,27 @@ redacted upstream error classification or replay artifact for this group. Do
 not infer those fields from the incident UUID or fingerprint. Until that evidence
 exists, changing account selection, refreshing credentials or adding fallback
 would be speculative; this investigation does not claim endpoint recovery.
+
+## Follow-up: issue #1489
+
+Rechecked on 2026-12-08 at checkout
+`f0f1f60180ae78fd5364931188ba83d5704dbda4` for incident
+`provider-4b9abc04-cac0-45cc-8c9b-4237693dfa31`.
+Issue #1489 supplies the same fingerprint, failing revision, first/last observation
+timestamps and count of 13 as the #1451 finding above. Independently hashing the
+canonical JSON above reproduces its fingerprint; the historical TypeScript
+classification at the reported failing revision and the current native
+classification preserve the same fields and order.
+
+This is the same failure-class fingerprint, not evidence of a newly reproduced
+failure or a common provider cause. Both evidence-ref fields remain null, and
+#1489 adds no provider route, model or upstream error classification. Root cause
+and endpoint recovery therefore remain **unverified**. The owner follow-up above
+should use this incident ID and the September observation window to locate
+matching retained evidence, rather than mutate credentials or route around an
+unclassified 403. No runtime or policy change is justified by this report alone.
+
+Local validation independently recomputed the SHA-256 and UTC timestamps.
+Regression execution was blocked: unprivileged Linux namespace setup returned
+`Operation not permitted`, and the supported `sudo -n` namespace fallback was
+blocked by `no new privileges`. No unconfined regression run was substituted.

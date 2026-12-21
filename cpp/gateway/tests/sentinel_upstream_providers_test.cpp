@@ -50,6 +50,7 @@
 #include "uos/provider/metered.hpp"
 #include "uos/provider/openrouter.hpp"
 #include "uos/provider/surplus.hpp"
+#include "uos/responses_stream.hpp"
 #include "uos/sentinel/replay_capture.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/crypto.hpp"
@@ -321,7 +322,9 @@ TEST("recorded upstream refuses unavailable or non-reproducible replay evidence 
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({usable}, truncatedFlag(2)), REPLAY_ROUTES()), "trace is truncated");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 200, "application/json", "pending")}), REPLAY_ROUTES()), "attempt is pending");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", std::nullopt, std::nullopt, "pending")}), REPLAY_ROUTES()), "attempt is pending");
-  EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 200, "other", "eof", {"{}"})}), REPLAY_ROUTES()), "MIME");
+  const SentinelUpstreamTrace otherMime = replayTrace({replayAttempt("metered", 200, "other", "eof", {"{}"})});
+  EXPECT_THROWS_MESSAGE(createRecordedUpstreamReplay(otherMime, REPLAY_ROUTES()), RecordedUpstreamUnsupportedMime,
+                        "Sentinel recorded upstream attempt lacks an exact MIME category");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 101, "text/event-stream", "eof")}), REPLAY_ROUTES()), "informational");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 204, "application/json", "eof", {"{}"})}), REPLAY_ROUTES()), "bodyless");
   EXPECT_THROWS_MATCHING(createRecordedUpstreamReplay(replayTrace({replayAttempt("metered", 204, "application/json", "read_error")}), REPLAY_ROUTES()), "bodyless");
@@ -348,6 +351,68 @@ ASYNC_TEST("recorded upstream bodyless 204/205/304 replay as null body completed
     // The bodyless fixture records no chunks: nothing is pulled or stored.
     EXPECT_SNAPSHOT(replay.snapshot(), 1, 1, 0, 0, false);
   }
+}
+
+ASYNC_TEST("recorded upstream projects headerless SSE only for a streaming observation") {
+  const std::string fixtureDirectory = rt::path::join(rt::path::dirname(__FILE__), "fixtures/sentinel-replay-other");
+  const auto readFixture = [&](std::string_view filename) {
+    return rt::jsonParse(rt::decodeUtf8(rt::fs::readFileSync(rt::path::join(fixtureDirectory, filename))));
+  };
+  const json::value buffered = readFixture("expected-buffered.json");
+  const json::value streaming = readFixture("expected-stream.json");
+  const SentinelUpstreamTrace trace = parseSentinelUpstreamTrace(readFixture("upstream.json"));
+  const std::string traceBefore = rt::jsonStringify(json::value_from(trace));
+  ASSERT_EQ(trace.version, 2);
+  ASSERT_EQ(trace.attempts.size(), 1U);
+  const auto& attempt = trace.attempts.front();
+  EXPECT_EQ(attempt.provider, "chatgpt_codex");
+  EXPECT_EQ(attempt.content_type, std::optional<std::string>("other"));
+  ASSERT(attempt.headers && attempt.headers->empty());
+  EXPECT_EQ(attempt.terminal, "read_error");
+
+  int networkFetches = 0;
+  const rt::Fetch blockedFetch([&](rt::RequestInfo, rt::RequestInit) -> rt::Response {
+    ++networkFetches;
+    throw rt::TypeError("recorded upstream replay attempted a global fetch");
+  });
+  const rt::GlobalFetchOverride fetchOverride(blockedFetch);
+  const auto mode = [](const json::value& expected) {
+    return rt::getBool(expected, "stream").value() ? RecordedUpstreamReplayMode::streaming : RecordedUpstreamReplayMode::strict;
+  };
+  const json::object routes = REPLAY_ROUTES();
+  EXPECT_THROWS(createRecordedUpstreamReplay(trace, routes, mode(buffered)), RecordedUpstreamUnsupportedMime);
+  const auto replay = createRecordedUpstreamReplay(trace, routes, mode(streaming));
+  EXPECT_SNAPSHOT(replay.snapshot(), 0, 0, 0, 5, false);
+  auto pending = replay.fetch(route("chatgpt_codex"));
+  const rt::Response response = co_await std::move(pending);
+  EXPECT_EQ(response.status(), rt::getNumber(streaming, "status").value());
+  EXPECT_EQ(response.headers().get("content-type"), std::optional<std::string>("text/event-stream"));
+  const auto body = response.body();
+  ASSERT(body.has_value());
+  auto events = uos::responses_stream::readResponsesStream(*body);
+  constexpr std::array<std::string_view, 5> eventTypes{
+    "response.created", "response.in_progress", "response.output_item.added", "response.content_part.added", "response.output_text.delta",
+  };
+  ASSERT_EQ(attempt.chunks_base64.size(), eventTypes.size());
+  for (std::size_t index = 0; index < eventTypes.size(); ++index) {
+    const auto step = co_await events.next();
+    ASSERT(!step.done && step.value);
+    EXPECT_EQ(step.value->type, eventTypes[index]);
+    EXPECT_EQ(step.value->raw, rt::atob(attempt.chunks_base64[index]));
+    EXPECT(!step.value->terminal);
+  }
+  std::optional<std::string> failureKind;
+  try {
+    co_await events.next();
+  } catch (const uos::responses_stream::ResponsesStreamError& error) {
+    failureKind = error.kind;
+  }
+  EXPECT_EQ(failureKind, rt::getString(streaming, "failure_kind"));
+  replay.assertComplete();
+  EXPECT_SNAPSHOT(replay.snapshot(), 1, 1, 5, 5, false);
+  EXPECT_EQ(rt::jsonStringify(json::value_from(trace)), traceBefore);
+  EXPECT(rt::globalFetch() == blockedFetch);
+  EXPECT_EQ(networkFetches, 0);
 }
 
 

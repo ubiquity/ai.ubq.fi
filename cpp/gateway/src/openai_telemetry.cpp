@@ -618,6 +618,21 @@ namespace uos::openai_telemetry {
     const UsageContext telemetryContext = withResponseTelemetryContext(context, state);
     rt::Promise<rt::Response> running(run(telemetryContext));
     rt::Response response = co_await running.wait();
+    // An error normalizer may be the only source of final-response diagnostics.
+    // Retain those fields before replacing its response attachment, without
+    // replacing dispatch/accounting state or borrowing another provider's ID.
+    if (!response.ok()) {
+      const auto* returned = responseTelemetry.find(response);
+      if (returned && *returned && *returned != state) {
+        const auto& errorState = **returned;
+        if (!state->provider || state->provider == errorState.provider) {
+          if (!state->provider) state->provider = errorState.provider;
+          if (!state->providerRequestId) state->providerRequestId = errorState.providerRequestId;
+          if (!state->failureKind) state->failureKind = errorState.failureKind;
+          if (!state->errorCode) state->errorCode = errorState.errorCode;
+        }
+      }
+    }
     // Attempt-level terminal types can be abandoned during failover. Record a
     // precommit terminal time only after the handler has selected the final
     // response, and only when an upstream SSE event was actually observed.
