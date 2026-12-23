@@ -1,5 +1,9 @@
 # Gateway decisions
 
+## 2026-12-22 — DeepSeek waterfall shares pull-driven reasoning replay
+
+The `ubiquity/deepseek-flash` waterfall reuses the `ubiquity/orchestrator` committed-stream replay implementation instead of enqueuing every buffered precommit event and pumping its iterator eagerly. Contiguous translated reasoning deltas from the real Chat Completions translator coalesce under the same 8 KiB bound, metadata matching and sequence-number restamping, inheriting the response identity from `response.created` when DeepSeek or Lithos omits `response_id` on deltas. Replay is pull-driven, cancellation still returns the prepared iterator, and the precommit failover gate, provider order, event text, metadata, Responses wire schema and orchestrator behavior stay unchanged. This extends the shared replay rules recorded on 2026-12-16 beyond the orchestrator route.
+
 ## 2026-12-19 — Stable Claude conversation prefixes
 
 On the direct Claude Code path, Fable 5.2 and Opus 5.5 keep leading instructions in the top-level system prompt. Later developer and system reminders use [native system messages](https://platform.claude.com/docs/en/build-with-claude/mid-conversation-system-messages) after the complete user or tool-result turn and before the next assistant. This keeps their authority and avoids splitting tool-result batches. A reminder without a user turn to attach to and all earlier reminders retain their original top-level order. Explicit controls keep the longer TTL first and never move behind later user content. Other models and resellers retain their previous instruction placement.
