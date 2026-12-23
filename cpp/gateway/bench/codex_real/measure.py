@@ -22,6 +22,7 @@ HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "request_path"), str(HERE.parents[1] / "tests/production_smoke"), str(HERE)]
 from cases import synthetic_auth
 from burst import CONNECTIONS, TURN_BATCHES, percentile_ms, run_round, source_text
+from codex_catalog import check_revalidations, read_catalog
 from sessions import Codex, Scripted, check_auth, codex_version, native_codex
 from driver import connection, control, require
 from fixtures import ADMIN_TOKEN, API_TOKEN, PROVIDER_TOKEN, encode
@@ -79,18 +80,14 @@ def inventory(database):
 def fetch_catalog(port, version, expected_cache, *, lithos=False):
     with closing(connection(port)) as conn:
         conn.request("GET", "/v1/models?client_version=" + version, headers=Scripted(port, version, "").headers())
-        response = conn.getresponse()
-        data = response.read()
-        require(response.status == 200 and response.getheader("x-uos-cache") == expected_cache,
-                f"Expected {expected_cache} versioned catalog, received HTTP {response.status} with cache state "
-                f"{response.getheader('x-uos-cache')}")
+        data, identity = read_catalog(conn.getresponse(), expected_cache)
     rows = json.loads(data)["models"]
     require((len(rows) == 16 if not lithos else len(rows) > 16) and rows[0]["slug"] == MODEL,
             "Expected the exact-version models and any configured Lithos additions")
     if lithos:
         require(any(row["slug"] == live_growth.FLASH for row in rows[15:]), "Catalog omitted the public Flash model")
     original = rows[:15]
-    return {"models": len(rows), "bytes": len(data), "etag": response.getheader("etag"),
+    return {"models": len(rows), **identity,
             "model_messages_bytes": sum(len(encode(row["model_messages"])) for row in original),
             "model_messages_distinct": len({encode(row["model_messages"]) for row in original}),
             "base_instructions_bytes": sum(len(row["base_instructions"]) for row in original)}
@@ -108,9 +105,13 @@ def seed(args, state, command, environment, mock, auth):
         require(seeded["stored"] and seeded["catalog_seeded"] and seeded["account_count"] == 1, "Could not seed the synthetic Codex pool")
         stop(child)
     subprocess.run([args.seed_state, database], cwd=state, env=env, check=True, timeout=240)
+    fetches_before = len(mock.catalog_calls)
     with process(command, state, env, str(args.out / "seed-catalog.log")) as (child, log):
         port = wait_port(child, log, LISTEN)
-        exact = fetch_catalog(port, mock.version, "hit", lithos=mock.lithos)
+        exact = fetch_catalog(port, mock.version, "revalidated", lithos=mock.lithos)
+        revalidations = mock.catalog_calls[fetches_before:]
+        require(len(revalidations) == 1, "Seeded catalog must revalidate once upstream")
+        check_revalidations(revalidations, mock.version, mock.catalog.etag)
         with closing(connection(port)) as conn:
             conn.request("GET", "/v1/models", headers={"Authorization": "Bearer " + API_TOKEN})
             response = conn.getresponse()
@@ -236,7 +237,7 @@ def measure(args, state, command, environment, mock, catalog):
                     start = len(mock.calls)
                     mock.script = kind, start
                     if args.burst:
-                        timings, seconds = run_round(pool, port, mock.version, index, kind, source)
+                        timings, seconds = run_round(pool, port, mock.version, index, kind, source, catalog)
                         latencies.extend(timings)
                         traffic_seconds += seconds
                         count = start + CONNECTIONS * TURN_BATCHES
@@ -245,9 +246,12 @@ def measure(args, state, command, environment, mock, catalog):
                     elif kind == "auth":
                         check_auth(port, mock.version)
                     elif kind == "catalog":
-                        Scripted(port, mock.version, mock.tool_text).catalog()
+                        Scripted(port, mock.version, mock.tool_text).catalog(catalog)
                     elif kind != "idle":
-                        client.run(index, kind)
+                        if codex:
+                            codex.run(index, kind)
+                        else:
+                            client.run(index, kind, catalog)
                         count = TOOL_ROUNDS + 1 if kind == "tools" else 1
                         require(len(mock.calls) == start + count and not mock.failures,
                                 f"{kind} session had unexpected mock calls or validation failures")
@@ -366,11 +370,12 @@ def main():
         measured.mkdir()
         if not args.disable_replay:
             env["SENTINEL_REPLAY_KEY"] = REPLAY_KEY
-        baseline_fetches = list(mock.catalog_calls)
+        baseline_fetches = len(mock.catalog_calls)
         try:
             result = measure(args, state, command, {**sparse(measured), **env}, mock, catalog)
         finally:
-            (args.out / "upstream.json").write_text(json.dumps({"catalog_versions": mock.catalog_calls, "calls": mock.calls,
+            (args.out / "upstream.json").write_text(json.dumps({"catalog_versions": [call["version"] for call in mock.catalog_calls],
+                                                                "catalog_requests": mock.catalog_calls, "calls": mock.calls,
                                                                 "failures": mock.failures}, indent=2) + "\n")
             # Keep only failed client transcripts. Successful transcripts can
             # grow to hundreds of megabytes; they are synthetic either way.
@@ -378,9 +383,19 @@ def main():
                 for path in state.glob("session-*/*"):
                     if path.suffix in (".stderr", ".jsonl") and path.is_file():
                         (args.out / (path.parent.name + "-" + path.name)).write_bytes(path.read_bytes())
-        extra_fetches = mock.catalog_calls[len(baseline_fetches):]
-        require(not mock.failures and len(extra_fetches) <= int(result["elapsed_s"] / 300) + 1
-                and all(version == args.version for version in extra_fetches), "Unexpected mock dispatch outside measured reply script")
+        revalidations = mock.catalog_calls[baseline_fetches:]
+        require(not mock.failures, "Unexpected mock dispatch outside measured reply script")
+        check_revalidations(revalidations, args.version, mock.catalog.etag)
+        if args.burst:
+            require(args.sessions <= len(revalidations) <= args.sessions * CONNECTIONS,
+                    "Burst catalog revalidations did not match the request rounds")
+        elif args.live_growth:
+            count = live_growth.WARMUP + args.sessions if args.live_growth in ("all", "versioned") else 0
+            require(bool(revalidations) == bool(count) and len(revalidations) <= count,
+                    "Live growth catalog revalidations did not match the versioned traffic")
+        elif args.scripted:
+            count = 0 if args.traffic in ("idle", "auth") else args.sessions
+            require(len(revalidations) == count, "Expected one conditional catalog revalidation per scripted session")
         if not args.heaptrack:
             db = state / ".data/kv-bun.sqlite3"
             verify = state / "verify"

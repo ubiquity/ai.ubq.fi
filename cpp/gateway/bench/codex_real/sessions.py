@@ -6,6 +6,7 @@ from pathlib import Path
 import shutil
 import subprocess
 
+from codex_catalog import read_catalog
 from driver import connection, require
 from fixtures import API_TOKEN, encode
 from programmed import MODEL, TEXT, TOOL_FILE, TOOL_ROUNDS
@@ -113,12 +114,10 @@ class Scripted:
     def headers(self):
         return {"Authorization": "Bearer " + API_TOKEN, "User-Agent": f"codex_cli_rs/{self.version}", "originator": "codex_cli_rs"}
 
-    def catalog(self):
+    def catalog(self, expected):
         with closing(connection(self.port)) as conn:
             conn.request("GET", "/v1/models?client_version=" + self.version, headers=self.headers())
-            response = conn.getresponse()
-            body = response.read()
-            require(response.status == 200 and response.getheader("x-uos-cache") in ("hit", "stale"), "Exact-version catalog did not hit durable state")
+            body, _ = read_catalog(conn.getresponse(), "revalidated", expected=expected)
             rows = json.loads(body)["models"]
             require(len(rows) == 16 and rows[0]["slug"] == MODEL, "Exact-version catalog shape changed")
             return body
@@ -154,8 +153,8 @@ class Scripted:
             require(terminal["usage"]["total_tokens"] > 0, "Scripted client lost token usage")
         return "".join(text), output
 
-    def run(self, index, kind):
-        models = json.loads(self.catalog())["models"]
+    def run(self, index, kind, expected_catalog):
+        models = json.loads(self.catalog(expected_catalog))["models"]
         instructions = models[0]["model_messages"]["instructions_template"]
         items = list(self.previous) if kind == "resume" else []
         items.append({"type": "message", "role": "user",

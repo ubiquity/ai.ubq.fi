@@ -3,6 +3,7 @@
 from contextlib import closing
 import json
 
+from codex_catalog import read_catalog
 from driver import connection, require, validate_json
 from fixtures import API_TOKEN, STREAM_TEXT, encode
 from programmed import MODEL, payload
@@ -45,14 +46,12 @@ def batches(pool, port, version, count, traffic, catalog):
                     endpoint = "/v1/models?client_version=" + version if kind == "versioned" else "/v1/models"
                     conn.request("GET", endpoint, headers=headers)
                     response = conn.getresponse()
-                    body = response.read()
-                    require(response.status == 200, f"{kind} models request failed")
                     if kind == "versioned":
-                        require(response.getheader("x-uos-cache") in ("hit", "stale") and len(body) == catalog["bytes"]
-                                and response.getheader("etag") == catalog["etag"]
-                                and json.loads(body)["models"][0]["slug"] == MODEL, "Exact-version catalog changed")
+                        body, _ = read_catalog(response, "revalidated", expected=catalog, coalesced=True)
+                        require(json.loads(body)["models"][0]["slug"] == MODEL, "Exact-version catalog lost the fixture model")
                     else:
-                        require(json.loads(body)["object"] == "list", "Public models schema changed")
+                        body = response.read()
+                        require(response.status == 200 and json.loads(body)["object"] == "list", "Public models schema changed")
 
     def run(kind, start, size):
         list(pool.map(lane, ((kind, range(start + offset, start + size, CONNECTIONS)) for offset in range(CONNECTIONS))))

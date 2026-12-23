@@ -15,6 +15,8 @@ Use `--traffic catalog`, `--traffic completion` or `--traffic idle` with `--requ
 
 ## CI memory budget
 
+The measured catalog read revalidates the seeded row with an upstream 304 and checks the served body digest and ETag against the seed.
+
 Run this check on the Linux ARM64 runner with its sealed Release package. It fetches the catalog once and sends 100 completions. The process must stay within 68 MiB resident after trim and 32 MiB anonymous at the request checkpoints before trim. The command exits nonzero on a budget or fixture failure and retains the readings in `results.json`.
 
 ```sh

@@ -11,6 +11,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from cases import CATALOG_MODEL
+from codex_catalog import CatalogFixture
 from driver import require
 from fixtures import BUFFERED, PROVIDER_TOKEN, SSE_TERMINAL, SSE_TEXT, encode
 
@@ -126,8 +127,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         version = parse_qs(url.query).get("client_version", [None])[0]
         if url.path == "/codex/models" and version == self.server.version:
-            self.server.catalog_calls.append(version)
-            self.reply(200, self.server.catalog)
+            self.server.catalog.reply(self, version)
         elif url.path == "/lithos/models" and self.server.lithos and self.lithos_auth():
             self.reply(200, encode({"data": [{"id": LITHOS_MODEL}]}))
         else:
@@ -207,7 +207,7 @@ def upstream(auth, version, *, lithos=False):
         server.daemon_threads = True
         require(server.server_port not in (7999, 8000), "Mock received a reserved port")
         server.version = version
-        server.catalog = encode(catalog())
+        server.catalog = CatalogFixture(encode(catalog()))
         server.account = auth["tokens"]["account_id"]
         server.authorization = "Bearer " + auth["tokens"]["access_token"]
         server.tool_text = payload(TOOL_BYTES, 42)

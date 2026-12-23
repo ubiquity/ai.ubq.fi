@@ -20,8 +20,9 @@ sys.dont_write_bytecode = True
 HERE = Path(__file__).resolve().parent
 sys.path[:0] = [str(HERE.parent / "request_path"), str(HERE.parents[1] / "tests/production_smoke"), str(HERE)]
 from cases import synthetic_auth
+from codex_catalog import check_revalidations
 from driver import connection, control, require
-from fixture import BODY, HISTORY, ROWS, catalog, completion, populate, seed, upstream
+from fixture import BODY, HISTORY, ROWS, VERSION, catalog, completion, populate, seed, upstream
 from fixtures import ADMIN_TOKEN
 from run import LISTEN, check_terminals, command_for, identities_for, process, settled, sparse, stop, verify_namespace, wait_port
 
@@ -65,7 +66,7 @@ def traffic(args, client, pid, expected_catalog):
     samples.append({"after": "start", "iteration": 0, **memory(pid)})
     for index in range(1, args.requests + 1):
         if args.traffic in ("session", "catalog") and (not args.check or index == 1):
-            require(catalog(client, "hit") == expected_catalog, "Catalog body or ETag changed across requests")
+            catalog(client, "revalidated", expected=expected_catalog)
             if index in CHECKPOINTS:
                 pause_for_idle()
                 samples.append({"after": "catalog", "iteration": index, **memory(pid)})
@@ -163,14 +164,17 @@ def main():
             stop(child)
             check_terminals(log, ids)
         db = populate(state / ".data/kv-bun.sqlite3", args.rows)
-        before = mock.catalog_calls, mock.completions
+        before = len(mock.catalog_calls), mock.completions
         new_env = {**sparse(measure_env), **environment}
         if args.glibc_tunables:
             new_env["GLIBC_TUNABLES"] = args.glibc_tunables
         result = measure(args, state, command, new_env, key, expected_catalog)
-        require(mock.failures == 0 and mock.catalog_calls == before[0] and
+        revalidations = mock.catalog_calls[before[0]:]
+        count = (1 if args.check else args.requests) if args.traffic in ("session", "catalog") else 0
+        check_revalidations(revalidations, VERSION, mock.catalogs[VERSION].etag)
+        require(mock.failures == 0 and len(revalidations) == count and
                 mock.completions == before[1] + result["completions"], "Unexpected loopback upstream dispatch")
-    models, catalog_bytes, etag = expected_catalog
+    models, catalog_bytes, etag = (expected_catalog[key] for key in ("models", "bytes", "etag"))
     budgets = None
     if args.check:
         samples = result["samples_kib"]

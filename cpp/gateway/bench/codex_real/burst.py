@@ -7,6 +7,7 @@ import math
 import random
 import time
 
+from codex_catalog import read_catalog
 from driver import connection, require
 from fixtures import encode
 from programmed import MARKER, MODEL, TEXT, payload
@@ -17,7 +18,7 @@ TURN_BATCHES = 4
 SIZES = (1000, 4000, 15000, 56000, 110000, 195000, 280000, 470000)
 
 
-def run_round(pool, port, version, index, kind, source):
+def run_round(pool, port, version, index, kind, source, expected_catalog):
     # Vary both total wire size and individual JSON string size. An identical
     # large request on every connection lets glibc reuse the same size bins.
     rng = random.Random(index)
@@ -32,8 +33,8 @@ def run_round(pool, port, version, index, kind, source):
         latencies = []
         with closing(connection(port)) as conn:
             conn.request("GET", "/v1/models?client_version=" + version, headers=client.headers())
-            catalog = conn.getresponse()
-            require(catalog.status == 200 and json.loads(catalog.read())["models"][0]["slug"] == MODEL,
+            catalog, _ = read_catalog(conn.getresponse(), "revalidated", expected=expected_catalog, coalesced=True)
+            require(json.loads(catalog)["models"][0]["slug"] == MODEL,
                     "Burst client did not receive the exact-version catalog")
             for body in bodies:
                 started = time.perf_counter_ns()
