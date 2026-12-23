@@ -252,6 +252,56 @@ TEST("Surplus Claude images retain base64 media type and remote URL without fetc
   ])");
 }
 
+TEST("Surplus Claude preserves high-detail tool-result images without weakening direct input validation") {
+  const std::string pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP4z8DwHwAFAAH/VscvDQAAAABJRU5ErkJggg==";
+  const std::string imageUrl = "data:image/png;base64," + pngBase64;
+  const json::object tool{{"type", "function"}, {"name", "view_image"}, {"parameters", json::object{{"type", "object"}}}};
+  const json::object call{{"type", "function_call"}, {"name", "view_image"}, {"call_id", "call_1"},
+                          {"arguments", "{\"path\":\"/tmp/x.png\"}"}};
+  const json::object output{{"type", "function_call_output"}, {"call_id", "call_1"},
+                            {"output", json::array{json::object{{"type", "input_image"}, {"image_url", imageUrl}, {"detail", "high"}}}}};
+  json::object body = withBase(R"({})");
+  body["input"] = json::array{
+    json::object{{"role", "user"}, {"content", "Inspect the image."}},
+    call,
+    output,
+  };
+  body["tools"] = json::array{tool};
+  const auto result = buildSurplusClaudeRequest(body);
+  ASSERT(result);
+  const json::array& messages = member(result->body, "messages").as_array();
+  ASSERT_EQ(messages.size(), 3u);
+  const json::object& use = messages.at(1).at("content").as_array().at(0).as_object();
+  EXPECT_EQ(rt::getString(use, "type"), std::optional<std::string>("tool_use"));
+  EXPECT_EQ(rt::getString(use, "id"), std::optional<std::string>("call_1"));
+  EXPECT_EQ(rt::getString(use, "name"), std::optional<std::string>("view_image"));
+  EXPECT(rt::deepEqual(*rt::get(use, "input"), json::object{{"path", "/tmp/x.png"}}));
+  const json::object& resultBlock = messages.at(2).at("content").as_array().at(0).as_object();
+  EXPECT_EQ(rt::getString(resultBlock, "type"), std::optional<std::string>("tool_result"));
+  EXPECT_EQ(rt::getString(resultBlock, "tool_use_id"), std::optional<std::string>("call_1"));
+  const json::object& image = resultBlock.at("content").as_array().at(0).as_object();
+  EXPECT_EQ(rt::getString(image, "type"), std::optional<std::string>("image"));
+  EXPECT_EQ(rt::getString(image.at("source").as_object(), "data"), std::optional<std::string>(pngBase64));
+  EXPECT_EQ(rt::jsonStringify(result->body).find("\"detail\""), std::string::npos);
+
+  json::object direct = withBase(R"({})");
+  direct["input"] = json::array{json::object{{"role", "user"}, {"content", json::array{json::object{
+    {"type", "input_image"}, {"image_url", imageUrl}, {"detail", "high"}}}}}};
+  EXPECT(!buildSurplusClaudeRequest(direct));
+  const std::vector<json::value> invalidDetails{
+    json::value("low"), json::value("original"), json::value("unknown"), rt::makeNumber(1.0)};
+  for (const json::value& detail : invalidDetails) {
+    json::object invalidImage{{"type", "input_image"}, {"image_url", imageUrl}};
+    invalidImage["detail"] = detail;
+    json::object invalidOutput{{"type", "function_call_output"}, {"call_id", "call_1"},
+                               {"output", json::array{std::move(invalidImage)}}};
+    json::object invalid = withBase(R"({})");
+    invalid["tools"] = json::array{tool};
+    invalid["input"] = json::array{call, std::move(invalidOutput)};
+    EXPECT(!buildSurplusClaudeRequest(invalid));
+  }
+}
+
 TEST("Surplus Claude explicit block policies suppress automatic markers and preserve lifetime") {
   const auto result = buildSurplusClaudeRequest(withBase(R"({
     "input": [

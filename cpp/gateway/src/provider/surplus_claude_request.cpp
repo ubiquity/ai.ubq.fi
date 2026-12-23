@@ -109,7 +109,7 @@ namespace uos::provider::surplus_claude_request {
       return source;
     }
 
-    std::optional<JsonRecord> contentBlock(const json::value& value) {
+    std::optional<JsonRecord> contentBlock(const json::value& value, bool allowHighDetail = false) {
       if (!isRecord(&value)) return std::nullopt;
       const JsonRecord& item = value.get_object();
       const json::value* type = rt::get(item, "type");
@@ -119,9 +119,12 @@ namespace uos::provider::surplus_claude_request {
       }
       const json::value* imageUrl = rt::get(item, "image_url");
       if (equals(type, "input_image") && imageUrl && imageUrl->is_string() && !rt::get(item, "file_id")) {
-        // Native Messages has no equivalent for a caller-selected OpenAI image detail.
+        // Native Messages has no caller-selected detail control. Direct input
+        // accepts only auto/absent. A completed tool result already carries the
+        // full image, so detail=high can drop that metadata without losing it.
         const json::value* detail = rt::get(item, "detail");
-        if (detail && !detail->is_null() && !equals(detail, "auto")) return std::nullopt;
+        const bool accepted = !detail || detail->is_null() || equals(detail, "auto") || (allowHighDetail && equals(detail, "high"));
+        if (!accepted) return std::nullopt;
         std::optional<JsonRecord> source = imageSource(imageUrl->get_string());
         if (!source) return std::nullopt;
         JsonRecord block;
@@ -132,12 +135,12 @@ namespace uos::provider::surplus_claude_request {
       return std::nullopt;
     }
 
-    std::optional<std::vector<JsonRecord>> contentBlocks(const json::value* value) {
+    std::optional<std::vector<JsonRecord>> contentBlocks(const json::value* value, bool allowHighDetail = false) {
       if (value && value->is_string()) return std::vector<JsonRecord>{textBlock(value->get_string())};
       if (!value || !value->is_array()) return std::nullopt;
       std::vector<JsonRecord> blocks;
       for (const json::value& original : value->get_array()) {
-        std::optional<JsonRecord> block = contentBlock(original);
+        std::optional<JsonRecord> block = contentBlock(original, allowHighDetail);
         if (!block) return std::nullopt;
         blocks.push_back(std::move(*block));
       }
@@ -263,7 +266,7 @@ namespace uos::provider::surplus_claude_request {
       if (output && output->is_string()) {
         content = *output;
       } else {
-        std::optional<std::vector<JsonRecord>> blocks = contentBlocks(output);
+        std::optional<std::vector<JsonRecord>> blocks = contentBlocks(output, true);
         if (!blocks) return std::nullopt;
         json::array array;
         for (JsonRecord& block : *blocks) array.push_back(json::value(std::move(block)));

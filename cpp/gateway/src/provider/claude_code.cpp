@@ -144,6 +144,57 @@ namespace uos::provider::claude_code {
         }
         return true;
       };
+      const auto validHistoricalImage = [&](const json::object& record) {
+        if (!onlyFields(record, {"type", "image_url", "detail", "prompt_cache_breakpoint", "cache_control"})) return false;
+        const json::value* imageUrl = rt::get(record, "image_url");
+        if (imageUrl == nullptr || !imageUrl->is_string() || imageUrl->get_string().empty()) return false;
+        const json::value* detail = rt::get(record, "detail");
+        return detail == nullptr || detail->is_null() || (detail->is_string() && (detail->get_string() == "auto" || detail->get_string() == "high"));
+      };
+      struct HistoricalFunctionOutput {
+        std::optional<json::value> visible;
+        std::vector<json::value> ordered;
+        bool hasImages = false;
+      };
+      const auto historicalFunctionOutput = [&](const json::value* value) -> std::optional<HistoricalFunctionOutput> {
+        if (value == nullptr) return std::nullopt;
+        if (value->is_string()) return HistoricalFunctionOutput{.visible = *value};
+        if (!value->is_array() || value->get_array().empty()) return std::nullopt;
+        json::array visibleParts;
+        std::vector<json::value> ordered;
+        bool hasImages = false;
+        for (const json::value& part : value->get_array()) {
+          if (!rt::isRecord(part)) return std::nullopt;
+          const json::object& record = part.get_object();
+          const auto typeText = rt::getString(record, "type");
+          if (typeText == "input_text") {
+            if (!onlyFields(record, {"type", "text"})) return std::nullopt;
+            const json::value* text = rt::get(record, "text");
+            if (text == nullptr || !text->is_string()) return std::nullopt;
+            json::object block{{"type", "input_text"}, {"text", *text}};
+            visibleParts.emplace_back(block);
+            ordered.emplace_back(std::move(block));
+            continue;
+          }
+          if (typeText == "input_image" && validHistoricalImage(record)) {
+            json::object image{{"type", "input_image"}, {"image_url", *rt::get(record, "image_url")}};
+            for (const std::string_view key : {"prompt_cache_breakpoint", "cache_control"})
+              if (const json::value* property = rt::get(record, key)) image[std::string(key)] = *property;
+            ordered.emplace_back(std::move(image));
+            hasImages = true;
+            continue;
+          }
+          return std::nullopt;
+        }
+        HistoricalFunctionOutput output;
+        if (hasImages) {
+          output.ordered = std::move(ordered);
+          output.hasImages = true;
+        } else {
+          output.visible = json::value(std::move(visibleParts));
+        }
+        return output;
+      };
 
       const auto textBlock = [](std::string_view text) {
         return json::object{{"type", "input_text"}, {"text", std::string(text)}};
@@ -265,19 +316,21 @@ namespace uos::provider::claude_code {
           if (outputIndex >= lastUserTurn || rt::getString(output, "type") != "function_call_output" ||
               !completedStatus(rt::get(output, "status"))) invalid();
           const auto* raw = rt::get(output, "output");
-          if (!validOutputPayload(raw)) invalid();
+          const std::optional<HistoricalFunctionOutput> projectedOutput = historicalFunctionOutput(raw);
+          if (!projectedOutput) invalid();
           json::object visibleCall{{"name", call.at("name")}, {"namespace", call.at("namespace")},
                                    {"call_id", callId}, {"arguments", call.at("arguments")}};
           json::object visibleResult{{"call_id", callId}};
-          if (raw->is_string()) visibleResult["output"] = *raw;
-          else {
-            json::array parts;
-            for (const auto& part : raw->as_array())
-              parts.emplace_back(json::object{{"type", "input_text"}, {"text", part.as_object().at("text")}});
-            visibleResult["output"] = std::move(parts);
-          }
           input[callIndex] = message("assistant", json::array{textBlock("[historical unavailable tool call; display only]\n" + rt::jsonStringify(visibleCall))});
-          input[outputIndex] = message("user", json::array{textBlock("[historical unavailable tool result; display only]\n" + rt::jsonStringify(visibleResult))});
+          json::array resultBlocks;
+          if (projectedOutput->hasImages) {
+            resultBlocks.push_back(textBlock("[historical unavailable tool result; display only]\n" + rt::jsonStringify(visibleResult)));
+            for (const json::value& part : projectedOutput->ordered) resultBlocks.push_back(part);
+          } else {
+            visibleResult["output"] = *projectedOutput->visible;
+            resultBlocks.push_back(textBlock("[historical unavailable tool result; display only]\n" + rt::jsonStringify(visibleResult)));
+          }
+          input[outputIndex] = message("user", std::move(resultBlocks));
           continue;
         }
         if (!onlyFields(output, {"type", "call_id", "output", "id", "status", "name", "namespace"})) invalid();

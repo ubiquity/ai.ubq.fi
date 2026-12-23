@@ -1,5 +1,11 @@
 # Gateway decisions
 
+## 2026-12-23 — Direct Claude preserves full-detail image tool results
+
+The direct Claude Code Messages lane accepts `input_image` blocks with `detail: "high"` inside completed `function_call` results and maps them to native image blocks without retaining the unsupported OpenAI detail field or changing the image source bytes or URL. Direct caller image content remains strict and accepts only absent, null, or `auto` detail selection; `low`, `original`, unknown, and non-string detail values still fail closed before transport.
+
+When a withdrawn historical function call is preserved as display-only context, validated `input_text` and full-detail `input_image` result parts remain in their original order after the labeled JSON header. Historical outputs containing only text retain the previous single labeled JSON envelope. This preserves `view_image` results across retries and tool withdrawal without leaking SDK metadata or inventing native tool calls.
+
 ## 2026-12-22 — Catalog-derived orchestrator pool and dynamic family resolution
 
 The synthetic `ubiquity/orchestrator` route now derives its pool solely from the enabled Codex and Claude Code subscription catalogs instead of a static candidate table. A strict parser accepts only stable numeric family IDs with lower-alpha family names (`claude-<family>-<numeric components>` and `gpt-<numeric components>-<family>`), rejects preview, beta, effort suffixes and eight-digit date-like components, preserves every numeric component for ranking keys, and maps dash-separated Artificial Analysis slugs to the gateway hyphen (Claude) or dotted (Codex) version form. For each discovered family the newest catalog version whose raw provider record proves a finite 1,000,000-token context window competes; an eligible conversation pin may select an older member of the same catalog family. Google/Gemini, hidden Codex rows, tagged models and sub-million models never enter. No static fallback exists: a cold or failed catalog leaves the pool empty rather than inventing a model.
