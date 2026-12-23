@@ -85,7 +85,7 @@ namespace uos::auth::passport {
       try {
         const rt::URL url(req.url());
         const std::string host = rt::toLowerCase(url.hostname());
-        if (host == "ai.ubq.fi" && (url.protocol() == "https:" || (url.protocol() == "http:" && req.headers().get("x-forwarded-proto") == "https"))) {
+        if (url.host() == "ai.ubq.fi" && (url.protocol() == "https:" || (url.protocol() == "http:" && req.headers().get("x-forwarded-proto") == "https"))) {
           return productionBinding();
         }
         if (url.protocol() != "http:" || url.port() != "7999" || !isLocalPassportHost(host)) return std::nullopt;
@@ -530,7 +530,10 @@ namespace uos::auth::passport {
 
   rt::Task<std::optional<PassportResult>> authenticatePassportSession(rt::Request req) {
     const std::optional<PassportBinding> binding = passportBinding(req);
-    if (!binding) co_return std::nullopt;
+    if (!binding) {
+      if (!cookie(req, productionBinding().session_cookie)) co_return std::nullopt;
+      co_return PassportResult(PassportResultNotOk{.response = errorResponse(PassportError())});
+    }
     const std::optional<std::string> token = cookie(req, binding->session_cookie);
     if (!token) co_return std::nullopt;
     std::optional<PassportResultOk> accepted;
@@ -582,7 +585,9 @@ namespace uos::auth::passport {
     }
     if (accepted) co_return PassportResult(std::move(*accepted));
     rt::Response response = errorResponse(failure);
-    if (response.status() == 401) response.headers().append("Set-Cookie", clearSessionCookie(*binding));
+    if (response.status() == 401 && (!binding->persistent_sessions || passport_sessions::isPersistentPassportSession(*token))) {
+      response.headers().append("Set-Cookie", clearSessionCookie(*binding));
+    }
     co_return PassportResult(PassportResultNotOk{.response = response});
   }
 

@@ -96,7 +96,7 @@ The admin "Fetch model metadata from upstream now" action now also force-refresh
 
 The owner-local C++ Mac service may serve the admin console on `http://m1.local:7999` and other HTTP loopback/LAN hosts. Those requests use the Cloudflare Passport development client `ai-lan` with audience `ai-lan`, the exact request origin, and `/auth/callback`. The service stores the short-lived Passport JWT directly in a port-scoped, host-only `uos_ai_passport_7999_session` cookie without `Secure`; state and verifier cookies use the same scope. It does not create a persistent app session for this binding.
 
-Production remains fixed to client `ai`, audience `ai`, origin `https://ai.ubq.fi`, callback `https://ai.ubq.fi/auth/callback`, `__Host-` cookies with `Secure`, and persistent app sessions. The LAN binding is available only on HTTP port 7999 for `m1.local`, `localhost`, or a loopback address. It adds no production client, issuer, wildcard, environment variable, or Passport store.
+Production remains fixed to client `ai`, audience `ai`, origin `https://ai.ubq.fi`, callback `https://ai.ubq.fi/auth/callback`, `__Host-` cookies with `Secure`, and persistent app sessions. The LAN binding is available only on HTTP port 7999 for `m1.local`, `localhost`, or a loopback address. It adds no production client, issuer, wildcard, environment variable, or Passport store. Requests carrying the production session cookie on an unsupported origin fail with 401. A rejected production JWT leaves cookies untouched, while a rejected persistent session clears its production cookie and a rejected LAN JWT clears its LAN cookie.
 
 ## 2026-12-11 — Orchestrator availability classification stays provider-authoritative
 
