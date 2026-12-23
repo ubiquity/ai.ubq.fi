@@ -5,7 +5,9 @@
 #include "uos/paid_fallback/routing.hpp"
 #include "uos/paid_fallback/removed_provider.hpp"
 #include "uos/codex/index.hpp"
+#include "uos/http.hpp"
 #include "uos/request_policy.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/upstream_wire.hpp"
 #include "uos/utils.hpp"
 #include "uos/rt/number.hpp"
@@ -69,6 +71,16 @@ namespace {
   bool isDispatchError(const rt::Reason& error) { try { std::rethrow_exception(error); } catch (const api_key_policy::ApiKeyQuotaDispatchError&) { return true; } catch (...) { return false; } }
 }
 bool isEligibleResponsesAttemptStatus(const rt::Response& response) { return response.status() >= 500; }
+std::optional<rt::Response> orchestratorRequestRejection(const rs::ResponsesStreamEvent& event, const rt::Headers& headers) {
+  const auto* error = rs::responsesFailurePayload(event);
+  if (!error) return std::nullopt;
+  const auto code = synthetic::orchestrator::requestFailureCode(*error);
+  if (!code) return std::nullopt;
+  rt::Headers result;
+  if (const auto provider = headers.get("x-uos-upstream")) result.set("x-uos-upstream", *provider);
+  return http::openaiError(400, std::string(rt::getString(*error, "message").value_or("The candidate rejected the request.")),
+                           std::string(*code), {.param = utils::getString(rt::get(*error, "param")), .headers = std::move(result)});
+}
 std::optional<rs::ResponsesStreamFailureKind> failureKindForResponsesAttemptTrigger(const ResponsesAttemptTrigger& trigger) {
   if (trigger == "http_4xx") return "upstream_http_4xx";
   if (trigger == "http_5xx") return "upstream_http_5xx";
@@ -114,6 +126,12 @@ rt::Task<ResponsesAttemptResult> prepareResponsesAttempt(rt::Response response, 
     co_await rt::microtask();
     auto& prepared = *preparedStream;
     auto iterator = prepared.iterator;
+    if (options.orchestratorCandidate && prepared.terminal && !prepared.semantic) {
+      if (auto rejection = orchestratorRequestRejection(*prepared.terminal, response.headers())) {
+        co_await closeIterator(iterator);
+        co_return fail("candidate_request_rejected", std::move(*rejection), *prepared.terminal);
+      }
+    }
     if (prepared.terminal && prepared.terminal->type == "response.completed" && !prepared.semantic) {
       auto closeTask = closeIterator(iterator); co_await std::move(closeTask); co_return fail("empty_upstream_completion", response, *prepared.terminal);
     }
@@ -182,6 +200,7 @@ tel::ResponseStreamTerminalType responseFailureTerminalType(const ResponsesAttem
 rt::Task<PrimaryResponsesResult> fetchAndPreparePrimaryResponses(json::object body, PrimaryResponsesOptions options) {
   auto deadline = options.attemptDeadline;
   const auto codexPreflight = options.clientWantsStream ? std::make_shared<paid_fallback::routing::CodexStreamPreflight>() : nullptr;
+  if (codexPreflight) codexPreflight->waitForSemanticOutput = options.orchestratorCandidate;
   std::optional<tel::RoutedResponsesUpstream> routed;
   rt::Reason error;
   try {
@@ -221,7 +240,9 @@ rt::Task<PrimaryResponsesResult> fetchAndPreparePrimaryResponses(json::object bo
     auto warnings = options.warnings; const auto extra = request_policy::responseWarnings(routed->response); warnings.insert(warnings.end(), extra.begin(), extra.end());
     PrepareResponsesAttemptOptions prepareOptions;
     prepareOptions.usageContext = options.usageContext; prepareOptions.rejectPresemanticFailureTerminal = options.rejectPresemanticFailureTerminal;
-    prepareOptions.releaseOnProgress = options.releaseOnProgress.value_or(false) && tel::supportsReasoningProgressRelease(routed->provider);
+    prepareOptions.orchestratorCandidate = options.orchestratorCandidate;
+    prepareOptions.releaseOnProgress = !options.orchestratorCandidate && options.releaseOnProgress.value_or(false) &&
+                                       tel::supportsReasoningProgressRelease(routed->provider);
     if (routed->provider == "chatgpt_codex" && codexPreflight) {
       prepareOptions.codexStreamPreflight = codexPreflight;
       if (codexPreflight->prepared) prepareOptions.rejectPresemanticFailureTerminal = false;

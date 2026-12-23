@@ -3,7 +3,11 @@
 #include "uos/responses_request.hpp"
 namespace uos::responses_handler {
   void recordRemovedProviderCircuitTransition(const openai_telemetry::UsageContext* usageContext, const std::string& transition);
-  struct ResponsesTailOptions { std::optional<std::vector<std::string>> allowedPaidProviders{}; std::optional<std::string> deepSeekWaterfallPaidHop{}; };
+  struct ResponsesTailOptions {
+    std::optional<std::vector<std::string>> allowedPaidProviders{};
+    std::optional<std::string> deepSeekWaterfallPaidHop{};
+    std::function<void()> onOrchestratorSemanticOutput{};
+  };
   rt::Task<rt::Response> runOrdinaryResponsesTail(rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody,
     const openai_telemetry::UsageContext* usageContext = nullptr);
   rt::Task<rt::Response> runOrdinaryResponsesTail(rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody,

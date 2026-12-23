@@ -2603,6 +2603,29 @@ ASYNC_TEST("orchestrator handler: dynamic candidates keep an eligible old pin an
   EXPECT_EQ(secondTelemetry->orchestratorDecision->servedModel, std::optional<std::string>("gpt-6.10-astra"));
   co_await second.text();
 
+  co_await rewriteCodexSnapshot(fixture, [](json::array& models) {
+    auto& old = models.front().as_object();
+    old["context_window"] = 500;
+    old["max_context_window"] = 500;
+  });
+  std::string longInput;
+  for (int i = 0; i < 600; ++i) longInput += " hello";
+  const json::object body{{"model", orchestrator::MODEL_ID}, {"input", std::move(longInput)}, {"stream", true},
+                          {"prompt_cache_key", "orchestrator-family-pin"}};
+  const rt::Request largeRequest("https://ai.ubq.fi/v1/responses",
+    {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  auto largeContext = paid_context("orchestrator-family-pin-long");
+  const auto large = co_await uos::responses_handler::handleResponses(largeRequest, &largeContext);
+  ASSERT_EQ(large.status(), 200);
+  EXPECT_EQ(large.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
+  const auto largeTelemetry = uos::openai_telemetry::getResponseTelemetry(large);
+  ASSERT(largeTelemetry && largeTelemetry->orchestratorDecision);
+  EXPECT_EQ(largeTelemetry->orchestratorDecision->candidates[0].model, std::string("gpt-6.10-astra"));
+  EXPECT_EQ(largeTelemetry->orchestratorDecision->candidates[0].outcome, std::string("skipped"));
+  EXPECT_EQ(largeTelemetry->orchestratorDecision->candidates[0].reason, std::string("context_window"));
+  EXPECT_EQ(orchestrator::conversationPin("orchestrator-family-pin", rt::dateNow()), std::optional<std::string>("gpt-6.10-astra"));
+  co_await large.text();
+
   auto freshContext = paid_context("orchestrator-family-pin-fresh");
   auto fresh = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin-fresh", "high"), &freshContext);
   EXPECT_EQ(fresh.status(), 200);
@@ -2775,7 +2798,7 @@ ASYNC_TEST("orchestrator handler: dynamic AA ranking paginates, persists and rel
   co_await rt::sleep(1);
 }
 
-ASYNC_TEST("orchestrator handler: dynamic capacity requires a verified million-token window") {
+ASYNC_TEST("orchestrator handler: newest stable candidate with an unknown limit is tried") {
   Fixture fixture;
   co_await fixture.seed({"gpt-6.7-astra", "gpt-6.8-astra", "gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.11-astra"});
   co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.7-astra", "gpt-6.8-astra", "gpt-6.9-astra", "gpt-6.10-astra", "gpt-6.11-astra"});
@@ -2805,13 +2828,13 @@ ASYNC_TEST("orchestrator handler: dynamic capacity requires a verified million-t
   auto context = paid_context("dynamic-capacity");
   auto response = co_await uos::responses_handler::handleResponses(request("dynamic-capacity", "medium"), &context);
   EXPECT_EQ(response.status(), 200);
-  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.8-astra"));
-  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.8-astra"}));
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.11-astra"}));
   EXPECT(upstream.paid.empty());
   co_await response.text();
 }
 
-ASYNC_TEST("orchestrator handler: a cold Codex catalog preserves the qualified static fallback") {
+ASYNC_TEST("orchestrator handler: a cold Codex catalog restores the legacy contract at the cap") {
   Fixture fixture;
   co_await fixture.seed({"gpt-6.3-astra"});
   co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
@@ -2833,11 +2856,11 @@ ASYNC_TEST("orchestrator handler: a cold Codex catalog preserves the qualified s
   EXPECT_EQ(orchestrator::catalogContract().context_window, 1'000'000.0);
   co_await orchestrator::restoreCatalogContract();
   const auto contract = orchestrator::catalogContract();
-  EXPECT_EQ(contract.context_window, 1'050'000.0);
+  EXPECT_EQ(contract.context_window, 1'000'000.0);
   EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"high", "max"}));
   EXPECT_EQ(contract.default_reasoning_level, std::string("high"));
   const auto coldRecord = uos::catalog::models::buildOrchestratorCodexRecord();
-  EXPECT_EQ(rt::getNumber(coldRecord, "context_window"), std::optional<double>(1'050'000.0));
+  EXPECT_EQ(rt::getNumber(coldRecord, "context_window"), std::optional<double>(1'000'000.0));
 
   auto context = paid_context("cold-codex-fallback");
   auto response = co_await uos::responses_handler::handleResponses(request("cold-codex-fallback", "medium"), &context);
@@ -3105,7 +3128,7 @@ ASYNC_TEST("orchestrator handler: AA freshness refreshes new IDs after an hour a
   co_await rt::sleep(1);
 }
 
-ASYNC_TEST("orchestrator handler: pool-derived catalog contract uses minimum window and reasoning union") {
+ASYNC_TEST("orchestrator handler: pool-derived catalog contract caps the maximum window and unions reasoning tiers") {
   Fixture fixture;
   co_await fixture.seed({"gpt-6.10-astra", "gpt-6.10-sol", "gpt-6.10-luna"});
   co_await rewriteCodexSnapshot(fixture, [](json::array& models) {
@@ -3147,7 +3170,7 @@ ASYNC_TEST("orchestrator handler: pool-derived catalog contract uses minimum win
   EXPECT_EQ(rt::getNumber(*contract, "context_window"), std::optional<double>(1'000'000.0));
   const auto* savedLevels = rt::get(*contract, "reasoning_levels");
   ASSERT(savedLevels);
-  EXPECT(rt::deepEqual(*savedLevels, json::value(json::array{"medium", "high", "max"})));
+  EXPECT(rt::deepEqual(*savedLevels, json::value(json::array{"low", "medium", "high", "max"})));
   EXPECT_EQ(rt::getString(*contract, "default_reasoning_level"), std::optional<std::string_view>("medium"));
 
   orchestrator::resetRankingForTest();
@@ -3155,7 +3178,7 @@ ASYNC_TEST("orchestrator handler: pool-derived catalog contract uses minimum win
   co_await orchestrator::restoreCatalogContract();
   const auto restored = orchestrator::catalogContract();
   EXPECT_EQ(restored.context_window, 1'000'000.0);
-  EXPECT_EQ(restored.reasoning_levels, (std::vector<std::string>{"medium", "high", "max"}));
+  EXPECT_EQ(restored.reasoning_levels, (std::vector<std::string>{"low", "medium", "high", "max"}));
   EXPECT_EQ(restored.default_reasoning_level, std::string("medium"));
   const auto record = uos::catalog::models::buildOrchestratorCodexRecord();
   EXPECT_EQ(rt::getNumber(record, "context_window"), std::optional<double>(1'000'000.0));
@@ -3163,7 +3186,7 @@ ASYNC_TEST("orchestrator handler: pool-derived catalog contract uses minimum win
   co_await rt::sleep(1);
 }
 
-ASYNC_TEST("orchestrator handler: gpt-6-luna uses the generic one-million-token family rule") {
+ASYNC_TEST("orchestrator handler: a sub-million family is served and publishes its smaller window") {
   Fixture fixture;
   co_await fixture.seed({"gpt-6-luna"});
   FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
@@ -3192,11 +3215,17 @@ ASYNC_TEST("orchestrator handler: gpt-6-luna uses the generic one-million-token 
   orchestrator::resetPinsForTest();
   auto smallContext = paid_context("luna-small");
   auto small = co_await uos::responses_handler::handleResponses(request("luna-small", "medium"), &smallContext);
-  EXPECT_EQ(small.status(), 503);
-  EXPECT_EQ(upstream.models.size(), std::size_t{1});
+  EXPECT_EQ(small.status(), 200);
+  EXPECT_EQ(upstream.models.size(), std::size_t{2});
   const auto smallTelemetry = uos::openai_telemetry::getResponseTelemetry(small);
   ASSERT(smallTelemetry && smallTelemetry->orchestratorDecision);
-  EXPECT(smallTelemetry->orchestratorDecision->candidates.empty());
+  ASSERT_EQ(smallTelemetry->orchestratorDecision->candidates.size(), std::size_t{1});
+  EXPECT_EQ(smallTelemetry->orchestratorDecision->servedModel, std::optional<std::string>("gpt-6-luna"));
+  const auto row = uos::catalog::models::buildOrchestratorCodexRecord();
+  EXPECT_EQ(rt::getNumber(row, "context_window"), std::optional<double>(900'000));
+  EXPECT_EQ(rt::getNumber(row, "max_context_window"), std::optional<double>(900'000));
+  EXPECT_EQ(rt::getNumber(row, "auto_compact_token_limit"), std::optional<double>(810'000));
+  EXPECT_EQ(rt::getNumber(row, "effective_context_window_percent"), std::optional<double>(95));
   co_await small.text();
 }
 
@@ -3620,4 +3649,132 @@ ASYNC_TEST("step3 orchestrator: residual translation failures report a content-f
   EXPECT_EQ(telemetry->translationFailureReason, std::optional<std::string>("message:content_unsupported"));
   co_await response.text();
   co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: Codex context and unsupported-input rejections fall through before semantic output") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  const auto rejected = buildDelayedReasoningFrames(ASTRA, "resp_context_rejected", true);
+  std::string stream;
+  for (std::size_t i = 0; i + 1 < rejected.frames.size(); ++i) stream += rejected.frames[i];
+  stream += event("error", {{"code", "context_length_exceeded"}, {"message", "Context length exceeded."}, {"param", nullptr}});
+  bool unsupported = false;
+  FakeUpstream upstream([&](const std::string& model, const json::object&) {
+    if (model == SOL) return servedSse(model);
+    if (unsupported) return rt::Response::json(json::object{{"error", json::object{
+      {"code", "unsupported_input"}, {"message", "Unsupported input on this candidate."}}}}, rt::ResponseInit{.status = 400});
+    return rt::Response(stream, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  for (const bool chat : {false, true}) {
+    const std::string key = chat ? "codex-unsupported-input" : "codex-context-rejected";
+    auto context = paid_context(key);
+    const json::object body{{"model", orchestrator::MODEL_ID}, {"prompt_cache_key", key},
+                            {"messages", json::array{json::object{{"role", "user"}, {"content", "hello"}}}}};
+    const rt::Request chatRequest("https://ai.ubq.fi/v1/chat/completions",
+      {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+    auto task = chat ? uos::chat::envelope::handleChatCompletions(chatRequest, &context)
+                     : uos::responses_handler::handleResponses(request(key, "medium"), &context);
+    const auto response = co_await std::move(task);
+    ASSERT_EQ(response.status(), 200);
+    EXPECT((co_await response.text()).find("SOL_SERVED") != std::string::npos);
+    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+    ASSERT(telemetry && telemetry->orchestratorDecision);
+    EXPECT_EQ(telemetry->orchestratorDecision->candidates[0].reason, chat ? "translation" : "context_window");
+    EXPECT(!orchestrator::conversationPin(key, rt::dateNow()));
+    unsupported = true;
+  }
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA), std::string(SOL), std::string(ASTRA), std::string(SOL)}));
+  EXPECT((co_await orchestrator::loadCooldowns()).empty());
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("orchestrator handler: Claude Messages context and unsupported input fall through without cooldown") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  co_await seedOrchestratorRanking(fixture, {{"claude-opus-5-6", 60}, {"gpt-6-3-astra", 50}}, rt::dateNow());
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model, "CODEX_SERVED"); });
+  upstream.claude_models = {"claude-opus-5-6"};
+  std::size_t attempts = 0;
+  upstream.claude_handler = [&](const json::object&) {
+    const bool http = attempts++ == 0;
+    const json::object body{{"type", "error"}, {"error", json::object{{"type", "invalid_request_error"},
+      {"message", http ? "prompt is too long: 1100000 tokens > 1000000 maximum" : "Unsupported input for this model."}}}};
+    if (http) return rt::Response::json(body, rt::ResponseInit{.status = 400});
+    return rt::Response("event: error\ndata: " + rt::jsonStringify(body) + "\n\n",
+                        {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  for (const auto* reason : {"context_window", "translation"}) {
+    auto context = paid_context(reason);
+    const auto response = co_await uos::responses_handler::handleResponses(request(reason, "high"), &context);
+    ASSERT_EQ(response.status(), 200);
+    EXPECT((co_await response.text()).find("CODEX_SERVED") != std::string::npos);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+              std::optional<std::string>("claude-opus-5-6:" + std::string(reason) + "," + std::string(ASTRA) + ":served"));
+    EXPECT(!orchestrator::conversationPin(reason, rt::dateNow()));
+  }
+  EXPECT_EQ(attempts, std::size_t{2});
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA), std::string(ASTRA)}));
+  EXPECT((co_await orchestrator::loadCooldowns()).empty());
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("orchestrator handler: native Codex receives one compaction terminal after every candidate exceeds context") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  FakeUpstream upstream([](const std::string&, const json::object&) {
+    return rt::Response::json(json::object{{"error", json::object{{"code", "context_length_exceeded"}, {"message", "Too long"}}}},
+                              rt::ResponseInit{.status = 400});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const json::object body{{"model", orchestrator::MODEL_ID}, {"input", "hello"}, {"stream", true}};
+  const rt::Request request("https://ai.ubq.fi/v1/responses", {.method = "POST", .headers = rt::Headers{
+    {"content-type", "application/json"}, {"x-codex-turn-metadata", R"({"session_id":"s","thread_id":"t","turn_id":"u"})"}},
+    .body = rt::jsonStringify(body)});
+  auto context = paid_context("native-compaction");
+  std::size_t terminals = 0;
+  context.onTerminalUsage = [&](std::optional<uos::openai_telemetry::UsageTokens> usage, bool completed) {
+    EXPECT(!usage);
+    EXPECT(!completed);
+    ++terminals;
+  };
+  const auto response = co_await uos::responses_handler::handleResponses(request, &context);
+  ASSERT_EQ(response.status(), 200);
+  ASSERT(response.body());
+  auto iterator = uos::responses_stream::readResponsesStream(*response.body());
+  const auto created = co_await iterator.next();
+  const auto failed = co_await iterator.next();
+  ASSERT(created.value && failed.value);
+  EXPECT_EQ(created.value->type, "response.created");
+  EXPECT_EQ(failed.value->type, "response.failed");
+  const auto* error = uos::responses_stream::responsesFailurePayload(*failed.value);
+  ASSERT(error);
+  EXPECT_EQ(rt::getString(*error, "code"), orchestrator::CONTEXT_LENGTH_EXCEEDED);
+  EXPECT((co_await iterator.next()).done);
+  EXPECT_EQ(terminals, std::size_t{1});
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA), std::string(SOL)}));
+  EXPECT((co_await orchestrator::loadCooldowns()).empty());
+  EXPECT(!response.headers().get("x-uos-orchestrator-served"));
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("orchestrator handler: buffered Responses never retries a context failure after semantic output") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == SOL) return servedSse(model);
+    return rt::Response(event("response.created", {{"response", json::object{{"id", "resp_partial"}}}}) +
+      event("response.output_text.delta", {{"response_id", "resp_partial"}, {"item_id", "msg_0"},
+        {"output_index", 0}, {"content_index", 0}, {"delta", "VISIBLE"}}) +
+      event("error", {{"code", "context_length_exceeded"}, {"message", "Too long after visible output"}, {"param", nullptr}}),
+      {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  auto context = paid_context("buffered-context-committed");
+  const auto response = co_await uos::responses_handler::handleResponses(request("buffered-context-committed", "high", false), &context);
+  EXPECT_EQ(response.status(), 502);
+  EXPECT((co_await response.text()).find("context_length_exceeded") != std::string::npos);
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA)}));
+  EXPECT(upstream.paid.empty());
 }

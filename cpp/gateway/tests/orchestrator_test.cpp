@@ -167,7 +167,7 @@ TEST("orchestrator: score order precedes unscored release and id order") {
                                       "gpt-6.10-astra", "gpt-7.5-terra"}));
 }
 
-TEST("orchestrator: default contract is the 1M floor with normal Codex choices") {
+TEST("orchestrator: cold contract defaults to the 1M cap with normal Codex choices") {
   const auto contract = orchestrator::defaultCatalogContract();
   EXPECT_EQ(contract.context_window, 1'000'000);
   EXPECT_EQ(orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT, 95);
@@ -208,6 +208,10 @@ TEST("orchestrator: provider codes outrank generic HTTP status classes") {
   EXPECT(orchestrator::failureClassForStatus(429, "claude_code_cooling_down") == FailureClass::rate_limit);
   EXPECT(orchestrator::failureClassForStatus(404, "model_not_found") == FailureClass::upstream);
   EXPECT(orchestrator::failureClassForStatus(400, "claude_code_request_invalid") == FailureClass::translation);
+  EXPECT(orchestrator::failureClassForStatus(422, "unsupported_input") == FailureClass::translation);
+  EXPECT(orchestrator::failureClassForStatus(400, "context_length_exceeded") == FailureClass::context_window);
+  EXPECT(orchestrator::failureClassForStatus(429, "context_length_exceeded") == FailureClass::rate_limit);
+  EXPECT_EQ(orchestrator::cooldownDurationMs(FailureClass::context_window), 0.0);
   EXPECT(orchestrator::failureClassForStatus(400, "invalid_request_error") == FailureClass::client);
   EXPECT_EQ(orchestrator::failureClassName(FailureClass::model_not_found), std::string("model_not_found"));
   EXPECT_EQ(orchestrator::failureClassName(FailureClass::rate_limit), std::string("rate_limit"));

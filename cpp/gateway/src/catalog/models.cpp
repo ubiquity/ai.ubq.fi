@@ -262,7 +262,7 @@ json::object buildOrchestratorCodexRecord() {
     {"reasoning_effort_wire_map", json::object{{"ultra", "max"}}},
     {"context_window", contract.context_window},
     {"max_context_window", contract.context_window},
-    {"auto_compact_token_limit", recent_model_context::deriveAutoCompactTokenLimit(contract.context_window)},
+    {"auto_compact_token_limit", recent_model_context::resolvedAutoCompactTokenLimit(contract.context_window, std::nullopt)},
     {"effective_context_window_percent", synthetic::orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT},
   };
   shellDefaults(row, 0);

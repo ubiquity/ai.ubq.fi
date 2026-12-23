@@ -31,6 +31,7 @@ namespace uos::responses_attempts {
   struct ResponsesAttemptResultFailed { static constexpr std::string_view kind = "failed"; FailedResponsesAttempt attempt; };
   using ResponsesAttemptResult = std::variant<ResponsesAttemptResultReady, ResponsesAttemptResultFailed>;
   bool isEligibleResponsesAttemptStatus(const rt::Response& response);
+  std::optional<rt::Response> orchestratorRequestRejection(const responses_stream::ResponsesStreamEvent& event, const rt::Headers& headers);
   std::optional<responses_stream::ResponsesStreamFailureKind> failureKindForResponsesAttemptTrigger(const ResponsesAttemptTrigger& trigger);
   struct PrepareResponsesAttemptOptions {
     const openai_telemetry::UsageContext* usageContext = nullptr;
@@ -39,6 +40,7 @@ namespace uos::responses_attempts {
     std::optional<bool> rejectPresemanticFailureTerminal{};
     std::optional<bool> releaseOnProgress{};
     std::shared_ptr<paid_fallback::routing::CodexStreamPreflight> codexStreamPreflight{};
+    bool orchestratorCandidate = false;
   };
   rt::Task<ResponsesAttemptResult> prepareResponsesAttempt(rt::Response response, std::string provider,
     inference_deadline::StreamDeadline deadline, rt::AbortSignal requestSignal, std::vector<std::string> warnings);
@@ -65,6 +67,7 @@ namespace uos::responses_attempts {
     std::optional<bool> releaseOnProgress{};
     std::optional<std::vector<std::string>> allowedPaidProviders{};
     std::optional<std::string> deepSeekWaterfallPaidHop{};
+    bool orchestratorCandidate = false;
   };
   struct PrimaryResponsesReady { static constexpr std::string_view kind = "ready"; ResponsesRouteAttempt value; };
   struct PrimaryResponsesFailed { static constexpr std::string_view kind = "failed"; ResponsesRouteFailure value; };

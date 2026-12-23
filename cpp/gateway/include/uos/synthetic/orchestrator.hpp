@@ -36,7 +36,8 @@ namespace uos::synthetic::orchestrator {
     "Most intelligent currently available subscription-backed frontier model, with availability-aware waterfall fallback.";
   inline constexpr double CREATED = 1'796'860'800;
   inline constexpr double EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95;
-  inline constexpr double MINIMUM_VERIFIED_CONTEXT_WINDOW = 1'000'000;
+  inline constexpr double ADVERTISED_CONTEXT_WINDOW_CAP = 1'000'000;
+  inline constexpr std::string_view CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded";
   inline constexpr double RANKING_TTL_MS = 24 * 60 * 60'000;
   inline constexpr double RANKING_REFRESH_MIN_AGE_MS = 60 * 60'000;
   inline constexpr std::size_t MAX_RANKING_ROWS = 64;
@@ -56,7 +57,7 @@ namespace uos::synthetic::orchestrator {
   struct CandidateDefinition {
     std::string_view id;
     std::string_view provider;  // codex | claude_code
-    double context_window;
+    double context_window;  // Zero when the provider does not declare a limit.
     std::string_view max_reasoning_level;
     // Exact advertised tiers for a runtime-resolved candidate. Empty keeps the
     // historical low..max clamp for legacy callers.
@@ -275,7 +276,7 @@ namespace uos::synthetic::orchestrator {
     return result;
   }
 
-  enum class FailureClass { rate_limit, auth, model_not_found, upstream, translation, transport, stream, client };
+  enum class FailureClass { rate_limit, auth, model_not_found, upstream, context_window, translation, transport, stream, client };
 
   inline std::string failureClassName(FailureClass value) {
     switch (value) {
@@ -283,6 +284,7 @@ namespace uos::synthetic::orchestrator {
       case FailureClass::auth: return "auth";
       case FailureClass::model_not_found: return "model_not_found";
       case FailureClass::upstream: return "upstream";
+      case FailureClass::context_window: return "context_window";
       case FailureClass::translation: return "translation";
       case FailureClass::transport: return "transport";
       case FailureClass::stream: return "stream";
@@ -292,7 +294,32 @@ namespace uos::synthetic::orchestrator {
   }
 
   inline bool isTranslationErrorCode(std::string_view errorCode) {
-    return errorCode == "claude_code_request_invalid";
+    return errorCode == "claude_code_request_invalid" || errorCode == "unsupported_input" ||
+           errorCode == "unsupported_content" || errorCode == "unsupported_value" ||
+           errorCode == "unsupported_parameter" || errorCode == "unsupported_model_capability" ||
+           errorCode == "unsupported_reasoning_effort";
+  }
+
+  inline std::optional<std::string_view> requestFailureCode(const json::object& error) {
+    const auto code = rt::getString(error, "code").value_or("");
+    if (code == CONTEXT_LENGTH_EXCEEDED || isTranslationErrorCode(code)) return code;
+    const auto type = rt::getString(error, "type").value_or("");
+    if (type == CONTEXT_LENGTH_EXCEEDED || isTranslationErrorCode(type)) return type;
+    // Messages can carry only a generic invalid_request_error and a message.
+    // Keep arbitrary validation failures and availability errors distinct.
+    if (code != "invalid_request_error" && code != "upstream_error" && !code.empty() && type != "invalid_request_error")
+      return std::nullopt;
+    const auto message = rt::toLowerCase(rt::getString(error, "message").value_or(""));
+    if (message.starts_with("prompt is too long") || message.starts_with("input is too long") ||
+        message.starts_with("maximum context length") || message.starts_with("this model's maximum context length") ||
+        rt::includes(message, "exceeds the context window") ||
+        rt::includes(message, "exceeds the maximum context length") || rt::includes(message, "exceeds the context limit"))
+      return CONTEXT_LENGTH_EXCEEDED;
+    if (message.starts_with("unsupported input") || message.starts_with("unsupported content") ||
+        rt::includes(message, "not support image") || rt::includes(message, "not support this input") ||
+        rt::includes(message, "not supported by this model"))
+      return "unsupported_input";
+    return std::nullopt;
   }
 
   inline FailureClass failureClassForStatus(double status, std::string_view errorCode) {
@@ -309,7 +336,10 @@ namespace uos::synthetic::orchestrator {
     if (status == 404) return FailureClass::upstream;
     if (status == 402 || status == 429) return FailureClass::rate_limit;
     if (status == 408 || status >= 500) return FailureClass::upstream;
-    if (status == 400 && isTranslationErrorCode(errorCode)) return FailureClass::translation;
+    if (status == 400 || status == 413 || status == 422) {
+      if (errorCode == CONTEXT_LENGTH_EXCEEDED) return FailureClass::context_window;
+      if (isTranslationErrorCode(errorCode)) return FailureClass::translation;
+    }
     return FailureClass::client;
   }
 
@@ -444,9 +474,10 @@ namespace uos::synthetic::orchestrator {
   }
 
   struct CatalogContract {
-    double context_window = MINIMUM_VERIFIED_CONTEXT_WINDOW;
-    std::vector<std::string> reasoning_levels;
+    double context_window = ADVERTISED_CONTEXT_WINDOW_CAP;
+    std::vector<std::string> reasoning_levels{};
     std::string default_reasoning_level = std::string(DEFAULT_REASONING_LEVEL);
+    friend bool operator==(const CatalogContract&, const CatalogContract&) = default;
   };
 
   inline std::optional<CatalogContract>& catalogContractMemoStorage() {
@@ -461,7 +492,7 @@ namespace uos::synthetic::orchestrator {
   inline std::optional<CatalogContract> parseCatalogContract(const json::value& raw) {
     if (!raw.is_object()) return std::nullopt;
     const auto window = rt::getNumber(raw, "context_window");
-    if (!window || !rt::Number::isFinite(*window) || *window < MINIMUM_VERIFIED_CONTEXT_WINDOW) return std::nullopt;
+    if (!window || !rt::Number::isSafeInteger(*window) || *window <= 0) return std::nullopt;
     std::vector<std::string> levels;
     if (const auto* rawLevels = rt::getArray(raw, "reasoning_levels")) {
       for (const auto& row : *rawLevels) {
@@ -480,7 +511,7 @@ namespace uos::synthetic::orchestrator {
       if (std::find(levels.begin(), levels.end(), normalized) != levels.end()) defaultEffort = normalized;
     }
     CatalogContract result;
-    result.context_window = *window;
+    result.context_window = std::min(*window, ADVERTISED_CONTEXT_WINDOW_CAP);
     result.reasoning_levels = std::move(levels);
     result.default_reasoning_level = std::move(defaultEffort);
     return result;
@@ -507,7 +538,6 @@ namespace uos::synthetic::orchestrator {
 
   inline CatalogContract defaultCatalogContract() {
     CatalogContract result;
-    result.context_window = MINIMUM_VERIFIED_CONTEXT_WINDOW;
     for (const auto level : REASONING_LEVELS) result.reasoning_levels.emplace_back(level);
     return result;
   }

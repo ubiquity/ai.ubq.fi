@@ -13,6 +13,7 @@
 #include "uos/inference_deadline.hpp"
 #include "uos/openai.hpp"
 #include "uos/request_policy.hpp"
+#include "uos/synthetic/orchestrator.hpp"
 #include "uos/upstream_wire.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/fetch_transport.hpp"
@@ -144,7 +145,7 @@ namespace {
         tel::recordFirstUpstreamSseEvent(usage);
         tel::recordResponsesEventTelemetry(usage, event);
       },
-      .releaseOnProgress = true,
+      .releaseOnProgress = !preflight->waitForSemanticOutput,
     };
     auto preparing = fs::prepareResponsesStreamForCommit(iterator, prepareOptions);
     try { preflight->prepared = co_await std::move(preparing); }
@@ -157,6 +158,13 @@ namespace {
       co_return std::nullopt;
     }
     if (preflight->prepared->semantic || !preflight->prepared->terminal) co_return std::nullopt;
+    if (preflight->waitForSemanticOutput) {
+      const auto* failure = rs::responsesFailurePayload(*preflight->prepared->terminal);
+      if (failure && synthetic::orchestrator::requestFailureCode(*failure)) co_return std::nullopt;
+      // Ordinary Codex would already have released the stream at progress.
+      const auto& buffered = preflight->prepared->buffered;
+      if (std::any_of(buffered.begin(), buffered.end(), fs::responsesEventReportsProgress)) co_return std::nullopt;
+    }
     co_return classifyCodexStreamTerminal(*preflight->prepared->terminal, response.headers());
   }
 

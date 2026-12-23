@@ -16,10 +16,11 @@
 #include "uos/provider/venice_handlers.hpp"
 #include "uos/provider/metered_access.hpp"
 #include "uos/deepseek/context_admission_failure.hpp"
+#include "uos/deepseek/forwarded_payload_policy.hpp"
 #include "uos/deepseek/handlers.hpp"
 #include "uos/deepseek/waterfall_handler.hpp"
 #include "uos/deepseek/waterfall.hpp"
-#include "uos/synthetic/orchestrator.hpp"
+#include "uos/synthetic/orchestrator_catalog.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/codex/index.hpp"
 #include "uos/paid_fallback/removed_provider.hpp"
@@ -36,6 +37,7 @@
 #include "uos/rt/text_codec.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/env.hpp"
+#include "uos/rt/url.hpp"
 #include "uos/provider/claude_code_access.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
@@ -153,6 +155,12 @@ namespace {
   }
   rt::Task<std::optional<rt::Response>> settleCodexPrimaryFailure(State state, attempts::ResponsesRouteFailure failure) {
     const auto& routed = failure.routed; const auto& failed = failure.failed; const auto& lifecycle = failure.lifecycle;
+    if (failed.trigger == "candidate_request_rejected") {
+      if (routed.provider == "chatgpt_codex") {
+        try { co_await codex::index::releaseCodexResponseProbe(routed.response); } catch (...) {}
+      }
+      co_return releaseResponsesProbeAndReturn(state->probe, failed.response);
+    }
     state->primaryFailureResponse = failed.response; const auto type = attempts::responseFailureTerminalType(failed.trigger, failed.signal, state->downstreamSignal);
     recordCodexPrimaryFailureTelemetry(state, failed, type);
     if (failed.trigger == "empty_upstream_completion") {
@@ -184,7 +192,8 @@ namespace {
       .clientVersion = state->modelMetadata.snapshot ? rt::orUndefined(utils::getString(rt::get(*state->modelMetadata.snapshot, "client_version"))) : rt::Nullable<std::string>(),
       .requestSignal = state->requestInferenceSignal, .downstreamSignal = state->downstreamSignal, .warnings = state->warnings,
       .attemptDeadline = inference_deadline::createStreamSemanticDeadline(state->preHeaderDeadline.signal, rt::Math::ceil(budget)),
-      .releaseOnProgress = state->clientWantsStream, .allowedPaidProviders = options.allowedPaidProviders, .deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop};
+      .releaseOnProgress = state->clientWantsStream, .allowedPaidProviders = options.allowedPaidProviders, .deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop,
+      .orchestratorCandidate = static_cast<bool>(options.onOrchestratorSemanticOutput)};
     return result;
   }
   rt::Task<std::optional<rt::Response>> runCodexPrimaryAttempt(State state, ResponsesTailOptions options) {
@@ -438,7 +447,9 @@ namespace {
     state->codexBody = json::object{};
     state->removedProviderBody = json::object{};
     state->rawRecord = json::object{};
-    auto deliveryTask = deliverPreparedResponses(std::get<reqs::ResponsesStepOk<Delivery>>(std::move(delivery)).value);
+    auto deliver = std::get<reqs::ResponsesStepOk<Delivery>>(std::move(delivery)).value;
+    if (options.onOrchestratorSemanticOutput && deliver->ready.prepared.semantic) options.onOrchestratorSemanticOutput();
+    auto deliveryTask = deliverPreparedResponses(std::move(deliver));
     rt::Promise<rt::Response> deliveryPending(std::move(deliveryTask));
     co_return co_await deliveryPending.wait();
   }
@@ -644,16 +655,19 @@ namespace {
         if (!rt::hasOwn(stored, "rows")) stored["rows"] = json::array{};
         if (const auto* existing = rt::get(stored, "contract")) {
           const auto parsed = parseCatalogContract(*existing);
-          if (parsed && parsed->context_window == contract.context_window &&
-              parsed->reasoning_levels == contract.reasoning_levels &&
-              parsed->default_reasoning_level == contract.default_reasoning_level)
+          if (parsed == contract) {
+            if (rankingMemo) rankingMemo->contract = contract;
             co_return;
+          }
         }
         stored["contract"] = catalogContractJson(contract);
         auto operation = kv->atomic();
         operation->check(entry).set(RANKING_KV_KEY, rt::KvValue(json::object(stored)));
         const auto committed = co_await operation->commit();
-        if (committed.ok) co_return;
+        if (committed.ok) {
+          if (rankingMemo) rankingMemo->contract = contract;
+          co_return;
+        }
       }
     } catch (...) {
       // The catalog contract is advisory; losing a persisted update must not
@@ -716,7 +730,7 @@ rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds) {
   std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
   if (!rankingMemo) {
     rankingMemo = co_await readStoredRanking(kv);
-    if (rankingMemo->contract) rememberCatalogContract(*rankingMemo->contract);
+    if (rankingMemo->contract && !resolvedCatalogContract()) rememberCatalogContract(*rankingMemo->contract);
   }
   const double now_ms = rt::dateNow();
   const bool has_generated = rankingMemo->generated_at_ms > 0;
@@ -1068,6 +1082,9 @@ namespace {
       const auto text = co_await clone.text();
       const auto payload = rt::jsonParse(text);
       if (const auto* error = rt::getObject(payload, "error")) {
+        if (response.status() == 400 || response.status() == 413 || response.status() == 422) {
+          if (const auto code = requestFailureCode(*error)) co_return std::string(*code);
+        }
         if (const auto code = rt::getString(*error, "code")) co_return std::string(*code);
       }
     } catch (...) {
@@ -1078,6 +1095,7 @@ namespace {
   struct Gated {
     bool committed = false;
     rt::Response response;
+    std::optional<FailureClass> request_failure{};
   };
 
   rt::Task<Gated> gateStreamingHop(rt::Response response, rt::AbortSignal signal) {
@@ -1099,22 +1117,28 @@ namespace {
       co_return Gated{false, std::move(response)};
     }
     if (!prepared->semantic && prepared->terminal && (prepared->terminal->type == "response.failed" || prepared->terminal->type == "error")) {
+      auto rejection = responses_attempts::orchestratorRequestRejection(*prepared->terminal, response.headers());
       try { co_await iterator.return_(); } catch (...) {}
       co_await rt::microtask();
+      if (rejection) {
+        const auto code = co_await responseErrorCode(*rejection);
+        co_return Gated{false, std::move(*rejection), failureClassForStatus(400, code)};
+      }
       co_return Gated{false, std::move(response)};
     }
     co_return Gated{true, responses_replay::replayPreparedResponses(std::move(response), *prepared)};
   }
 
-  rt::Task<rt::Response> defaultDispatch(rt::Request req, const CandidateDefinition&, std::string model,
-                                         json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
+  rt::Task<rt::Response> defaultDispatch(rt::Request req, std::string model, json::object rawRecord,
+                                         const openai_telemetry::UsageContext* usageContext, bool& semantic) {
     rawRecord["model"] = model;
     openai_telemetry::UsageContext context;
     if (usageContext) context = *usageContext;
     // Even a direct handler call with no telemetry context must disable the
     // ordinary paid fallback; an unset context is otherwise admitted.
     context.paidFallbackEnabled = false;
-    co_return co_await responses_handler::runOrdinaryResponsesTail(req, rawRecord, rawRecord, &context);
+    const responses_handler::ResponsesTailOptions options{.onOrchestratorSemanticOutput = [&semantic] { semantic = true; }};
+    co_return co_await responses_handler::runOrdinaryResponsesTail(req, rawRecord, rawRecord, &context, options);
   }
 
   struct Attempt {
@@ -1126,31 +1150,38 @@ namespace {
 
   rt::Task<Attempt> attemptCandidate(const OrchestratorOptions& options, rt::Request req, const CandidateDefinition& candidate_value,
                                      json::object rawRecord, const openai_telemetry::UsageContext* usageContext) {
-    const auto dispatch = options.dispatch ? options.dispatch : OrchestratorDispatch(defaultDispatch);
     std::optional<rt::Response> response;
     rt::Reason error;
+    bool semantic = false;
+    const auto downstream = openai::downstreamSignalFor(req, usageContext);
     try {
-      auto task = dispatch(req, candidate_value, std::string(candidate_value.id), std::move(rawRecord), usageContext);
+      auto task = options.dispatch ? options.dispatch(req, candidate_value, std::string(candidate_value.id), std::move(rawRecord), usageContext)
+                                   : defaultDispatch(req, std::string(candidate_value.id), std::move(rawRecord), usageContext, semantic);
       response = co_await std::move(task);
     } catch (...) {
       error = std::current_exception();
     }
+    if (semantic && error) std::rethrow_exception(error);
     if (error) {
-      if (req.signal().aborted()) std::rethrow_exception(error);
+      if (downstream.aborted()) std::rethrow_exception(error);
       co_return Attempt{AttemptDisposition::retry, FailureClass::transport, unavailableResponse("The orchestrator candidate failed before responding.")};
     }
     if (deepseek::context_admission_failure::isLocalContextAdmissionFailure(*response)) {
-      co_return Attempt{AttemptDisposition::delivered, FailureClass::client, std::move(*response)};
+      upstream_wire::cancelResponseBody(*response);
+      co_return Attempt{AttemptDisposition::retry, FailureClass::context_window, std::move(*response), false};
     }
     const auto code = co_await responseErrorCode(*response);
-    const auto disposition = attemptDisposition(response->status(), code, false);
+    const auto disposition = attemptDisposition(response->status(), code, semantic);
     if (disposition != AttemptDisposition::delivered) {
       const bool principalDenied = candidate_value.provider == "claude_code" && response->status() == 403 && code == "claude_code_access_denied";
       co_return Attempt{disposition, failureClassForStatus(response->status(), code), std::move(*response), !principalDenied};
     }
-    auto gated = co_await gateStreamingHop(std::move(*response), req.signal());
+    auto gated = co_await gateStreamingHop(std::move(*response), downstream);
     if (!gated.committed) {
-      co_return Attempt{AttemptDisposition::retry, FailureClass::stream, unavailableResponse("The orchestrator candidate ended its stream before producing output.")};
+      if (gated.request_failure && !semantic)
+        co_return Attempt{AttemptDisposition::retry, *gated.request_failure, std::move(gated.response), false};
+      co_return Attempt{semantic ? AttemptDisposition::committed_failure : AttemptDisposition::retry, FailureClass::stream,
+                        unavailableResponse("The orchestrator candidate ended its stream unexpectedly.")};
     }
     co_return Attempt{AttemptDisposition::delivered, FailureClass::upstream, std::move(gated.response)};
   }
@@ -1194,6 +1225,7 @@ namespace {
     std::vector<const CandidateDefinition*> definitions;
     std::map<std::string, const CandidateDefinition*> byId;
     std::vector<std::string> rankingIds;
+    const CandidateDefinition* olderPin = nullptr;
   };
 
   std::vector<std::string> normalizedReasoningLevels(const std::vector<std::string>& levels) {
@@ -1218,25 +1250,6 @@ namespace {
   std::string highestCandidateEffort(const std::vector<std::string>& levels, std::string fallback) {
     if (!levels.empty()) return levels.back();
     return fallback;
-  }
-
-  std::optional<double> positiveContextWindow(const json::object& record) {
-    for (const auto* key : {"context_window", "max_context_window", "context_window_tokens", "max_context_window_tokens"}) {
-      if (const auto value = rt::getNumber(record, key); value && rt::Number::isFinite(*value) && *value > 0) return *value;
-    }
-    return std::nullopt;
-  }
-
-  std::optional<double> verifiedContextWindow(const json::object& record) {
-    const auto window = positiveContextWindow(record);
-    if (!window || *window < MINIMUM_VERIFIED_CONTEXT_WINDOW) return std::nullopt;
-    return window;
-  }
-
-  std::optional<double> verifiedClaudeContextWindow(const provider::claude_code_models::ClaudeCodeModel& model) {
-    if (!model.context_window_tokens || !rt::Number::isFinite(*model.context_window_tokens) ||
-        *model.context_window_tokens < MINIMUM_VERIFIED_CONTEXT_WINDOW) return std::nullopt;
-    return model.context_window_tokens;
   }
 
   const json::object* findCodexRuntimeRecord(const std::optional<models::codex_models::CodexModelsSnapshot>& snapshot, std::string_view id) {
@@ -1274,9 +1287,8 @@ namespace {
     RuntimeModelDetails details;
     if (provider == "codex") {
       const auto* record = findCodexRuntimeRecord(codex, id);
-      const auto window = record ? verifiedContextWindow(*record) : std::nullopt;
-      if (!window) return std::nullopt;
-      details.context_window = *window;
+      if (!record) return std::nullopt;
+      details.context_window = liveCodexContextWindow(*record);
       const auto reasoning = request_policy::getCodexModelReasoning(std::optional<json::object>(*record));
       details.reasoning_levels = normalizedReasoningLevels(reasoning.levels);
       details.max_effort = highestCandidateEffort(details.reasoning_levels, std::move(fallback_effort));
@@ -1284,9 +1296,8 @@ namespace {
     }
     if (provider == "claude_code") {
       const auto* model = findClaudeRuntimeModel(claude, id);
-      const auto window = model ? verifiedClaudeContextWindow(*model) : std::nullopt;
-      if (!window) return std::nullopt;
-      details.context_window = *window;
+      if (!model) return std::nullopt;
+      details.context_window = liveClaudeContextWindow(*model);
       details.reasoning_levels = normalizedReasoningLevels(provider::claude_code_models::claudeCodeReasoningLevels(*model));
       details.max_effort = highestCandidateEffort(details.reasoning_levels, std::move(fallback_effort));
       return details;
@@ -1324,7 +1335,6 @@ namespace {
       const std::optional<provider::selection::ProviderSelection>& selection,
       const std::optional<std::string>& pinned) {
     RuntimeCandidates result;
-    const auto catalogIds = co_await models::family_latest::loadEnabledProviderCatalogIds(selection);
     std::optional<models::codex_models::CodexModelsSnapshot> codex;
     if (provider::selection::isProviderEnabled("codex", selection)) {
       try { codex = co_await models::codex_models_fetch::loadFullCodexModelsSnapshot(); } catch (...) {}
@@ -1335,54 +1345,29 @@ namespace {
       try { claude = co_await provider::claude_code_models::fetchClaudeCodeModels(); } catch (...) {}
     }
 
-    // The pool is derived only from the live subscription provider catalogs:
-    // every visible strict stable family id that passes the million-token
-    // capacity rule competes, and each discovered family contributes only its
-    // newest verified stable version.
-    struct FamilyBest {
-      std::string provider;
-      std::string model;
-      std::vector<std::string> version;
-    };
-    std::map<std::string, FamilyBest> families;
-    std::unordered_map<std::string, std::vector<std::string>> eligibleByFamily;
-    const auto discover = [&](std::string_view provider, const std::vector<std::string>& ids) {
-      if (!provider::selection::isProviderEnabled(provider, selection)) return;
-      for (const auto& id : ids) {
-        const auto parsed = models::family_latest::parseStableFamilyId(id);
-        if (!parsed || parsed->provider != provider) continue;
-        if (!runtimeModelDetails(provider, id, codex, claude, "max")) continue;
-        eligibleByFamily[parsed->key].push_back(id);
-        auto found = families.find(parsed->key);
-        if (found == families.end()) {
-          families.emplace(parsed->key, FamilyBest{parsed->provider, id, parsed->version});
-        } else {
-          const int compared = models::family_latest::compareVersions(parsed->version, found->second.version);
-          if (compared > 0 || (compared == 0 && id < found->second.model)) {
-            found->second.model = id;
-            found->second.version = parsed->version;
-          }
-        }
-      }
-    };
-    discover("codex", catalogIds.codex);
-    discover("claude_code", catalogIds.claudeCode);
-
-    for (const auto& [familyKey, best] : families) {
-      std::string id = best.model;
-      const auto& eligible = eligibleByFamily[familyKey];
-      if (pinned) {
-        const auto pinnedParsed = models::family_latest::parseStableFamilyId(*pinned);
-        if (pinnedParsed && pinnedParsed->key == familyKey && pinnedParsed->provider == best.provider &&
-            std::find(eligible.begin(), eligible.end(), *pinned) != eligible.end())
-          id = *pinned;
-      }
-      const auto details = runtimeModelDetails(best.provider, id, codex, claude, "max");
-      if (!details) continue;
-      const double released_at = releasedAtSeconds(best.provider, id, codex, claude);
-      result.owned.push_back(std::make_unique<RuntimeCandidate>(id, best.provider, released_at, details->context_window,
+    // Every visible stable family contributes its newest catalog version.
+    // An older exact version can also be tried for an existing conversation.
+    const auto codex_ids = codex ? models::family_latest::snapshotModelIds(*codex) : std::vector<std::string>{};
+    std::vector<std::string> claude_ids;
+    if (claude) for (const auto& model : claude->models) claude_ids.push_back(model.id);
+    const auto add = [&](std::string_view provider, const std::string& id) -> const CandidateDefinition* {
+      const auto details = runtimeModelDetails(provider, id, codex, claude, "max");
+      if (!details) return nullptr;
+      const double released_at = releasedAtSeconds(provider, id, codex, claude);
+      result.owned.push_back(std::make_unique<RuntimeCandidate>(id, std::string(provider), released_at, details->context_window,
                                                                 details->max_effort, details->reasoning_levels));
-    }
+      return &result.owned.back()->definition;
+    };
+    const auto discover = [&](const std::vector<std::string>& ids, std::string_view provider) {
+      const auto newest = newestStableModelIds(ids, provider);
+      for (const auto& id : newest) add(provider, id);
+      if (pinned && models::family_latest::parseStableFamilyId(*pinned) &&
+          std::find(ids.begin(), ids.end(), *pinned) != ids.end() &&
+          std::find(newest.begin(), newest.end(), *pinned) == newest.end())
+        result.olderPin = add(provider, *pinned);
+    };
+    discover(codex_ids, "codex");
+    discover(claude_ids, "claude_code");
 
     for (const auto& item : result.owned) {
       result.definitions.push_back(&item->definition);
@@ -1395,12 +1380,42 @@ namespace {
       if (!canonical) return;
       result.rankingIds.push_back(*canonical);
     };
-    for (const auto& id : catalogIds.codex) addRankingId(id);
-    for (const auto& id : catalogIds.claudeCode) addRankingId(id);
+    for (const auto& id : codex_ids) addRankingId(id);
+    for (const auto& id : claude_ids) addRankingId(id);
     for (const auto* definition : result.definitions) if (definition) addRankingId(definition->id);
     std::sort(result.rankingIds.begin(), result.rankingIds.end());
     result.rankingIds.erase(std::unique(result.rankingIds.begin(), result.rankingIds.end()), result.rankingIds.end());
     co_return result;
+  }
+
+  bool hasEstimableInput(const json::value& input) {
+    if (input.is_string()) return true;
+    if (const auto* items = input.if_array()) return std::all_of(items->begin(), items->end(), hasEstimableInput);
+    if (!input.is_object()) return false;
+    const auto type = rt::getString(input, "type").value_or("message");
+    if (type == "input_text" || type == "output_text" || type == "refusal" || type == "function_call") return true;
+    const auto* content = type == "message" ? rt::get(input, "content") :
+                          type == "function_call_output" ? rt::get(input, "output") : nullptr;
+    return content && hasEstimableInput(*content);
+  }
+
+  std::optional<double> estimatePromptTokens(const json::object& record) {
+    for (const auto* key : {"previous_response_id", "conversation", "prompt"}) {
+      if (!rt::isNullish(rt::get(record, key))) return std::nullopt;
+    }
+    const auto* input = rt::get(record, "input");
+    if (!input || !hasEstimableInput(*input)) return std::nullopt;
+    json::object prompt{{"messages", *input}};
+    for (const auto* key : {"instructions", "tools", "text"}) {
+      if (const auto* value = rt::get(record, key)) prompt[key] = *value;
+    }
+    // The existing text estimate includes framing and tool definitions. Output
+    // limits only cap generation, so they do not prove the prompt cannot fit.
+    try {
+      return deepseek::forwarded_payload_policy::estimatePromptAdmission(prompt, 0).estimatedPromptTokens;
+    } catch (const rt::RangeError&) {
+      return std::nullopt;
+    }
   }
 }
 
@@ -1456,36 +1471,15 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     co_return unavailableResponse("No orchestrator subscription candidate is enabled and configured.");
   }
 
-  // The advertised synthetic contract is the resolved pool minimum, never a
-  // static table. Persist it alongside the ranking so a cold catalog can keep
-  // advertising the last resolved pool.
-  {
-    bool first = true;
-    CatalogContract resolved_contract;
-    std::vector<std::string> levels;
-    for (const auto* value : resolved_candidates.definitions) {
-      if (!value) continue;
-      resolved_contract.context_window = first ? value->context_window : std::min(resolved_contract.context_window, value->context_window);
-      first = false;
-      for (const auto level : value->reasoning_levels) {
-        const std::string normalized = rt::toLowerCase(rt::trim(level));
-        if (reasoningLevelRank(normalized) < 0) continue;
-        if (std::find(levels.begin(), levels.end(), normalized) == levels.end()) levels.push_back(normalized);
-      }
-    }
-    if (!first) {
-      if (levels.empty()) for (const auto level : REASONING_LEVELS) levels.emplace_back(level);
-      std::sort(levels.begin(), levels.end(), [](const auto& left, const auto& right) { return reasoningLevelRank(left) < reasoningLevelRank(right); });
-      resolved_contract.reasoning_levels = std::move(levels);
-      resolved_contract.default_reasoning_level = defaultReasoningLevelFor(resolved_contract.reasoning_levels);
-      const auto previous_contract = resolvedCatalogContract();
-      const bool changed = !previous_contract || previous_contract->context_window != resolved_contract.context_window ||
-                           previous_contract->reasoning_levels != resolved_contract.reasoning_levels ||
-                           previous_contract->default_reasoning_level != resolved_contract.default_reasoning_level;
-      rememberCatalogContract(resolved_contract);
-      if (changed) co_await persistCatalogContract(resolved_contract);
-    }
+  // Persist the capped maximum of the current pool independently of affinity.
+  CatalogContract resolved_contract{.context_window = 0};
+  for (const auto& item : resolved_candidates.owned) {
+    if (&item->definition == resolved_candidates.olderPin) continue;
+    addCatalogModel(resolved_contract, item->definition.context_window, item->reasoning_levels);
   }
+  finishCatalogContract(resolved_contract);
+  rememberCatalogContract(resolved_contract);
+  if (!rankingMemo || rankingMemo->contract != resolved_contract) co_await persistCatalogContract(resolved_contract);
 
   auto ranking = co_await loadRanking(resolved_candidates.rankingIds);
   auto order = candidateOrder(ranking.scores, resolved_candidates.definitions);
@@ -1572,7 +1566,11 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       if (candidates[index] && candidates[index]->id == model) return index;
     return candidates.size();
   };
-  std::optional<std::size_t> highestTranslationFailureRank;
+  std::optional<std::size_t> highestRequestFailureRank;
+  std::size_t context_misses = 0;
+  bool pinned_context_miss = false;
+  std::optional<double> unpinned_prompt_tokens;
+  bool estimated_unpinned = false;
   auto cooldowns = co_await loadCooldowns(&candidates);
 
   std::vector<std::string> attempts;
@@ -1580,18 +1578,52 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   std::optional<rt::Response> final_response;
   double earliest_retry_ms = 0;
   bool first_attempt = true;
+  const auto downstream = openai::downstreamSignalFor(req, usageContext);
   const auto mark_candidate = [&](std::size_t index, std::string_view outcome, std::string_view reason) {
     if (!telemetry || !telemetry->orchestratorDecision || index >= telemetry->orchestratorDecision->candidates.size()) return;
     auto& entry = telemetry->orchestratorDecision->candidates[index];
     entry.outcome = std::string(outcome);
     entry.reason = std::string(reason);
   };
+  const auto rememberRequestFailure = [&](std::string_view model, FailureClass failure) {
+    const auto rank = candidateRank(model);
+    if (!highestRequestFailureRank || rank < *highestRequestFailureRank) highestRequestFailureRank = rank;
+    if (failure == FailureClass::context_window) {
+      ++context_misses;
+      if (pinned && *pinned == model) pinned_context_miss = true;
+    }
+  };
 
   for (std::size_t plan_index = 0; plan_index < plan.size(); ++plan_index) {
     const auto* candidate_value = plan[plan_index];
-    if (req.signal().aborted()) {
+    if (downstream.aborted()) {
       for (std::size_t remaining = plan_index; remaining < plan.size(); ++remaining) mark_candidate(remaining, "skipped", "request_aborted");
       break;
+    }
+    const auto model = std::string(candidate_value->id);
+    // Without a pin we cannot prove the stored response and reasoning items
+    // belong to this candidate, so strip provider-owned state rather than risk
+    // replaying another provider's response id after a restart or a skipped
+    // preferred candidate.
+    const bool strip = !first_attempt || !pinned || *pinned != model;
+    auto record = strip ? withoutProviderState(rawRecord) : rawRecord;
+    if (candidate_value->context_window > 0) {
+      std::optional<double> prompt_tokens;
+      if (!strip) {
+        prompt_tokens = estimatePromptTokens(record);
+      } else {
+        if (!estimated_unpinned) {
+          unpinned_prompt_tokens = estimatePromptTokens(record);
+          estimated_unpinned = true;
+        }
+        prompt_tokens = unpinned_prompt_tokens;
+      }
+      if (prompt_tokens && *prompt_tokens > candidate_value->context_window) {
+        mark_candidate(plan_index, "skipped", "context_window");
+        rememberRequestFailure(model, FailureClass::context_window);
+        if (!fallback_reason) fallback_reason = "orchestrator:" + model + ":context_window";
+        continue;
+      }
     }
     bool suppressed = false;
     std::optional<std::string> active_generation;
@@ -1609,24 +1641,18 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       continue;
     }
 
-    const auto model = std::string(candidate_value->id);
-    // Without a pin we cannot prove the stored response and reasoning items
-    // belong to this candidate, so strip provider-owned state rather than risk
-    // replaying another provider's response id after a restart or a skipped
-    // preferred candidate.
-    const bool strip = !first_attempt || !pinned || *pinned != model;
-    auto record = strip ? withoutProviderState(rawRecord) : rawRecord;
     record = withCandidateEffort(std::move(record), effortForCandidate(*candidate_value, requested_effort));
     std::optional<Attempt> attempt_value;
     try {
       auto task = attemptCandidate(options, req, *candidate_value, record, usageContext);
       attempt_value.emplace(co_await std::move(task));
     } catch (...) {
-      mark_candidate(plan_index, "attempted", req.signal().aborted() ? "request_aborted" : "transport");
+      mark_candidate(plan_index, "attempted", downstream.aborted() ? "request_aborted" : "transport");
       throw;
     }
     Attempt& attempt = *attempt_value;
-    final_response = std::move(attempt.response);
+    if (attempt.failure_class != FailureClass::context_window || attempt.disposition == AttemptDisposition::committed_failure)
+      final_response = std::move(attempt.response);
 
     std::string token;
     if (attempt.disposition != AttemptDisposition::delivered) {
@@ -1634,10 +1660,8 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       attempts.push_back(token);
       mark_candidate(plan_index, "attempted", failureClassName(attempt.failure_class));
       openai_telemetry::recordAttemptedProvider(usageContext, token);
-      if (attempt.failure_class == FailureClass::translation) {
-        const std::size_t rank = candidateRank(model);
-        if (!highestTranslationFailureRank || rank < *highestTranslationFailureRank) highestTranslationFailureRank = rank;
-      }
+      if (attempt.failure_class == FailureClass::translation || attempt.failure_class == FailureClass::context_window)
+        rememberRequestFailure(model, attempt.failure_class);
     }
 
     if (attempt.disposition == AttemptDisposition::delivered) {
@@ -1645,10 +1669,10 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       attempts.push_back(served_token);
       mark_candidate(plan_index, "served", "");
       openai_telemetry::recordAttemptedProvider(usageContext, served_token);
-      // A lower-ranked fallback caused by a higher-ranked translation failure
-      // must not pin itself ahead of that candidate on the next turn.
-      const bool translation_fallback = highestTranslationFailureRank && candidateRank(model) > *highestTranslationFailureRank;
-      if (!translation_fallback) recordConversationPin(key, model, rt::dateNow());
+      // Request-specific misses must not promote a lower-ranked fallback or
+      // replace a conversation pin that only failed to fit this turn.
+      const bool request_fallback = highestRequestFailureRank && candidateRank(model) > *highestRequestFailureRank;
+      if (!request_fallback && !pinned_context_miss) recordConversationPin(key, model, rt::dateNow());
       if (telemetry) {
         telemetry->provider = providerRoute(candidate_value->provider);
         if (fallback_reason) telemetry->fallbackReason = fallback_reason;
@@ -1656,11 +1680,11 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       }
       co_return decorate(std::move(*final_response), MODEL_ID, model, attempts, providerRoute(candidate_value->provider));
     }
-    if (attempt.disposition == AttemptDisposition::client_error) {
+    if (attempt.disposition == AttemptDisposition::client_error || attempt.disposition == AttemptDisposition::committed_failure) {
       co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, providerRoute(candidate_value->provider));
     }
     if (!fallback_reason) fallback_reason = "orchestrator:" + token;
-    if (attempt.recordSharedCooldown) {
+    if (attempt.recordSharedCooldown && attempt.failure_class != FailureClass::context_window && attempt.failure_class != FailureClass::translation) {
       const auto headers = final_response ? final_response->headers() : rt::Headers{};
       std::optional<std::string> generation;
       if (attempt.failure_class == FailureClass::auth) generation = co_await providerGeneration(*candidate_value);
@@ -1670,6 +1694,17 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   }
 
   if (fallback_reason && telemetry) telemetry->fallbackReason = fallback_reason;
+  if (context_misses == plan.size() && !downstream.aborted()) {
+    const deepseek::responses::DeepSeekResponsesFailure overflow{
+      "The input exceeds the context window of every available orchestrator candidate.", "input",
+      std::string(CONTEXT_LENGTH_EXCEEDED), "aggregate_context_overflow"};
+    // Chat forces a Responses stream internally, but its clients expect a
+    // normal HTTP error. Only native streaming Responses needs a failed event.
+    const bool chat = rt::URL(req.url()).pathname().starts_with("/v1/chat/completions");
+    auto response = chat ? http::openaiError(400, overflow.message, *overflow.code, {.param = overflow.param})
+                         : deepseek::context_admission_failure::chatResponsesProjectionFailure(req, rawRecord, overflow, usageContext);
+    co_return decorate(std::move(response), MODEL_ID, "", attempts, "");
+  }
   if (final_response) co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, "");
   if (earliest_retry_ms > rt::dateNow()) co_return coolingDownResponse(earliest_retry_ms);
   co_return decorate(unavailableResponse(), MODEL_ID, "", attempts, "");

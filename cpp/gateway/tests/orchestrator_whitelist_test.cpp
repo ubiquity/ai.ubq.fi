@@ -123,6 +123,7 @@ namespace {
     std::optional<wire::HttpServer> gateway;
     std::unique_ptr<rt::GlobalFetchOverride> fetch;
     std::vector<std::string> upstreamModels;
+    std::optional<json::array> upstreamCatalog;
     std::vector<std::string> upstreamPaths;
     std::vector<std::string> rankingPaths;
     std::vector<std::string> failModels;
@@ -384,6 +385,7 @@ namespace {
           if (url.find("/models") != std::string::npos) co_return rt::Response::json(json::object{{"data", json::array{}}});
           co_return rt::Response::json(json::object{{"error", json::object{{"message", "paid route must not be selected"}}}}, rt::ResponseInit{.status = 500});
         } else if (rt::startsWith(url, uos::config::config.codexBaseUrl + "/models")) {
+          if (upstreamCatalog) co_return rt::Response::json(json::object{{"models", *upstreamCatalog}});
           const json::object astra{{"slug", std::string(CURRENT_ASTRA)}, {"display_name", "Astra"}, {"context_window", 1'050'000},
                                    {"max_context_window", 1'050'000}, {"supported_reasoning_levels", json::array{"high"}}};
           co_return rt::Response::json(json::object{{"models", json::array{astra}}});
@@ -423,7 +425,7 @@ namespace {
 
     rt::Task<GatewayReply> callChatModel(std::string promptKey, std::string model, std::optional<std::string> bearer = std::nullopt) {
       const json::object payload{{"model", std::move(model)},
-                                 {"messages", json::array{json::object{{"role", "user"}, {"content", std::string(PROMPT_SENTINEL)}}}},
+                                 {"messages", json::array{json::object{{"role", "user"}, {"content", expectedInput.empty() ? std::string(PROMPT_SENTINEL) : expectedInput}}}},
                                  {"stream", false}, {"prompt_cache_key", std::move(promptKey)}, {"reasoning_effort", "high"}};
       const std::string auth = bearer ? *bearer : token;
       rt::RequestInit init;
@@ -505,34 +507,49 @@ ASYNC_TEST("orchestrator whitelist: real loopback gateway serves selected 6.3 an
   });
 }
 
-ASYNC_TEST("orchestrator whitelist: an eligible selected fallback is dispatched when 6.3 is not selected") {
+ASYNC_TEST("orchestrator context: score order, large request fallback and affinity across Responses and Chat") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    json::array models{modelRecord(CURRENT_ASTRA, 900'000), modelRecord(SOL), modelRecord(LUNA)};
-    co_await fixture.seedModels(models, {std::string(CURRENT_ASTRA), std::string(SOL), std::string(LUNA)},
+    json::array models{modelRecord(CURRENT_ASTRA, 872'000), modelRecord(LUNA)};
+    models[0].as_object()["context_window"] = 272'000;
+    co_await fixture.seedModels(models, {std::string(CURRENT_ASTRA), std::string(LUNA)},
                                 std::vector<std::string>{"ubiquity/orchestrator", std::string(LUNA)});
     co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
                          json::object{{"generated_at_ms", rt::dateNow()},
                                       {"rows", json::array{
-                                        json::object{{"slug", "gpt-6-3-astra"}, {"score", 999.0}},
-                                        json::object{{"slug", "gpt-6-2-sol"}, {"score", 10.0}},
-                                        json::object{{"slug", "gpt-6-luna"}, {"score", 50.0}}}}});
+                                        json::object{{"slug", "gpt-6-3-astra"}, {"score", 61.0}},
+                                        json::object{{"slug", "gpt-6-luna"}, {"score", 59.0}}}}});
     orchestrator::resetRankingForTest();
     co_await fixture.start();
-    const auto reply = co_await fixture.call("whitelist-fallback-selected");
-    EXPECT_EQ(reply.status, 200);
-    EXPECT_EQ(reply.served, std::string(LUNA));
-    EXPECT_EQ(reply.attempts, std::string(LUNA) + ":served");
-    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(LUNA)}));
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(CURRENT_ASTRA)) == fixture.upstreamModels.end());
-    EXPECT(reply.body.find("WHITELIST_SERVED_" + std::string(LUNA)) != std::string::npos);
-    co_await rt::sleep(1);
+
+    const auto small = co_await fixture.call("context-pinned");
+    ASSERT_EQ(small.status, 200);
+    EXPECT_EQ(small.served, std::string(CURRENT_ASTRA));
+    EXPECT_EQ(small.attempts, std::string(CURRENT_ASTRA) + ":served");
+
+    for (int i = 0; i < 900'000; ++i) fixture.expectedInput += " x";
+    const auto large = co_await fixture.call("context-pinned");
+    EXPECT_EQ(large.status, 200);
+    EXPECT_EQ(large.served, std::string(LUNA));
+    EXPECT_EQ(large.attempts, std::string(LUNA) + ":served");
+    const auto largeChat = co_await fixture.callChat("context-unpinned");
+    EXPECT_EQ(largeChat.status, 200);
+    EXPECT(largeChat.body.find("WHITELIST_SERVED_" + std::string(LUNA)) != std::string::npos);
+    EXPECT_EQ(orchestrator::conversationPin("context-pinned", rt::dateNow()), std::optional<std::string>(std::string(CURRENT_ASTRA)));
+    EXPECT(!orchestrator::conversationPin("context-unpinned", rt::dateNow()));
+
+    fixture.expectedInput.clear();
+    const auto smallChat = co_await fixture.callChat("context-pinned");
+    EXPECT_EQ(smallChat.status, 200);
+    EXPECT(smallChat.body.find("WHITELIST_SERVED_" + std::string(CURRENT_ASTRA)) != std::string::npos);
+    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(LUNA),
+                                                               std::string(LUNA), std::string(CURRENT_ASTRA)}));
   });
 }
 
 ASYNC_TEST("orchestrator whitelist: removed candidates fail closed without an upstream request") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    json::array models{modelRecord("gpt-6.3-astra-preview"), modelRecord("claude-opus-5-10-beta"), modelRecord(CURRENT_ASTRA, 900'000)};
-    co_await fixture.seedModels(models, {"gpt-6.3-astra-preview", "claude-opus-5-10-beta", std::string(CURRENT_ASTRA)},
+    json::array models{modelRecord("gpt-6.3-astra-preview"), modelRecord("claude-opus-5-10-beta")};
+    co_await fixture.seedModels(models, {"gpt-6.3-astra-preview", "claude-opus-5-10-beta"},
                                 std::vector<std::string>{std::string(LEGACY_ASTRA), "gemini-4-neon"});
     co_await fixture.start();
     const auto reply = co_await fixture.call("whitelist-removed-candidates");
@@ -734,7 +751,7 @@ ASYNC_TEST("orchestrator whitelist: selected but unavailable 6.3 is skipped whil
   });
 }
 
-ASYNC_TEST("orchestrator whitelist: a nonempty candidate-less list rejects before any ranking request") {
+ASYNC_TEST("orchestrator whitelist: a sub-million ranked pool returns context_length_exceeded when none fit") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
     json::array models{modelRecord(CURRENT_ASTRA, 900'000), modelRecord(SOL, 900'000)};
     co_await fixture.seedModels(models, {std::string(CURRENT_ASTRA), std::string(SOL)},
@@ -745,20 +762,28 @@ ASYNC_TEST("orchestrator whitelist: a nonempty candidate-less list rejects befor
     rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
     orchestrator::resetRankingForTest();
     co_await fixture.start();
-    const auto reply = co_await fixture.call("whitelist-no-selected-candidate-before-ranking");
-    EXPECT_EQ(reply.status, 503);
-    EXPECT(reply.body.find("No orchestrator subscription candidate") != std::string::npos);
-    EXPECT(fixture.rankingPaths.empty());
-    EXPECT(fixture.upstreamPaths.empty());
+    for (int i = 0; i < 910'000; ++i) fixture.expectedInput += " x";
+    const auto reply = co_await fixture.call("context-none-fit");
+    const auto chat = co_await fixture.callChat("context-none-fit-chat");
+    for (const auto* failure : {&reply, &chat}) {
+      EXPECT_EQ(failure->status, 400);
+      const auto body = rt::jsonParse(failure->body);
+      ASSERT(rt::getObject(body, "error"));
+      EXPECT_EQ(rt::getString(*rt::getObject(body, "error"), "code"), orchestrator::CONTEXT_LENGTH_EXCEEDED);
+    }
+    EXPECT(!fixture.rankingPaths.empty());
+    EXPECT_EQ(fixture.upstreamPaths, (std::vector<std::string>{"/artificial-analysis"}));
     EXPECT(fixture.upstreamModels.empty());
     co_await rt::sleep(1);
   });
 }
 
-ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the million-token contract") {
+ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the live pool maximum before inference") {
   uos::tests::helpers::responses_conformance_client::stageGatewayAssets();
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({std::string(CURRENT_ASTRA)}, std::vector<std::string>{"ubiquity/orchestrator", std::string(CURRENT_ASTRA)});
+    fixture.upstreamCatalog = json::array{modelRecord(CURRENT_ASTRA, 920'000), modelRecord(SOL, 872'000)};
+    co_await fixture.seedModels(*fixture.upstreamCatalog, {std::string(CURRENT_ASTRA), std::string(SOL)},
+                                std::vector<std::string>{"ubiquity/orchestrator", std::string(CURRENT_ASTRA)});
     co_await fixture.start();
     rt::RequestInit init;
     init.method = "GET";
@@ -775,8 +800,9 @@ ASYNC_TEST("orchestrator whitelist: exact-version HTTP catalog publishes the mil
       return rt::getString(row, "slug") == orchestrator::MODEL_ID;
     });
     ASSERT(found != models->end());
-    EXPECT_EQ(rt::getNumber(*found, "context_window"), std::optional<double>(1'000'000));
-    EXPECT_EQ(rt::getNumber(*found, "max_context_window"), std::optional<double>(1'000'000));
+    EXPECT_EQ(rt::getNumber(*found, "context_window"), std::optional<double>(920'000));
+    EXPECT_EQ(rt::getNumber(*found, "max_context_window"), std::optional<double>(920'000));
+    EXPECT_EQ(rt::getNumber(*found, "auto_compact_token_limit"), std::optional<double>(828'000));
     EXPECT_EQ(rt::getNumber(*found, "effective_context_window_percent"), std::optional<double>(95));
     EXPECT(fixture.upstreamModels.empty());
     for (int i = 0; i < 900'000; ++i) fixture.expectedInput += " hello";

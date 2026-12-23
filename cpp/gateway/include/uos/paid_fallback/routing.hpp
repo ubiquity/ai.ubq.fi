@@ -5,6 +5,7 @@ namespace uos::paid_fallback::routing {
   struct CodexStreamPreflight {
     std::optional<responses_failover_stream::PreparedResponsesStream> prepared;
     rt::Reason error;
+    bool waitForSemanticOutput = false;
   };
 
   struct FetchResponsesWithPaidFallbackOptions {
