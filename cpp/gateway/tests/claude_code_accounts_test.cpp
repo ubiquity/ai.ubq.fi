@@ -435,11 +435,37 @@ ASYNC_TEST("native reasoning replay cannot cross account credential/workspace co
   uos::provider::anthropic_replay::ReplayPublication publication; publication.scope = "fixture-owner:" + account->account_id + ":" + account->account_cohort_id; publication.provider = "claude_code"; publication.model = routeModel; publication.output = output;
   publication.nativeBlocks = json::array{json::object{{"type", "thinking"}, {"thinking", "fixture private reasoning"}, {"signature", "fixture signature"}}, json::object{{"type", "text"}, {"text", "fixture reply"}}}; EXPECT(uos::provider::anthropic_replay::rememberAnthropicReplay(publication));
   json::array input{json::object{{"role", "user"}, {"content", "fixture first"}}, output.front(), json::object{{"role", "user"}, {"content", "fixture next"}}};
-  json::object body{{"model", routeModel}, {"stream", false}, {"input", input}}; int transports = 0;
-  route::SubscriptionOptions options; options.model = routeModel; options.env = accountEnv(true); options.usageContext = &f.usage; options.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit) { ++transports; return accountSuccess(); });
-  AWAIT(same, route::attemptClaudeCodeSubscription(body, options)); ASSERT(same); EXPECT_EQ(same->routed.response.status(), 200); EXPECT_EQ(transports, 1);
-  accounts::AccountUpdate update; update.credential = account->credential; update.credential->secret = "fixture-replay-replacement"; AWAIT(replaced, accounts::updateClaudeCodeAccount(f.store, update)); (void)replaced;
-  AWAIT(changed, route::attemptClaudeCodeSubscription(body, options)); ASSERT(changed); EXPECT_EQ(changed->routed.response.status(), 400); AWAIT(payload, changed->routed.response.json()); EXPECT_EQ(rt::getString(*rt::get(payload, "error"), "code"), std::optional<std::string_view>("claude_code_request_invalid")); EXPECT_EQ(transports, 1);
+  json::object body{{"model", routeModel}, {"stream", false}, {"input", input}};
+  std::vector<json::value> outbound;
+  route::SubscriptionOptions options;
+  options.model = routeModel;
+  options.env = accountEnv(true);
+  options.usageContext = &f.usage;
+  options.fetcher = rt::Fetch([&](rt::RequestInfo, rt::RequestInit init) {
+    outbound.push_back(rt::jsonParse(std::get<std::string>(*init.body)));
+    return accountSuccess();
+  });
+  AWAIT(same, route::attemptClaudeCodeSubscription(body, options));
+  ASSERT(same);
+  EXPECT_EQ(same->routed.response.status(), 200);
+  ASSERT_EQ(outbound.size(), std::size_t{1});
+  EXPECT(rt::deepEqual(outbound[0].at("messages").at(1).at("content"), publication.nativeBlocks));
+
+  accounts::AccountUpdate update;
+  update.credential = account->credential;
+  update.credential->secret = "fixture-replay-replacement";
+  AWAIT(replaced, accounts::updateClaudeCodeAccount(f.store, update));
+  (void)replaced;
+  AWAIT(changed, route::attemptClaudeCodeSubscription(body, options));
+  ASSERT(changed);
+  EXPECT_EQ(changed->routed.response.status(), 200);
+  ASSERT_EQ(outbound.size(), std::size_t{2});
+  const auto& messages = outbound[1].at("messages").as_array();
+  ASSERT_EQ(messages.size(), std::size_t{3});
+  EXPECT_EQ(rt::getString(messages[1], "role"), std::optional<std::string_view>("assistant"));
+  EXPECT(rt::deepEqual(messages[1].at("content"), json::array{json::object{{"type", "text"}, {"text", "fixture reply"}}}));
+  EXPECT(!rt::includes(rt::jsonStringify(outbound[1]), "fixture signature"));
+  EXPECT(!rt::includes(rt::jsonStringify(outbound[1]), "fixture private reasoning"));
 }
 ASYNC_TEST("account discovery reads only the state needed for pristine, configured and tombstoned rosters") {
   AccountFixture f; const auto counting = std::make_shared<uos::tests::helpers::counting_kv::CountingKv>();
