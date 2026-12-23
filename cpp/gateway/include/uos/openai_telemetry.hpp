@@ -197,6 +197,8 @@ namespace uos::openai_telemetry {
     bool upstreamAuthFollowerStale = false;
     std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
     std::optional<json::array> claudeCacheBreakpoints{};
+    /** Content-free "<item_type>:<branch>" reason for a Claude translation failure. */
+    std::optional<std::string> translationFailureReason;
     friend bool operator==(const ResponseTelemetry&, const ResponseTelemetry&) = default;
   };
 
@@ -257,6 +259,9 @@ namespace uos::openai_telemetry {
     std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
     std::optional<json::array> claudeCacheBreakpoints{};
     friend bool operator==(const ResponseTelemetryState&, const ResponseTelemetryState&) = default;
+    /** Content-free "<item_type>:<branch>" reason for a Claude translation failure. */
+    std::optional<std::string> translationFailureReason;
+
   };
 
   // `export const responseTelemetry = new WeakMap<Response, ResponseTelemetryState>()`: an exported

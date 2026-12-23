@@ -87,6 +87,7 @@ namespace uos::openai_telemetry {
       .removedProviderLatencyMs = std::nullopt,
       .removedProviderTerminalStatus = std::nullopt,
       .orchestratorDecision = std::nullopt,
+      .translationFailureReason = std::nullopt,
     });
   }
 
@@ -357,6 +358,7 @@ namespace uos::openai_telemetry {
       !removedProviderLatencies.empty() ? std::optional<double>(rt::Math::max(std::span<const double>(removedProviderLatencies))) : std::nullopt;
     aggregate->removedProviderTerminalStatus = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::removedProviderTerminalStatus));
     aggregate->orchestratorDecision = commonOrchestratorDecision(states, sources.size());
+    aggregate->translationFailureReason = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::translationFailureReason));
     return attachResponseTelemetry(std::move(target), std::move(aggregate));
   }
 
@@ -416,6 +418,7 @@ namespace uos::openai_telemetry {
       .upstreamAuthFollowerStale = state.upstreamAuthFollowerStale,
       .orchestratorDecision = state.orchestratorDecision,
       .claudeCacheBreakpoints = state.claudeCacheBreakpoints,
+      .translationFailureReason = state.translationFailureReason,
     };
   }
 
@@ -635,6 +638,9 @@ namespace uos::openai_telemetry {
     const UsageContext telemetryContext = withResponseTelemetryContext(context, state);
     rt::Promise<rt::Response> running(run(telemetryContext));
     rt::Response response = co_await running.wait();
+    // A translation failure that was recovered by a later candidate is not a
+    // terminal failure of the delivered response.
+    if (response.ok()) state->translationFailureReason.reset();
     // Attempt-level terminal types can be abandoned during failover. Record a
     // precommit terminal time only after the handler has selected the final
     // response, and only when an upstream SSE event was actually observed.

@@ -112,6 +112,18 @@ namespace uos::provider::anthropic_replay {
       static const rt::Regex NATIVE_REPLAY_ID("^(?:rs|fc|msg|ctc)_resp_[A-Za-z0-9_-]+_\\d+$");
       return id && NATIVE_REPLAY_ID.test(*id);
     }
+    bool validDegradedReasoningShape(const JsonRecord& item) {
+      if (const auto* summary = rt::get(item, "summary")) {
+        if (!summary->is_array()) return false;
+        for (const json::value& part : summary->get_array()) {
+          if (!record(&part) || !equalsString(rt::get(part, "type"), "summary_text") || !isString(rt::get(part, "text"))) return false;
+        }
+      }
+      if (const auto* encrypted = rt::get(item, "encrypted_content"); encrypted && !encrypted->is_null() && !encrypted->is_string()) return false;
+      if (const auto* content = rt::get(item, "content"); content && !content->is_null() && (!content->is_array() || !content->get_array().empty())) return false;
+      if (const auto* status = rt::get(item, "status"); status && !status->is_null() && !equalsString(status, "completed")) return false;
+      return true;
+    }
 
     // JSON.stringify([context, id])
     std::string replayKey(const std::string& context, const std::optional<std::string>& id) {
@@ -420,15 +432,6 @@ namespace uos::provider::anthropic_replay {
       return next == output.size();
     }
 
-    bool receiptMatchesInput(const Receipt& receipt, const json::array& input, std::size_t position, const std::string& context) {
-      for (std::size_t offset = 0; offset < receipt.keys.size(); offset += 1) {
-        const json::value* candidate = rt::get(input, position + offset);
-        if (!record(candidate) || replayKey(context, itemId(candidate->get_object())) != receipt.keys[offset] || fingerprint(*candidate) != receipt.fingerprints[offset])
-          return false;
-      }
-      return true;
-    }
-
     double boundedLimit(std::optional<double> value, double maximum) {
       return value && rt::Number::isSafeInteger(*value) && *value > 0 ? rt::Math::min(*value, maximum) : maximum;
     }
@@ -487,18 +490,25 @@ namespace uos::provider::anthropic_replay {
       return true;
     }
 
-    template <class Entry, class MakeEntry>
+    template <bool AllowDegrade, class Entry, class MakeEntry>
     std::optional<std::vector<Entry>> restoreAs(State& state, const json::array& input, const AnthropicReplayContext& contextValue, std::string_view transport,
-                                                MakeEntry entry) {
+                                                ReplayRestoreDiagnostic* diagnostic, MakeEntry entry) {
+      if (diagnostic) *diagnostic = ReplayRestoreDiagnostic{};
+      const auto fail = [&](std::string reason) -> std::optional<std::vector<Entry>> {
+        if (diagnostic) diagnostic->failure_reason = std::move(reason);
+        return std::nullopt;
+      };
       const std::optional<std::string> context = contextKey(contextValue);
       const double at = state.now();
-      if (!context || !rt::Number::isFinite(at)) return std::nullopt;
+      if (!context || !rt::Number::isFinite(at)) return fail("context:invalid");
       prune(state, at);
       std::vector<Entry> result;
       std::unordered_set<const Receipt*> used;
       for (std::size_t position = 0; position < input.size(); position += 1) {
         const json::value& item = input[position];
-        if (!record(&item)) return std::nullopt;
+        if (!record(&item)) return fail("input:non_record");
+        const auto itemTypeView = rt::getString(item, "type");
+        const std::string itemType = itemTypeView ? std::string(*itemTypeView) : std::string("unknown");
         const std::optional<std::string> id = itemId(item.get_object());
         const std::string key = replayKey(*context, id);
         std::shared_ptr<Receipt> receipt;
@@ -507,12 +517,44 @@ namespace uos::provider::anthropic_replay {
           if (found != state.index.end()) receipt = found->second;
         }
         if (!receipt) {
-          if (equalsString(rt::get(item, "type"), "reasoning") || nativeReplayId(id)) return std::nullopt;
-          result.push_back(NativeReplayEntryOriginal{item.get_object()});
+          if constexpr (AllowDegrade) {
+            if (equalsString(rt::get(item, "type"), "reasoning")) {
+              if (!validDegradedReasoningShape(item.get_object())) return fail("reasoning:invalid_fields");
+              if (diagnostic) diagnostic->degraded_missing_receipts += 1;
+              continue;
+            }
+            if (nativeReplayId(id)) {
+              const bool degradable = itemType == "message" || itemType == "function_call" || itemType == "custom_tool_call";
+              if (!degradable) return fail(itemType + ":unsupported_native_replay_item");
+              if (diagnostic) diagnostic->degraded_missing_receipts += 1;
+              result.push_back(NativeReplayEntryOriginal{item.get_object(), true});
+              continue;
+            }
+          } else if (equalsString(rt::get(item, "type"), "reasoning") || nativeReplayId(id)) {
+            return fail(itemType + ":missing_receipt");
+          }
+          result.push_back(NativeReplayEntryOriginal{item.get_object(), false});
           continue;
         }
-        if (receipt->transport != transport || key != receipt->keys[0] || used.count(receipt.get())) return std::nullopt;
-        if (!receiptMatchesInput(*receipt, input, position, *context)) return std::nullopt;
+        if (receipt->transport != transport || key != receipt->keys[0] || used.count(receipt.get()))
+          return fail(itemType + ":live_receipt_mismatch");
+        bool matched = true;
+        std::string mismatchType = itemType;
+        for (std::size_t offset = 0; offset < receipt->keys.size(); offset += 1) {
+          const json::value* candidate = rt::get(input, position + offset);
+          if (!record(candidate) || replayKey(*context, itemId(candidate->get_object())) != receipt->keys[offset] ||
+              fingerprint(*candidate) != receipt->fingerprints[offset]) {
+            if (record(candidate)) {
+              const auto candidateType = rt::getString(*candidate, "type");
+              mismatchType = candidateType ? std::string(*candidateType) : std::string("unknown");
+            } else {
+              mismatchType = "input";
+            }
+            matched = false;
+            break;
+          }
+        }
+        if (!matched) return fail(mismatchType + ":live_receipt_mismatch");
         result.push_back(entry(receipt->payloadJson));
         used.insert(receipt.get());
         position += receipt->keys.size() - 1;
@@ -543,13 +585,19 @@ namespace uos::provider::anthropic_replay {
   }
 
   std::optional<std::vector<NativeReplayEntry>> AnthropicReplayStore::restore(const json::array& input, const AnthropicReplayContext& context) const {
-    return restoreAs<NativeReplayEntry>(*state_, input, context, "messages",
-                                        [](const std::string& json) { return NativeReplayEntryNativeAssistant{rt::jsonParse(json).as_array()}; });
+    return restoreAs<false, NativeReplayEntry>(*state_, input, context, "messages", nullptr,
+                                               [](const std::string& json) { return NativeReplayEntryNativeAssistant{rt::jsonParse(json).as_array()}; });
+  }
+
+  std::optional<std::vector<NativeReplayEntry>> AnthropicReplayStore::restoreForRequest(const json::array& input, const AnthropicReplayContext& context,
+                                                                                        ReplayRestoreDiagnostic* diagnostic) const {
+    return restoreAs<true, NativeReplayEntry>(*state_, input, context, "messages", diagnostic,
+                                              [](const std::string& json) { return NativeReplayEntryNativeAssistant{rt::jsonParse(json).as_array()}; });
   }
 
   std::optional<std::vector<AnthropicChatReplayEntry>> AnthropicReplayStore::restoreChat(const json::array& input, const AnthropicReplayContext& context) const {
-    return restoreAs<AnthropicChatReplayEntry>(*state_, input, context, "chat",
-                                               [](const std::string& json) { return AnthropicChatReplayEntryNativeChatAssistant{rt::jsonParse(json).as_object()}; });
+    return restoreAs<false, AnthropicChatReplayEntry>(*state_, input, context, "chat", nullptr,
+                                                      [](const std::string& json) { return AnthropicChatReplayEntryNativeChatAssistant{rt::jsonParse(json).as_object()}; });
   }
 
   AnthropicReplayStore createAnthropicReplayStore(ReplayLimits limits) {
@@ -569,6 +617,10 @@ namespace uos::provider::anthropic_replay {
   bool rememberAnthropicReplay(const ReplayPublication& publication) { return replayStore.remember(publication); }
   std::optional<std::vector<NativeReplayEntry>> restoreAnthropicReplay(const json::array& input, const AnthropicReplayContext& context) {
     return replayStore.restore(input, context);
+  }
+  std::optional<std::vector<NativeReplayEntry>> restoreAnthropicReplayForRequest(const json::array& input, const AnthropicReplayContext& context,
+                                                                               ReplayRestoreDiagnostic* diagnostic) {
+    return replayStore.restoreForRequest(input, context, diagnostic);
   }
   bool rememberAnthropicChatReplay(const ChatReplayPublication& publication) { return replayStore.rememberChat(publication); }
   std::optional<std::vector<AnthropicChatReplayEntry>> restoreAnthropicChatReplay(const json::array& input, const AnthropicReplayContext& context) {

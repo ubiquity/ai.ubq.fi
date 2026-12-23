@@ -8,10 +8,15 @@
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
 #include "uos/openai_telemetry.hpp"
+#include "uos/paid_fallback/health.hpp"
+#include "uos/provider/anthropic_replay.hpp"
 #include "uos/provider/anthropic_responses.hpp"
 #include "uos/provider/claude_code_access.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
+#include "uos/provider/claude_code.hpp"
 #include "uos/provider/claude_code_credentials.hpp"
+#include "uos/provider/surplus_claude_request.hpp"
+#include "uos/responses_request.hpp"
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/provider/claude_code_quota.hpp"
 #include "uos/provider/gemini.hpp"
@@ -3193,4 +3198,426 @@ ASYNC_TEST("orchestrator handler: gpt-6-luna uses the generic one-million-token 
   ASSERT(smallTelemetry && smallTelemetry->orchestratorDecision);
   EXPECT(smallTelemetry->orchestratorDecision->candidates.empty());
   co_await small.text();
+}
+
+  rt::Response syntheticClaudeShapeSse() {
+    return rt::Response(
+      "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-6\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n"
+      "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+      "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"CLAUDE_OK\"}}\n\n"
+      "event: content_block_stop\ndata: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+      "event: message_delta\ndata: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n"
+      "event: message_stop\ndata: {\"type\":\"message_stop\"}\n\n",
+      {.status = 200, .headers = rt::Headers{{"content-type", "text/event-stream"}, {"request-id", "req_fixture"}}});
+  }
+
+  struct Step3ClaudeOutcome {
+    bool threw = false;
+    std::string code;
+    std::string translation_reason;
+    double status = 0;
+    std::size_t calls = 0;
+    std::vector<json::object> captured;
+  };
+
+  rt::Task<Step3ClaudeOutcome> runStep3ClaudeBody(json::object body) {
+    Step3ClaudeOutcome outcome;
+    uos::provider::claude_code::ClaudeCodeAuthenticatedFetchOptions options;
+    options.credential = uos::provider::claude_code_credentials::ClaudeCodeResolvedCredential{
+      .kind = "oauth", .secret = "fixture-credential", .hint = "configured", .label = std::nullopt, .source = "env", .updated_at_ms = std::nullopt};
+    options.workspace = nullptr;
+    options.fetcher = rt::Fetch([&outcome](rt::RequestInfo, rt::RequestInit init) {
+      ++outcome.calls;
+      if (init.body) if (const auto* encoded = std::get_if<std::string>(&*init.body))
+        outcome.captured.push_back(rt::jsonParse(*encoded).as_object());
+      return syntheticClaudeShapeSse();
+    });
+    options.reasoningReplayScope = "synthetic-step3-scope";
+    options.nativeReasoningEfforts = std::vector<std::string>{"max"};
+    try {
+      auto task = uos::provider::claude_code::fetchClaudeCodeResponses(json::value(body), options);
+      auto result = co_await std::move(task);
+      outcome.status = result.response.status();
+    } catch (const uos::provider::claude_code::ClaudeCodeError& error) {
+      outcome.threw = true;
+      outcome.code = error.code;
+      outcome.translation_reason = error.translation_reason;
+      outcome.status = error.status;
+    } catch (...) {
+      outcome.threw = true;
+      outcome.code = "unexpected_exception";
+    }
+    co_return outcome;
+  }
+
+  json::object step3Tools() {
+    return json::object{{"type", "function"}, {"name", "exec_command"}, {"description", "run"},
+                        {"parameters", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}};
+  }
+
+  json::object step3ViewImageTool() {
+    return json::object{{"type", "function"}, {"name", "view_image"}, {"description", "view"},
+                        {"parameters", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}};
+  }
+
+  json::object step3CollaborationTool() {
+    return json::object{{"type", "namespace"}, {"name", "collaboration"}, {"description", "agents"},
+                        {"tools", json::array{json::object{{"type", "function"}, {"name", "send_message"},
+                                                          {"parameters", json::object{{"type", "object"}, {"properties", json::object{}}}}}}}};
+  }
+
+  json::array step3RecordedShapeInput(std::string_view detail, bool nativeReasoningEncrypted, bool mixedForeign) {
+    json::array input;
+    input.push_back(json::object{{"type", "message"}, {"role", "user"},
+                                 {"content", json::array{json::object{{"type", "input_text"}, {"text", "synthetic start"}}}}});
+    input.push_back(json::object{{"type", "reasoning"}, {"id", "rs_resp_msg011CiH1kZoWJWYFTQouc7T5n_0"},
+                                 {"summary", json::array{json::object{{"type", "summary_text"}, {"text", "synthetic thought"}}}},
+                                 {"encrypted_content", nativeReasoningEncrypted ? json::value("synthetic-opaque") : json::value(nullptr)},
+                                 {"content", json::array{}}});
+    input.push_back(json::object{{"type", "message"}, {"id", "msg_resp_msg011CiH1kZoWJWYFTQouc7T5n_1"}, {"status", "completed"}, {"role", "assistant"},
+                                 {"content", json::array{json::object{{"type", "output_text"}, {"text", "synthetic answer"}, {"annotations", json::array{}}}}}});
+    input.push_back(json::object{{"type", "function_call"}, {"id", "fc_resp_msg011CiH1kZoWJWYFTQouc7T5n_2"}, {"status", "completed"},
+                                 {"call_id", "call_synthetic_1"}, {"name", "exec_command"}, {"arguments", "{\"cmd\":\"true\"}"}});
+    input.push_back(json::object{{"type", "function_call_output"}, {"id", "fco_synthetic_1"}, {"call_id", "call_synthetic_1"}, {"output", "ok"}});
+    input.push_back(json::object{{"type", "function_call"}, {"id", "fc_resp_msg011CiH1kZoWJWYFTQouc7T5n_4"}, {"status", "completed"},
+                                 {"namespace", "collaboration"}, {"name", "send_message"}, {"call_id", "call_send_1"},
+                                 {"arguments", "{\"message\":\"synthetic\"}"}});
+    input.push_back(json::object{{"type", "function_call_output"}, {"id", "fco_send_1"}, {"call_id", "call_send_1"}, {"output", "{\"ok\":true}"}});
+    if (mixedForeign) {
+      input.push_back(json::object{{"type", "reasoning"}, {"id", "rs_07493b5fe1e39e26016b2acb0480c51b1f8aadf8b9cf76ac9940a4e8d04c2e"},
+                                   {"encrypted_content", "synthetic-foreign-opaque"},
+                                   {"summary", json::array{json::object{{"type", "summary_text"}, {"text", "foreign thought"}}}}});
+      input.push_back(json::object{{"type", "function_call"}, {"id", "fc_07493b5fe1e39e26016b2acb0480c51b1f8aadf8b9cf76ac9940a4e8d04c2e"},
+                                   {"status", "completed"}, {"call_id", "call_foreign_1"}, {"name", "exec_command"}, {"arguments", "{\"cmd\":\"echo foreign\"}"}});
+      input.push_back(json::object{{"type", "function_call_output"}, {"call_id", "call_foreign_1"}, {"output", "foreign ok"}});
+    }
+    input.push_back(json::object{{"type", "function_call"}, {"id", "fc_resp_msg011CiH1kZoWJWYFTQouc7T5n_3"}, {"status", "completed"},
+                                 {"call_id", "toolu_synthetic_1"}, {"name", "view_image"}, {"arguments", "{\"path\":\"synthetic.png\"}"}});
+    input.push_back(json::object{{"type", "function_call_output"}, {"id", "fco_synthetic_2"}, {"call_id", "toolu_synthetic_1"},
+                                 {"output", json::array{json::object{{"type", "input_image"}, {"image_url", "data:image/png;base64,aGVsbG8="}, {"detail", std::string(detail)}}}}});
+    input.push_back(json::object{{"type", "message"}, {"role", "user"},
+                                 {"content", json::array{json::object{{"type", "input_text"}, {"text", "synthetic follow-up"}}}}});
+    return input;
+  }
+
+  json::object step3RawRequest(json::array input) {
+    return json::object{{"model", "claude-opus-5-6"},
+                        {"tools", json::array{step3Tools(), step3ViewImageTool(), step3CollaborationTool()}},
+                        {"include", json::array{"reasoning.encrypted_content"}},
+                        {"reasoning", json::object{{"effort", "max"}}},
+                        {"input", std::move(input)}};
+  }
+
+  std::optional<json::object> step3CodexBody(json::object raw) {
+    auto normalized = uos::responses_request::normalizeResponsesInput(rt::get(raw, "input"));
+    if (!std::holds_alternative<uos::responses_request::ResponsesStepOk<std::vector<uos::types::ResponseInputItem>>>(normalized))
+      return std::nullopt;
+    auto items = std::get<uos::responses_request::ResponsesStepOk<std::vector<uos::types::ResponseInputItem>>>(std::move(normalized)).value;
+    auto bodies = uos::responses_request::buildResponsesUpstreamBodies("claude-opus-5-6", items, std::nullopt,
+                                                                        json::object{{"effort", "max"}}, raw);
+    return bodies.codexBody;
+  }
+
+ASYNC_TEST("step3 repro: normalized Responses history branches") {
+  {
+    auto codexBody = step3CodexBody(step3RawRequest(step3RecordedShapeInput("high", false, false)));
+    ASSERT(codexBody.has_value());
+    const auto* input = rt::getArray(*codexBody, "input");
+    ASSERT(input);
+    bool sawReasoning = false, sawNativeId = false, sawHighDetail = false;
+    for (const auto& item : *input) {
+      const auto type = rt::getString(item, "type");
+      if (type == std::optional<std::string_view>("reasoning")) sawReasoning = true;
+      const auto id = rt::getString(item, "id");
+      if (id && id->starts_with("fc_resp_")) sawNativeId = true;
+      if (type == std::optional<std::string_view>("function_call_output"))
+        if (const auto* output = rt::getArray(item, "output"))
+          for (const auto& part : *output) if (rt::getString(part, "detail") == std::optional<std::string_view>("high")) sawHighDetail = true;
+    }
+    EXPECT(!sawReasoning);
+    EXPECT(!sawNativeId);
+    EXPECT(sawHighDetail);
+    auto outcome = co_await runStep3ClaudeBody(*codexBody);
+    rt::console::info("step3 high outcome", rt::jsonStringify(json::object{{"threw", outcome.threw}, {"code", outcome.code},
+                                                                          {"reason", outcome.translation_reason}, {"status", outcome.status},
+                                                                          {"calls", static_cast<double>(outcome.calls)}}));
+    EXPECT(!outcome.threw);
+    EXPECT_EQ(outcome.status, 200.0);
+    EXPECT_EQ(outcome.calls, std::size_t{1});
+    ASSERT_EQ(outcome.captured.size(), std::size_t{1});
+    const std::string sent = rt::jsonStringify(json::value(outcome.captured.front()));
+    EXPECT(sent.find("input_image") == std::string::npos);
+    EXPECT(sent.find("\"type\":\"image\"") != std::string::npos);
+    EXPECT(sent.find("synthetic answer") != std::string::npos);
+    EXPECT(sent.find("collaboration_send_message") != std::string::npos);
+  }
+  {
+    auto codexBody = step3CodexBody(step3RawRequest(step3RecordedShapeInput("auto", false, false)));
+    ASSERT(codexBody.has_value());
+    auto outcome = co_await runStep3ClaudeBody(*codexBody);
+    EXPECT(!outcome.threw);
+    EXPECT_EQ(outcome.status, 200.0);
+    EXPECT_EQ(outcome.calls, std::size_t{1});
+  }
+  {
+    auto codexBody = step3CodexBody(step3RawRequest(step3RecordedShapeInput("high", true, false)));
+    ASSERT(codexBody.has_value());
+    const auto* input = rt::getArray(*codexBody, "input");
+    ASSERT(input);
+    bool sawReasoning = false, sawReasoningId = false;
+    for (const auto& item : *input) {
+      if (rt::getString(item, "type") == std::optional<std::string_view>("reasoning")) {
+        sawReasoning = true;
+        if (rt::getString(item, "id")) sawReasoningId = true;
+      }
+    }
+    EXPECT(sawReasoning);
+    EXPECT(!sawReasoningId);
+    auto outcome = co_await runStep3ClaudeBody(*codexBody);
+    rt::console::info("step3 encrypted reasoning outcome",
+                      rt::jsonStringify(json::object{{"threw", outcome.threw}, {"code", outcome.code}, {"reason", outcome.translation_reason},
+                                                     {"status", outcome.status}, {"calls", static_cast<double>(outcome.calls)}}));
+    EXPECT(!outcome.threw);
+    EXPECT_EQ(outcome.status, 200.0);
+    ASSERT_EQ(outcome.captured.size(), std::size_t{1});
+    const std::string sent = rt::jsonStringify(json::value(outcome.captured.front()));
+    EXPECT(sent.find("synthetic-opaque") == std::string::npos);
+    EXPECT(sent.find("\"type\":\"reasoning\"") == std::string::npos);
+  }
+  for (const bool strip : {false, true}) {
+    auto raw = step3RawRequest(step3RecordedShapeInput("high", false, true));
+    if (strip) raw = orchestrator::withoutProviderState(std::move(raw));
+    auto codexBody = step3CodexBody(raw);
+    ASSERT(codexBody.has_value());
+    auto outcome = co_await runStep3ClaudeBody(*codexBody);
+    rt::console::info("step3 mixed outcome", rt::jsonStringify(json::object{{"strip", strip}, {"threw", outcome.threw}, {"code", outcome.code},
+                                                                          {"reason", outcome.translation_reason}, {"status", outcome.status},
+                                                                          {"calls", static_cast<double>(outcome.calls)}}));
+    EXPECT(!outcome.threw);
+    EXPECT_EQ(outcome.status, 200.0);
+  }
+  {
+    json::array input;
+    input.push_back(json::object{{"type", "message"}, {"role", "user"},
+                                 {"content", json::array{json::object{{"type", "input_image"}, {"image_url", "data:image/png;base64,aGVsbG8="},
+                                                                      {"detail", "high"}}}}});
+    auto codexBody = step3CodexBody(step3RawRequest(std::move(input)));
+    ASSERT(codexBody.has_value());
+    auto outcome = co_await runStep3ClaudeBody(*codexBody);
+    EXPECT(outcome.threw);
+    EXPECT_EQ(outcome.code, std::string("claude_code_request_invalid"));
+    EXPECT_EQ(outcome.translation_reason, std::string("message:content_unsupported"));
+  }
+  co_await rt::sleep(1);
+}
+
+  rt::Request step3OrchestratorRequest(std::string prompt_key, json::array input) {
+    const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::move(input)}, {"stream", true},
+                            {"prompt_cache_key", std::move(prompt_key)},
+                            {"reasoning", json::object{{"effort", "high"}}},
+                            {"tools", json::array{step3Tools(), step3ViewImageTool(), step3CollaborationTool()}}};
+    return rt::Request("https://ai.ubq.fi/v1/responses",
+                       {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  }
+
+ASYNC_TEST("step3 orchestrator: Claude-only pool serves high-detail view_image and mixed history on the top candidate") {
+  Fixture fixture;
+  co_await fixture.seed({"claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"};
+  std::vector<json::object> claudeBodies;
+  upstream.claude_handler = [&](const json::object& body) {
+    claudeBodies.push_back(body);
+    return claudeServedSse(std::string(rt::getString(body, "model").value_or("")), "CLAUDE_SERVED");
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  co_await seedOrchestratorRanking(fixture,
+                                   {{"claude-opus-5-6", 99}, {"claude-fable-5-2", 98}, {"claude-sonnet-5-6", 97}, {"claude-haiku-5-5", 96}},
+                                   rt::dateNow());
+  orchestrator::resetRankingForTest();
+  orchestrator::resetPinsForTest();
+
+  for (const bool mixed : {false, true}) {
+    if (mixed) orchestrator::resetPinsForTest();
+    auto context = paid_context(mixed ? "step3-orchestrator-mixed" : "step3-orchestrator-native");
+    auto response = co_await uos::responses_handler::handleResponses(
+      step3OrchestratorRequest("step3-shape", step3RecordedShapeInput("high", false, mixed)), &context);
+    ASSERT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("claude-opus-5-6"));
+    EXPECT(upstream.models.empty());
+    EXPECT(upstream.paid.empty());
+    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+    ASSERT(telemetry && telemetry->orchestratorDecision);
+    EXPECT_EQ(telemetry->orchestratorDecision->servedModel, std::optional<std::string>("claude-opus-5-6"));
+    ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{4});
+    for (const auto& candidate : telemetry->orchestratorDecision->candidates)
+      EXPECT_EQ(candidate.provider, std::string("claude_code"));
+    EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().model, std::string("claude-opus-5-6"));
+    EXPECT_EQ(telemetry->translationFailureReason, std::nullopt);
+    ASSERT_EQ(claudeBodies.size(), mixed ? std::size_t{2} : std::size_t{1});
+    const std::string sent = rt::jsonStringify(json::value(claudeBodies.back()));
+    EXPECT(sent.find("\"name\":\"view_image\"") != std::string::npos);
+    EXPECT(sent.find("\"type\":\"image\"") != std::string::npos);
+    EXPECT(sent.find("aGVsbG8=") != std::string::npos);
+    EXPECT(sent.find("\"detail\"") == std::string::npos);
+    if (mixed) {
+      EXPECT(sent.find("echo foreign") != std::string::npos);
+      EXPECT(sent.find("foreign ok") != std::string::npos);
+    }
+    co_await response.text();
+  }
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("step3 orchestrator: expired native receipts serve on the top Claude candidate") {
+  Fixture fixture;
+  co_await fixture.seed({"claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"};
+  std::vector<json::object> claudeBodies;
+  upstream.claude_handler = [&](const json::object& body) {
+    claudeBodies.push_back(body);
+    return claudeServedSse(std::string(rt::getString(body, "model").value_or("")), "CLAUDE_SERVED");
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  co_await seedOrchestratorRanking(fixture,
+                                   {{"claude-opus-5-6", 99}, {"claude-fable-5-2", 98}, {"claude-sonnet-5-6", 97}, {"claude-haiku-5-5", 96}},
+                                   rt::dateNow());
+  orchestrator::resetRankingForTest();
+  orchestrator::resetPinsForTest();
+
+  auto context = paid_context("step3-expired-receipt");
+  const std::string replayScope = uos::paid_fallback::health::codexCacheScopeForUsageContext(&context).value_or("undefined") +
+                                  ":11111111-1111-4111-8111-111111111111:22222222-2222-4222-8222-222222222222";
+  uos::provider::anthropic_replay::ReplayPublication publication;
+  publication.scope = replayScope;
+  publication.provider = "claude_code";
+  publication.model = "claude-opus-5-6";
+  publication.nativeBlocks = json::array{
+    json::object{{"type", "thinking"}, {"thinking", "expired synthetic thought"}, {"signature", "expired-signature"}},
+    json::object{{"type", "text"}, {"text", "expired synthetic answer"}},
+    json::object{{"type", "tool_use"}, {"id", "call_expired_step3"}, {"name", "exec_command"}, {"input", json::object{{"cmd", "true"}}}},
+  };
+  publication.output = json::array{
+    json::object{{"type", "reasoning"}, {"id", "rs_resp_expired_step3_0"}, {"status", "completed"},
+                 {"summary", json::array{json::object{{"type", "summary_text"}, {"text", "expired synthetic thought"}}}}},
+    json::object{{"type", "message"}, {"id", "msg_resp_expired_step3_1"}, {"status", "completed"}, {"role", "assistant"},
+                 {"content", json::array{json::object{{"type", "output_text"}, {"text", "expired synthetic answer"}, {"annotations", json::array{}}}}}},
+    json::object{{"type", "function_call"}, {"id", "fc_resp_expired_step3_2"}, {"status", "completed"},
+                 {"call_id", "call_expired_step3"}, {"name", "exec_command"}, {"arguments", "{\"cmd\":\"true\"}"}},
+  };
+  const uos::provider::anthropic_replay::AnthropicReplayContext replayContext{replayScope, "claude_code", "claude-opus-5-6"};
+  ASSERT(uos::provider::anthropic_replay::rememberAnthropicReplay(publication));
+  ASSERT(uos::provider::anthropic_replay::restoreAnthropicReplay(publication.output, replayContext).has_value());
+  rt::test::clock().advance(31 * 60 * 1000);
+
+  json::array input;
+  input.push_back(json::object{{"type", "message"}, {"role", "user"}, {"content", "expired receipt prompt"}});
+  for (const auto& item : publication.output) input.push_back(item);
+  input.push_back(json::object{{"type", "function_call_output"}, {"call_id", "call_expired_step3"}, {"output", "expired synthetic output"}});
+  input.push_back(json::object{{"type", "message"}, {"role", "user"}, {"content", "expired receipt follow-up"}});
+  auto response = co_await uos::responses_handler::handleResponses(
+    step3OrchestratorRequest("step3-expired-receipt", std::move(input)), &context);
+  ASSERT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("claude-opus-5-6"));
+  EXPECT(upstream.models.empty());
+  EXPECT(upstream.paid.empty());
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry && telemetry->orchestratorDecision);
+  EXPECT_EQ(telemetry->orchestratorDecision->servedModel, std::optional<std::string>("claude-opus-5-6"));
+  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{4});
+  for (const auto& candidate : telemetry->orchestratorDecision->candidates)
+    EXPECT_EQ(candidate.provider, std::string("claude_code"));
+  EXPECT_EQ(telemetry->translationFailureReason, std::nullopt);
+  ASSERT_EQ(claudeBodies.size(), std::size_t{1});
+  const std::string sent = rt::jsonStringify(json::value(claudeBodies.front()));
+  EXPECT(sent.find("expired synthetic answer") != std::string::npos);
+  EXPECT(sent.find("expired synthetic output") != std::string::npos);
+  EXPECT(sent.find("expired synthetic thought") == std::string::npos);
+  EXPECT(sent.find("expired receipt follow-up") != std::string::npos);
+  co_await response.text();
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("step3 orchestrator: translation fallback does not pin a lower-ranked model") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  co_await seedOrchestratorRanking(fixture, {{"gpt-6-3-astra", 99}, {"gpt-6-2-sol", 98}}, rt::dateNow());
+  orchestrator::resetRankingForTest();
+  orchestrator::resetPinsForTest();
+
+  bool fail_astra = true;
+  std::vector<std::string> dispatched;
+  orchestrator::OrchestratorOptions options;
+  options.dispatch = [&](rt::Request, const orchestrator::CandidateDefinition&, std::string model, json::object,
+                         const uos::openai_telemetry::UsageContext*) -> rt::Task<rt::Response> {
+    dispatched.push_back(model);
+    if (model == ASTRA && fail_astra)
+      co_return rt::Response(R"({"error":{"message":"no lossless representation","type":"invalid_request_error","code":"claude_code_request_invalid"}})",
+                             {.status = 400, .headers = rt::Headers{{"content-type", "application/json"}}});
+    co_return servedSse(model);
+  };
+  const json::object body{{"model", "ubiquity/orchestrator"}, {"input", std::string(PROMPT_SENTINEL)}, {"stream", true},
+                          {"prompt_cache_key", "step3-translation-pin"}, {"reasoning", json::object{{"effort", "medium"}}}};
+  const rt::Request req("https://ai.ubq.fi/v1/responses",
+                        {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+
+  {
+    auto context = paid_context("step3-translation-pin-first");
+    auto response = co_await orchestrator::handleOrchestratorResponses(req, body, &context, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
+    EXPECT_EQ(dispatched, (std::vector<std::string>{std::string(ASTRA), std::string(SOL)}));
+    EXPECT(!orchestrator::conversationPin("step3-translation-pin", rt::dateNow()));
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{0});
+    co_await response.text();
+  }
+  {
+    fail_astra = false;
+    dispatched.clear();
+    auto context = paid_context("step3-translation-pin-second");
+    auto response = co_await orchestrator::handleOrchestratorResponses(req, body, &context, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
+    EXPECT_EQ(dispatched, (std::vector<std::string>{std::string(ASTRA)}));
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{1});
+    EXPECT_EQ(orchestrator::conversationPin("step3-translation-pin", rt::dateNow()), std::optional<std::string>(std::string(ASTRA)));
+    co_await response.text();
+  }
+  {
+    dispatched.clear();
+    auto context = paid_context("step3-translation-pin-third");
+    auto response = co_await orchestrator::handleOrchestratorResponses(req, body, &context, options);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
+    EXPECT_EQ(dispatched, (std::vector<std::string>{std::string(ASTRA)}));
+    EXPECT_EQ(orchestrator::pinCountForTest(), std::size_t{1});
+    EXPECT_EQ(orchestrator::conversationPin("step3-translation-pin", rt::dateNow()), std::optional<std::string>(std::string(ASTRA)));
+    co_await response.text();
+  }
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("step3 orchestrator: residual translation failures report a content-free reason") {
+  Fixture fixture;
+  co_await fixture.seed({"claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-opus-5-6", "claude-fable-5-2", "claude-sonnet-5-6", "claude-haiku-5-5"};
+  upstream.claude_handler = [](const json::object& body) { return claudeServedSse(std::string(rt::getString(body, "model").value_or("")), "CLAUDE_SERVED"); };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  co_await seedOrchestratorRanking(fixture, {{"claude-opus-5-6", 99}, {"claude-fable-5-2", 98}, {"claude-sonnet-5-6", 97}, {"claude-haiku-5-5", 96}}, rt::dateNow());
+  orchestrator::resetRankingForTest();
+  orchestrator::resetPinsForTest();
+  json::array input;
+  input.push_back(json::object{{"type", "message"}, {"role", "user"},
+                               {"content", json::array{json::object{{"type", "input_image"}, {"image_url", "data:image/png;base64,aGVsbG8="}, {"detail", "high"}}}}});
+  auto context = paid_context("step3-residual-translation");
+  auto response = co_await uos::responses_handler::handleResponses(step3OrchestratorRequest("step3-residual", std::move(input)), &context);
+  EXPECT_EQ(response.status(), 400);
+  EXPECT(upstream.models.empty());
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry);
+  EXPECT_EQ(telemetry->translationFailureReason, std::optional<std::string>("message:content_unsupported"));
+  co_await response.text();
+  co_await rt::sleep(1);
 }

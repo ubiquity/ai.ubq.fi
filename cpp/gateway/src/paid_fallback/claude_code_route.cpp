@@ -240,6 +240,8 @@ namespace uos::paid_fallback::claude_code_route {
       std::unique_ptr<claude::ClaudeCodeError> local;
       try { std::rethrow_exception(failure); } catch (const claude::ClaudeCodeError& error) { local = std::make_unique<claude::ClaudeCodeError>(error); } catch (...) {}
       if (!local) std::rethrow_exception(failure);
+      if (!local->translation_reason.empty() && options.usageContext && options.usageContext->responseTelemetry)
+        options.usageContext->responseTelemetry->translationFailureReason = local->translation_reason;
       if (local->code == "claude_code_upstream_unreachable") {
         const std::function<rt::Task<void>()> record = [account] {
           return provider::health::recordClaudeCodeProviderHealth("upstream_error", std::nullopt, rt::dateNow, std::nullopt, account).wait();

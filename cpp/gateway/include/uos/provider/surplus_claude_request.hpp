@@ -61,5 +61,6 @@ namespace uos::provider::surplus_claude_request {
   std::optional<SurplusClaudeRequest> buildSurplusClaudeRequest(const json::object& body);
   std::optional<SurplusClaudeRequest> buildSurplusClaudeRequest(const json::object& body, std::optional<double> catalogMaxOutputTokens);
   std::optional<SurplusClaudeRequest> buildSurplusClaudeRequest(const json::object& body, std::optional<double> catalogMaxOutputTokens,
-                                                                const SurplusClaudeRequestOptions& options);
+                                                                const SurplusClaudeRequestOptions& options,
+                                                                std::string* failureReason = nullptr);
 }

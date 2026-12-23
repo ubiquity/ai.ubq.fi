@@ -548,6 +548,32 @@ ASYNC_TEST("runWithResponseTelemetry records a precommit terminal time only afte
   EXPECT_EQ(index, std::size_t{5});
 }
 
+ASYNC_TEST("runWithResponseTelemetry clears a recovered translation failure reason only on success") {
+  std::function<rt::Task<rt::Response>(UsageContext)> succeed = [](UsageContext inner) -> rt::Task<rt::Response> {
+    inner.responseTelemetry->translationFailureReason = "message:content_unsupported";
+    co_return rt::Response(rt::BodyInit(std::string("ok")));
+  };
+  rt::Task<rt::Response> successful = telemetry::runWithResponseTelemetry(std::nullopt, succeed);
+  const rt::Response successResponse = co_await std::move(successful);
+  const std::optional<telemetry::ResponseTelemetry> successTelemetry = telemetry::getResponseTelemetry(successResponse);
+  EXPECT_EQ(successTelemetry.has_value(), true);
+  if (!successTelemetry) co_return;
+  EXPECT_EQ(successTelemetry->translationFailureReason, std::nullopt);
+
+  std::function<rt::Task<rt::Response>(UsageContext)> fail = [](UsageContext inner) -> rt::Task<rt::Response> {
+    inner.responseTelemetry->translationFailureReason = "message:content_unsupported";
+    rt::ResponseInit init;
+    init.status = 400;
+    co_return rt::Response(rt::BodyInit(std::string(R"({"error":{"message":"unsupported"}})")), std::move(init));
+  };
+  rt::Task<rt::Response> failed = telemetry::runWithResponseTelemetry(std::nullopt, fail);
+  const rt::Response failureResponse = co_await std::move(failed);
+  const std::optional<telemetry::ResponseTelemetry> failureTelemetry = telemetry::getResponseTelemetry(failureResponse);
+  EXPECT_EQ(failureTelemetry.has_value(), true);
+  if (!failureTelemetry) co_return;
+  EXPECT_EQ(failureTelemetry->translationFailureReason, std::optional<std::string>("message:content_unsupported"));
+}
+
 TEST("event telemetry and incomplete failure kinds match the TS") {
   std::size_t index = 0;
   for (const json::value& vector : section("events")) {

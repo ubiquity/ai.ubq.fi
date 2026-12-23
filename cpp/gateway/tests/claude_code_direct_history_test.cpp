@@ -609,22 +609,32 @@ ASYNC_TEST("the direct route proves codexBody reaches the native Messages adapte
   expectPreparedHistory(fixture.captured.front());
 }
 
-ASYNC_TEST("native signed replay and malformed foreign history still fail closed before transport") {
+ASYNC_TEST("missing native receipts degrade while malformed foreign history still fails closed before transport") {
   auto nativeReasoning = foreignReasoning();
   nativeReasoning["id"] = "rs_resp_fixture_1";
-  auto nativeOutcome = co_await directFailure(codexBody(json::array{nativeReasoning}));
-  EXPECT(nativeOutcome.threw);
-  EXPECT_EQ(nativeOutcome.code, "claude_code_request_invalid");
-  EXPECT_EQ(nativeOutcome.status, 400);
-  EXPECT_EQ(nativeOutcome.calls, 0u);
+  const json::object firstUser{{"type", "message"}, {"role", "user"}, {"content", "synthetic question"}};
+  const json::object secondUser{{"type", "message"}, {"role", "user"}, {"content", "synthetic follow-up"}};
+  AWAIT(nativeOutcome, directCapture(codexBody(json::array{firstUser, nativeReasoning, secondUser})));
+  EXPECT(!nativeOutcome.threw);
+  EXPECT_EQ(nativeOutcome.status, 200.0);
+  ASSERT_EQ(nativeOutcome.calls, 1u);
+  ASSERT_EQ(nativeOutcome.captured.size(), 1u);
+  const std::string nativeWire = rt::jsonStringify(json::value(nativeOutcome.captured.front()));
+  EXPECT(nativeWire.find("synthetic question") != std::string::npos);
+  EXPECT(nativeWire.find("synthetic follow-up") != std::string::npos);
+  EXPECT(nativeWire.find("synthetic-opaque-marker") == std::string::npos);
+  EXPECT(nativeWire.find("encrypted_content") == std::string::npos);
 
   auto nativeCall = foreignCall();
   nativeCall["id"] = "ctc_resp_fixture_1";
-  auto nativeCallOutcome = co_await directFailure(codexBody(json::array{nativeCall, foreignOutput()}));
-  EXPECT(nativeCallOutcome.threw);
-  EXPECT_EQ(nativeCallOutcome.code, "claude_code_request_invalid");
-  EXPECT_EQ(nativeCallOutcome.status, 400);
-  EXPECT_EQ(nativeCallOutcome.calls, 0u);
+  AWAIT(nativeCallOutcome, directCapture(codexBody(json::array{firstUser, nativeCall, foreignOutput(), secondUser})));
+  EXPECT(!nativeCallOutcome.threw);
+  EXPECT_EQ(nativeCallOutcome.status, 200.0);
+  ASSERT_EQ(nativeCallOutcome.captured.size(), 1u);
+  const std::string nativeCallWire = rt::jsonStringify(json::value(nativeCallOutcome.captured.front()));
+  EXPECT(nativeCallWire.find("synthetic freeform input") != std::string::npos);
+  EXPECT(nativeCallWire.find("synthetic output") != std::string::npos);
+  EXPECT(nativeCallWire.find("synthetic freeform input") < nativeCallWire.find("synthetic output"));
 
   auto badReasoning = foreignReasoning();
   badReasoning["summary"] = json::array{json::object{{"type", "output_text"}, {"text", "not a summary part"}}};

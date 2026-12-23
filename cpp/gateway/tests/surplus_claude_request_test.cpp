@@ -505,3 +505,56 @@ TEST("differential: native bodies match the TS module byte for byte") {
   }
 }
 
+
+TEST("Surplus Claude accepts image detail hints in tool results but keeps message images strict") {
+  json::object body = base();
+  body["input"] = json::array{
+    parse(R"({"type":"message","role":"user","content":"look"})"),
+    parse(R"({"type":"function_call","call_id":"call_view","name":"view_image","arguments":"{}"})"),
+    parse(R"({"type":"function_call_output","call_id":"call_view","output":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8=","detail":"high"}]})")
+  };
+  const auto mapped = buildSurplusClaudeRequest(body);
+  ASSERT(mapped);
+  const std::string wire = rt::jsonStringify(json::value(mapped->body));
+  EXPECT(wire.find("\"type\":\"image\"") != std::string::npos);
+  EXPECT(wire.find("\"media_type\":\"image/png\"") != std::string::npos);
+  EXPECT(wire.find("\"data\":\"aGVsbG8=\"") != std::string::npos);
+
+  json::object messageBody = base();
+  messageBody["input"] = json::array{parse(R"({"type":"message","role":"user","content":[{"type":"input_image","image_url":"data:image/png;base64,aGVsbG8=","detail":"high"}]})")};
+  std::string reason;
+  EXPECT(!buildSurplusClaudeRequest(messageBody, std::nullopt, SurplusClaudeRequestOptions{}, &reason));
+  EXPECT_EQ(reason, std::string("message:content_unsupported"));
+}
+
+TEST("Surplus Claude request degrades missing native receipts and keeps public history order") {
+  json::object body = base();
+  body["tools"] = json::array{parse(R"({"type":"function","name":"read_file","parameters":{"type":"object","properties":{},"additionalProperties":false}})")};
+  body["input"] = json::array{
+    parse(R"({"type":"message","role":"user","content":"synthetic question"})"),
+    parse(R"({"type":"reasoning","id":"rs_resp_degraded_0","summary":[{"type":"summary_text","text":"synthetic thought"}],"encrypted_content":null,"content":[]})"),
+    parse(R"({"type":"message","id":"msg_resp_degraded_1","status":"completed","role":"assistant","content":[{"type":"output_text","text":"synthetic answer"}]})"),
+    parse(R"({"type":"function_call","id":"fc_resp_degraded_2","status":"completed","call_id":"call_1","name":"read_file","arguments":"{}"})"),
+    parse(R"({"type":"function_call_output","call_id":"call_1","output":"synthetic result"})"),
+    parse(R"({"type":"message","role":"user","content":"synthetic follow-up"})")
+  };
+  SurplusClaudeRequestOptions options;
+  options.provider = "claude_code";
+  options.reasoningReplayScope = "scope-degraded";
+  std::string reason;
+  const auto result = buildSurplusClaudeRequest(body, std::nullopt, options, &reason);
+  ASSERT(result);
+  EXPECT_EQ(reason, std::string());
+  const std::string wire = rt::jsonStringify(json::value(result->body));
+  EXPECT(wire.find("rs_resp_degraded") == std::string::npos);
+  EXPECT(wire.find("synthetic thought") == std::string::npos);
+  EXPECT(wire.find("synthetic question") != std::string::npos);
+  EXPECT(wire.find("synthetic answer") != std::string::npos);
+  EXPECT(wire.find("synthetic result") != std::string::npos);
+  EXPECT(wire.find("synthetic follow-up") != std::string::npos);
+  EXPECT(wire.find("synthetic question") < wire.find("synthetic answer"));
+  EXPECT(wire.find("synthetic answer") < wire.find("synthetic result"));
+  EXPECT(wire.find("synthetic result") < wire.find("synthetic follow-up"));
+  EXPECT(wire.find("\"type\":\"tool_use\"") != std::string::npos);
+  EXPECT(wire.find("\"type\":\"tool_result\"") != std::string::npos);
+}

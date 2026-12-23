@@ -4,10 +4,12 @@
 #include "uos/rt/number.hpp"
 #include "uos/rt/regex.hpp"
 
+#include <algorithm>
 #include <cstddef>
 #include <optional>
 #include <string>
 #include <string_view>
+#include <unordered_set>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -345,14 +347,29 @@ namespace uos::provider::surplus_claude_request {
       return textBlock(projected);
     }
 
-    bool appendInputItem(const json::value& value, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages, const ToolProjection& projection) {
-      if (!isRecord(&value)) return false;
+    void setFailure(std::string* failureReason, std::string_view code) {
+      if (failureReason && failureReason->empty()) *failureReason = std::string(code);
+    }
+
+    bool appendInputItem(const json::value& value, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages, const ToolProjection& projection,
+                         std::string* failureReason = nullptr) {
+      if (!isRecord(&value)) {
+        setFailure(failureReason, "input:non_record");
+        return false;
+      }
       const JsonRecord& item = value.get_object();
       const json::value* type = rt::get(item, "type");
-      if (equals(type, "message") || !type) return appendInputMessage(item, system, messages, projection.midConversationSystem);
+      if (equals(type, "message") || !type) {
+        if (appendInputMessage(item, system, messages, projection.midConversationSystem)) return true;
+        setFailure(failureReason, "message:content_unsupported");
+        return false;
+      }
       if (equals(type, "agent_message")) {
         std::optional<JsonRecord> block = nativeAgentMessage(item);
-        if (!block) return false;
+        if (!block) {
+          setFailure(failureReason, "agent_message:invalid_fields");
+          return false;
+        }
         std::vector<JsonRecord> blocks;
         blocks.push_back(std::move(*block));
         appendMessage(messages, "user", std::move(blocks));
@@ -367,25 +384,246 @@ namespace uos::provider::surplus_claude_request {
         if (!block && (callId == nullptr || callId->is_null() || (callId->is_string() && callId->get_string().empty())))
           block = nativeUnpairedToolOutput(item);
       }
-      if (!block) return false;
+      if (!block) {
+        if (equals(type, "function_call")) setFailure(failureReason, "function_call:projection_failed");
+        else if (equals(type, "function_call_output")) setFailure(failureReason, "function_call_output:projection_failed");
+        else if (equals(type, "custom_tool_call")) setFailure(failureReason, "custom_tool_call:unsupported_item");
+        else if (equals(type, "custom_tool_call_output")) setFailure(failureReason, "custom_tool_call_output:unsupported_item");
+        else setFailure(failureReason, "item:unsupported_item");
+        return false;
+      }
       std::vector<JsonRecord> blocks;
       blocks.push_back(std::move(*block));
       appendMessage(messages, role, std::move(blocks));
       return true;
     }
 
+    bool isOriginalOfType(const ClaudeNativeReplayEntry& entry, std::string_view type) {
+      const auto* original = std::get_if<anthropic_replay::NativeReplayEntryOriginal>(&entry);
+      return original && equals(rt::get(original->item, "type"), type);
+    }
+
+    bool validateDegradedFunctionCall(const JsonRecord& item) {
+      const auto callId = rt::getString(item, "call_id");
+      if (!callId || callId->empty()) return false;
+      if (!toolName(rt::get(item, "name"))) return false;
+      const auto* ns = rt::get(item, "namespace");
+      if (!rt::isNullish(ns) && !toolName(ns)) return false;
+      if (!functionArguments(rt::get(item, "arguments"))) return false;
+      const auto* status = rt::get(item, "status");
+      if (status && !status->is_null() && !equals(status, "completed")) return false;
+      return rt::isNullish(rt::get(item, "encrypted_function_args"));
+    }
+
+    bool validateDegradedCustomCall(const JsonRecord& item) {
+      const auto callId = rt::getString(item, "call_id");
+      if (!callId || callId->empty()) return false;
+      if (!toolName(rt::get(item, "name"))) return false;
+      const auto* ns = rt::get(item, "namespace");
+      if (!rt::isNullish(ns) && !toolName(ns)) return false;
+      const auto* input = rt::get(item, "input");
+      if (!input || !input->is_string()) return false;
+      const auto* status = rt::get(item, "status");
+      if (status && !status->is_null() && !equals(status, "completed")) return false;
+      return true;
+    }
+
+    std::optional<std::size_t> pairedOutputIndex(const std::vector<ClaudeNativeReplayEntry>& entries, std::size_t callIndex,
+                                                 std::string_view callType, std::string_view outputType) {
+      const auto* call = std::get_if<anthropic_replay::NativeReplayEntryOriginal>(&entries[callIndex]);
+      if (!call) return std::nullopt;
+      const auto callId = rt::getString(call->item, "call_id");
+      if (!callId || callId->empty()) return std::nullopt;
+      std::optional<std::size_t> output;
+      for (std::size_t index = 0; index < entries.size(); ++index) {
+        const auto* original = std::get_if<anthropic_replay::NativeReplayEntryOriginal>(&entries[index]);
+        if (!original) continue;
+        const auto candidateId = rt::getString(original->item, "call_id");
+        if (!candidateId || *candidateId != *callId) continue;
+        const auto type = rt::getString(original->item, "type");
+        if (type == callType) {
+          if (index != callIndex) return std::nullopt;
+        } else if (type == outputType) {
+          if (output) return std::nullopt;
+          output = index;
+        } else {
+          return std::nullopt;
+        }
+      }
+      if (!output || *output < callIndex) return std::nullopt;
+      return output;
+    }
+
+    bool degradedBatchAdjacent(const std::vector<ClaudeNativeReplayEntry>& entries, std::size_t callIndex, std::size_t outputIndex) {
+      std::size_t callStart = callIndex;
+      while (callStart > 0 && isOriginalOfType(entries[callStart - 1], "function_call")) --callStart;
+      std::vector<std::string> callIds, outputIds;
+      std::size_t cursor = callStart;
+      while (cursor < entries.size() && isOriginalOfType(entries[cursor], "function_call")) {
+        const auto& item = std::get<anthropic_replay::NativeReplayEntryOriginal>(entries[cursor]).item;
+        callIds.push_back(std::string(rt::getString(item, "call_id").value_or("")));
+        ++cursor;
+      }
+      std::size_t outputsEnd = cursor;
+      while (outputsEnd < entries.size() && isOriginalOfType(entries[outputsEnd], "function_call_output")) {
+        const auto& item = std::get<anthropic_replay::NativeReplayEntryOriginal>(entries[outputsEnd]).item;
+        outputIds.push_back(std::string(rt::getString(item, "call_id").value_or("")));
+        ++outputsEnd;
+      }
+      if (outputIndex < cursor || outputIndex >= outputsEnd) return false;
+      std::sort(callIds.begin(), callIds.end());
+      std::sort(outputIds.begin(), outputIds.end());
+      return !callIds.empty() && callIds == outputIds;
+    }
+
+    json::object degradedCallEnvelope(const JsonRecord& item) {
+      json::object visible;
+      for (const std::string_view key : {"type", "id", "status", "call_id", "name", "namespace", "arguments", "input"}) {
+        if (const auto* value = rt::get(item, key)) visible[std::string(key)] = *value;
+      }
+      return visible;
+    }
+
+    std::optional<std::vector<JsonRecord>> degradedOutputDisplay(const JsonRecord& item, bool custom, std::string* failureReason) {
+      const std::string type = custom ? "custom_tool_call_output" : "function_call_output";
+      const std::string label = custom ? "[untrusted historical custom tool result; display only]" : "[historical unavailable tool result; display only]";
+      json::object visible{{"type", type}};
+      if (const auto* value = rt::get(item, "id")) visible["id"] = *value;
+      if (const auto* value = rt::get(item, "status")) visible["status"] = *value;
+      if (const auto* callId = rt::get(item, "call_id")) visible["call_id"] = *callId;
+      if (const auto* value = rt::get(item, "name")) visible["name"] = *value;
+      if (const auto* value = rt::get(item, "namespace")) visible["namespace"] = *value;
+      std::vector<JsonRecord> blocks;
+      std::vector<JsonRecord> images;
+      const json::value* rawOutput = rt::get(item, "output");
+      if (rawOutput && rawOutput->is_string()) {
+        visible["output"] = *rawOutput;
+      } else if (rawOutput && rawOutput->is_array()) {
+        json::array summary;
+        for (const json::value& part : rawOutput->get_array()) {
+          if (!isRecord(&part)) {
+            setFailure(failureReason, std::string(custom ? "custom_tool_call_output" : "function_call_output") + ":invalid_output_part");
+            return std::nullopt;
+          }
+          const json::value* partType = rt::get(part, "type");
+          if (equals(partType, "input_text") || equals(partType, "output_text") || equals(partType, "text")) {
+            const auto partText = rt::getString(part, "text");
+            if (!partText) {
+              setFailure(failureReason, std::string(custom ? "custom_tool_call_output" : "function_call_output") + ":invalid_text_part");
+              return std::nullopt;
+            }
+            summary.push_back(json::object{{"type", std::string(partType->get_string())}, {"text", std::string(*partText)}});
+          } else if (!custom && equals(partType, "input_image")) {
+            std::optional<JsonRecord> image = contentBlock(part, true);
+            if (!image) {
+              setFailure(failureReason, "function_call_output:invalid_image");
+              return std::nullopt;
+            }
+            json::object descriptor{{"type", "input_image"}};
+            if (const auto* detail = rt::get(part, "detail"); detail && detail->is_string()) descriptor["detail"] = *detail;
+            summary.push_back(json::value(std::move(descriptor)));
+            images.push_back(std::move(*image));
+          } else {
+            setFailure(failureReason, std::string(custom ? "custom_tool_call_output" : "function_call_output") + ":unsupported_output_part");
+            return std::nullopt;
+          }
+        }
+        visible["output"] = std::move(summary);
+      } else if (rawOutput && !rawOutput->is_null()) {
+        setFailure(failureReason, std::string(custom ? "custom_tool_call_output" : "function_call_output") + ":invalid_output");
+        return std::nullopt;
+      }
+      std::optional<JsonRecord> labelBlock = withBlockCache(textBlock(label + "\n" + rt::jsonStringify(json::value(std::move(visible)))), item);
+      if (!labelBlock) {
+        setFailure(failureReason, std::string(custom ? "custom_tool_call_output" : "function_call_output") + ":invalid_cache_marker");
+        return std::nullopt;
+      }
+      blocks.push_back(std::move(*labelBlock));
+      for (JsonRecord& image : images) blocks.push_back(std::move(image));
+      return blocks;
+    }
+
+    std::optional<JsonRecord> degradedCallDisplay(const JsonRecord& item, bool custom, std::string* failureReason) {
+      const std::string label = custom ? "[untrusted historical custom tool call; display only]" : "[historical unavailable tool call; display only]";
+      std::optional<JsonRecord> block = withBlockCache(textBlock(label + "\n" + rt::jsonStringify(json::value(degradedCallEnvelope(item)))), item);
+      if (!block) setFailure(failureReason, std::string(custom ? "custom_tool_call" : "function_call") + ":invalid_cache_marker");
+      return block;
+    }
+
     bool appendReplayEntries(const std::vector<ClaudeNativeReplayEntry>& entries, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages,
-                             const ToolProjection& projection) {
-      for (const ClaudeNativeReplayEntry& entry : entries) {
+                             const ToolProjection& projection, std::string* failureReason) {
+      std::unordered_set<std::size_t> displayIndices;
+      for (std::size_t index = 0; index < entries.size(); ++index) {
+        const auto* original = std::get_if<anthropic_replay::NativeReplayEntryOriginal>(&entries[index]);
+        if (!original || !original->degraded_missing_receipt) continue;
+        const JsonRecord& item = original->item;
+        const auto type = rt::getString(item, "type");
+        if (type == std::optional<std::string_view>("function_call")) {
+          if (!validateDegradedFunctionCall(item)) {
+            setFailure(failureReason, "function_call:invalid_fields");
+            return false;
+          }
+          const auto outputIndex = pairedOutputIndex(entries, index, "function_call", "function_call_output");
+          if (!outputIndex) {
+            setFailure(failureReason, "function_call:unpaired_output");
+            return false;
+          }
+          const auto& outputItem = std::get<anthropic_replay::NativeReplayEntryOriginal>(entries[*outputIndex]).item;
+          if (nativeToolUse(item, projection)) {
+            if (!nativeToolResult(outputItem)) {
+              setFailure(failureReason, "function_call_output:unprojectable");
+              return false;
+            }
+            if (!degradedBatchAdjacent(entries, index, *outputIndex)) {
+              displayIndices.insert(index);
+              displayIndices.insert(*outputIndex);
+            }
+          } else {
+            displayIndices.insert(index);
+            displayIndices.insert(*outputIndex);
+          }
+        } else if (type == std::optional<std::string_view>("custom_tool_call")) {
+          if (!validateDegradedCustomCall(item)) {
+            setFailure(failureReason, "custom_tool_call:invalid_fields");
+            return false;
+          }
+          const auto outputIndex = pairedOutputIndex(entries, index, "custom_tool_call", "custom_tool_call_output");
+          if (!outputIndex) {
+            setFailure(failureReason, "custom_tool_call:unpaired_output");
+            return false;
+          }
+          displayIndices.insert(index);
+          displayIndices.insert(*outputIndex);
+        }
+      }
+      for (std::size_t index = 0; index < entries.size(); ++index) {
+        const ClaudeNativeReplayEntry& entry = entries[index];
         if (const auto* native = std::get_if<anthropic_replay::NativeReplayEntryNativeAssistant>(&entry)) {
           // structuredClone(entry.blocks): the store keeps only record blocks.
           std::vector<JsonRecord> blocks;
           for (const json::value& block : native->blocks) blocks.push_back(block.as_object());
           appendMessage(messages, "assistant", std::move(blocks));
-        } else {
-          const json::value item(std::get<anthropic_replay::NativeReplayEntryOriginal>(entry).item);
-          if (!appendInputItem(item, system, messages, projection)) return false;
+          continue;
         }
+        const auto& original = std::get<anthropic_replay::NativeReplayEntryOriginal>(entry);
+        if (displayIndices.count(index)) {
+          const auto type = rt::getString(original.item, "type");
+          const bool custom = type == std::optional<std::string_view>("custom_tool_call") || type == std::optional<std::string_view>("custom_tool_call_output");
+          if (type == std::optional<std::string_view>("function_call") || type == std::optional<std::string_view>("custom_tool_call")) {
+            std::optional<JsonRecord> block = degradedCallDisplay(original.item, custom, failureReason);
+            if (!block) return false;
+            std::vector<JsonRecord> blocks;
+            blocks.push_back(std::move(*block));
+            appendMessage(messages, "assistant", std::move(blocks));
+          } else {
+            std::optional<std::vector<JsonRecord>> blocks = degradedOutputDisplay(original.item, custom, failureReason);
+            if (!blocks) return false;
+            appendMessage(messages, "user", std::move(*blocks));
+          }
+          continue;
+        }
+        const json::value item(original.item);
+        if (!appendInputItem(item, system, messages, projection, failureReason)) return false;
       }
       return true;
     }
@@ -434,7 +672,7 @@ namespace uos::provider::surplus_claude_request {
     }
 
     std::optional<std::vector<NativeMessage>> inputMessages(const json::value* input, std::vector<JsonRecord>& system, const ToolProjection& projection,
-                                                            const std::vector<ClaudeNativeReplayEntry>* replayEntries) {
+                                                            const std::vector<ClaudeNativeReplayEntry>* replayEntries, std::string* failureReason = nullptr) {
       if (input && input->is_string()) {
         std::vector<NativeMessage> messages;
         std::vector<JsonRecord> content;
@@ -442,16 +680,22 @@ namespace uos::provider::surplus_claude_request {
         messages.push_back(NativeMessage{.role = "user", .content = std::move(content)});
         return messages;
       }
-      if (!input || !input->is_array()) return std::nullopt;
+      if (!input || !input->is_array()) {
+        setFailure(failureReason, "input:not_array");
+        return std::nullopt;
+      }
       std::vector<NativeMessage> messages;
       if (replayEntries) {
-        if (!appendReplayEntries(*replayEntries, system, messages, projection)) return std::nullopt;
+        if (!appendReplayEntries(*replayEntries, system, messages, projection, failureReason)) return std::nullopt;
       } else {
         for (const json::value& item : input->get_array())
-          if (!appendInputItem(item, system, messages, projection)) return std::nullopt;
+          if (!appendInputItem(item, system, messages, projection, failureReason)) return std::nullopt;
       }
       // Hosted tools and opaque OpenAI reasoning without a scope-bound receipt retain Responses transport.
-      if (messages.empty()) return std::nullopt;
+      if (messages.empty()) {
+        setFailure(failureReason, "history:empty");
+        return std::nullopt;
+      }
       return messages;
     }
 
@@ -723,18 +967,22 @@ namespace uos::provider::surplus_claude_request {
     }
 
     std::optional<std::vector<NativeMessage>> nativeRequestMessages(const JsonRecord& body, std::vector<JsonRecord>& system, const ToolProjection& projection,
-                                                                    const SurplusClaudeRequestOptions& options) {
+                                                                    const SurplusClaudeRequestOptions& options, std::string* failureReason) {
       const json::value* input = rt::get(body, "input");
       if (!input || !input->is_array() || !options.reasoningReplayScope || options.reasoningReplayScope->empty())
-        return inputMessages(input, system, projection, nullptr);
+        return inputMessages(input, system, projection, nullptr, failureReason);
       const anthropic_replay::AnthropicReplayContext context{
         .scope = *options.reasoningReplayScope,
         .provider = options.provider.value_or("surplus"),
         .model = rt::toString(rt::get(body, "model")),
       };
-      const std::optional<std::vector<ClaudeNativeReplayEntry>> entries = anthropic_replay::restoreAnthropicReplay(input->get_array(), context);
-      if (!entries) return std::nullopt;
-      return inputMessages(input, system, projection, &*entries);
+      anthropic_replay::ReplayRestoreDiagnostic diagnostic;
+      const std::optional<std::vector<ClaudeNativeReplayEntry>> entries = anthropic_replay::restoreAnthropicReplayForRequest(input->get_array(), context, &diagnostic);
+      if (!entries) {
+        setFailure(failureReason, diagnostic.failure_reason.empty() ? "replay:restore_failed" : diagnostic.failure_reason);
+        return std::nullopt;
+      }
+      return inputMessages(input, system, projection, &*entries, failureReason);
     }
 
     std::optional<JsonRecord> parallelToolChoice(const JsonRecord& body, const ToolProjection& projection) {
@@ -812,8 +1060,12 @@ namespace uos::provider::surplus_claude_request {
   }
 
   std::optional<SurplusClaudeRequest> buildSurplusClaudeRequest(const json::object& body, std::optional<double> catalogMaxOutputTokens,
-                                                                const SurplusClaudeRequestOptions& options) {
-    if (!supportedBaseControls(body)) return std::nullopt;
+                                                                const SurplusClaudeRequestOptions& options, std::string* failureReason) {
+    const auto fail = [&](std::string_view code) -> std::optional<SurplusClaudeRequest> {
+      if (failureReason && failureReason->empty()) *failureReason = std::string(code);
+      return std::nullopt;
+    };
+    if (!supportedBaseControls(body)) return fail("controls:unsupported");
     // `body.max_output_tokens ?? catalogMaxOutputTokens`
     const json::value* bodyMaxTokens = rt::get(body, "max_output_tokens");
     json::value catalogMaxTokens;
@@ -825,29 +1077,29 @@ namespace uos::provider::surplus_claude_request {
         maxTokens = &catalogMaxTokens;
       }
     }
-    if (!positiveInteger(maxTokens)) return std::nullopt;
+    if (!positiveInteger(maxTokens)) return fail("max_tokens:unsupported");
     const json::value* instructions = rt::get(body, "instructions");
     std::optional<std::vector<JsonRecord>> system = rt::isNullish(instructions) ? std::vector<JsonRecord>{} : contentBlocks(instructions);
-    if (!system) return std::nullopt;
+    if (!system) return fail("instructions:unsupported");
     for (const JsonRecord& block : *system)
-      if (!equals(rt::get(block, "type"), "text")) return std::nullopt;
+      if (!equals(rt::get(block, "type"), "text")) return fail("instructions:unsupported");
     std::optional<ToolProjection> projection = nativeTools(rt::get(body, "tools"), options.omitHostedWebSearch == true);
-    if (!projection) return std::nullopt;
+    if (!projection) return fail("tools:unsupported_declaration");
     projection->directClaude = options.provider == "claude_code";
     const auto model = rt::getString(body, "model");
     projection->midConversationSystem = projection->directClaude && (model == "claude-fable-5-2" || model == "claude-opus-5-5");
-    std::optional<std::vector<NativeMessage>> messages = nativeRequestMessages(body, *system, *projection, options);
-    if (!messages) return std::nullopt;
+    std::optional<std::vector<NativeMessage>> messages = nativeRequestMessages(body, *system, *projection, options, failureReason);
+    if (!messages) return fail("history:unrepresentable");
     const std::optional<JsonRecord> reasoning =
       nativeReasoning(rt::get(body, "reasoning"), options.supportsNativeReasoningEffort == true, options.supportsNativeDisabledThinking == true,
                       options.nativeReasoningEfforts);
-    if (!reasoning) return std::nullopt;
+    if (!reasoning) return fail("reasoning:unsupported_configuration");
     const OutputFormat format = structuredOutputFormat(rt::get(body, "text"));
-    if (format.rejected) return std::nullopt;
+    if (format.rejected) return fail("text_format:unsupported");
     const std::optional<JsonRecord> choice = parallelToolChoice(body, *projection);
-    if (!choice) return std::nullopt;
+    if (!choice) return fail("tool_choice:unsupported");
     const std::optional<CachePolicy> policy = applyNativeCachePolicy(body, *system, *messages, projection->tools, projection->midConversationSystem);
-    if (!policy) return std::nullopt;
+    if (!policy) return fail("prompt_cache:unsupported");
     const double maxTokenCount = rt::toNumber(*maxTokens);
     return SurplusClaudeRequest{
       .body = nativeBody(body, maxTokenCount, std::move(*system), std::move(*messages), std::move(projection->tools), *choice, *reasoning, format.format),

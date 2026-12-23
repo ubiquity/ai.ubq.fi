@@ -111,8 +111,9 @@ namespace uos::provider::claude_code {
       if (!history) return 0;
       json::array& input = *history;
 
-      const auto invalid = [] {
-        throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400);
+      const auto invalid = [](std::string_view reason = "foreign_history:invalid") {
+        throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400,
+                              std::nullopt, std::string(reason));
       };
       const auto onlyFields = [](const json::object& object, std::initializer_list<std::string_view> allowed) {
         for (const std::string& key : rt::objectKeys(object)) {
@@ -226,27 +227,27 @@ namespace uos::provider::claude_code {
         const std::string_view typeText(type->get_string());
         if (typeText == "reasoning" && foreignReasoningId(rt::get(object, "id"))) {
           const std::string foreignId(rt::get(object, "id")->get_string());
-          if (!seenForeignIds.insert(foreignId).second) invalid();
-          if (!onlyFields(object, {"type", "id", "status", "encrypted_content", "summary", "content"})) invalid();
-          if (!completedStatus(rt::get(object, "status"))) invalid();
+          if (!seenForeignIds.insert(foreignId).second) invalid("reasoning:duplicate_id");
+          if (!onlyFields(object, {"type", "id", "status", "encrypted_content", "summary", "content"})) invalid("reasoning:invalid_fields");
+          if (!completedStatus(rt::get(object, "status"))) invalid("reasoning:non_completed_status");
           const json::value* encrypted = rt::get(object, "encrypted_content");
-          if (!rt::isNullish(encrypted) && !encrypted->is_string()) invalid();
+          if (!rt::isNullish(encrypted) && !encrypted->is_string()) invalid("reasoning:invalid_encrypted_content");
           const json::array* summary = rt::getArray(object, "summary");
-          if (!summary) invalid();
+          if (!summary) invalid("reasoning:missing_summary");
           json::array content{textBlock(DIRECT_REASONING_HISTORY_LABEL)};
           for (const json::value& part : *summary) {
-            if (!rt::isRecord(part) || !onlyFields(part.get_object(), {"type", "text"})) invalid();
+            if (!rt::isRecord(part) || !onlyFields(part.get_object(), {"type", "text"})) invalid("reasoning:invalid_summary_part");
             const json::value* partType = rt::get(part, "type");
             const json::value* partText = rt::get(part, "text");
             if (partType == nullptr || !partType->is_string() || partType->get_string() != "summary_text" || partText == nullptr ||
                 !partText->is_string())
-              invalid();
+              invalid("reasoning:invalid_summary_part");
             if (!partText->get_string().empty()) content.push_back(textBlock(partText->get_string()));
           }
           if (const json::value* reasoningContent = rt::get(object, "content")) {
             if (!reasoningContent->is_null() &&
                 (!reasoningContent->is_array() || !reasoningContent->get_array().empty()))
-              invalid();
+              invalid("reasoning:invalid_content");
           }
           if (content.size() == 1) emptySummaries.push_back(index);
           else input[index] = message("user", std::move(content));
@@ -254,16 +255,16 @@ namespace uos::provider::claude_code {
         }
         if (typeText == "custom_tool_call" && foreignCustomCallId(rt::get(object, "id"))) {
           const std::string foreignId(rt::get(object, "id")->get_string());
-          if (!seenForeignIds.insert(foreignId).second) invalid();
-          if (!onlyFields(object, {"type", "id", "status", "call_id", "name", "input", "namespace"})) invalid();
-          if (!completedStatus(rt::get(object, "status"))) invalid();
+          if (!seenForeignIds.insert(foreignId).second) invalid("custom_tool_call:duplicate_id");
+          if (!onlyFields(object, {"type", "id", "status", "call_id", "name", "input", "namespace"})) invalid("custom_tool_call:invalid_fields");
+          if (!completedStatus(rt::get(object, "status"))) invalid("custom_tool_call:non_completed_status");
           const json::value* callId = rt::get(object, "call_id");
           const json::value* name = rt::get(object, "name");
           const json::value* callInput = rt::get(object, "input");
           const json::value* namespaceValue = rt::get(object, "namespace");
           if (callId == nullptr || !callId->is_string() || callId->get_string().empty() || name == nullptr || !name->is_string() ||
               callInput == nullptr || !callInput->is_string() || (!rt::isNullish(namespaceValue) && !namespaceValue->is_string()))
-            invalid();
+            invalid("custom_tool_call:invalid_fields");
           historicalCalls.push_back(index);
           continue;
         }
@@ -277,20 +278,20 @@ namespace uos::provider::claude_code {
           static const rt::Regex VALID_TOOL_NAME("^[A-Za-z0-9_-]{1,64}$");
           const auto args = rt::getString(object, "arguments");
           if (!completedStatus(rt::get(object, "status")) || !args || !VALID_TOOL_NAME.test(*ns) || !VALID_TOOL_NAME.test(*name) ||
-              rt::getString(object, "call_id").value_or("").empty() || !rt::isNullish(rt::get(object, "encrypted_function_args"))) invalid();
+              rt::getString(object, "call_id").value_or("").empty() || !rt::isNullish(rt::get(object, "encrypted_function_args"))) invalid("function_call:invalid_fields");
           // Older no-argument calls sometimes contain an empty string. This
           // display-only envelope preserves it literally, without inferring {}.
           if (!args->empty()) {
             bool validArguments = false;
             try { validArguments = rt::jsonParse(*args).is_object(); } catch (const rt::JsError&) {}
-            if (!validArguments) invalid();
+            if (!validArguments) invalid("function_call:invalid_arguments");
           }
           historicalCalls.push_back(index);
         }
         if (typeText == "custom_tool_call_output" && foreignCustomOutputId(rt::get(object, "id"))) foreignOutputs.push_back(index);
       }
 
-      if (historicalCalls.empty() && !foreignOutputs.empty()) invalid();
+      if (historicalCalls.empty() && !foreignOutputs.empty()) invalid("custom_tool_call_output:unpaired_output");
       // Index correlation IDs once. Long sessions can contain thousands of tool
       // calls. Include all item types so a reused ID can never bind an unrelated result.
       std::unordered_map<std::string, std::vector<std::size_t>> occurrences;
@@ -304,20 +305,20 @@ namespace uos::provider::claude_code {
         const json::object& call = input[callIndex].get_object();
         const std::string callId(call.at("call_id").get_string());
         const auto& matching = occurrences.at(callId);
-        if (matching.size() != 2 || matching.front() != callIndex) invalid();
+        if (matching.size() != 2 || matching.front() != callIndex) invalid("function_call:unpaired_output");
         const std::size_t outputIndex = matching.back();
         const json::value& outputValue = input[outputIndex];
-        if (!utils::isRecord(outputValue)) invalid();
+        if (!utils::isRecord(outputValue)) invalid("function_call_output:non_record");
         const json::object& output = outputValue.get_object();
         if (rt::getString(call, "type") == "function_call") {
           // A prior turn can contain tools that the client has since withdrawn.
           // Keep the matched call and result in order as text. Building fresh
           // envelopes prevents SDK metadata from becoming model-visible.
           if (outputIndex >= lastUserTurn || rt::getString(output, "type") != "function_call_output" ||
-              !completedStatus(rt::get(output, "status"))) invalid();
+              !completedStatus(rt::get(output, "status"))) invalid("function_call_output:invalid_pair");
           const auto* raw = rt::get(output, "output");
           const std::optional<HistoricalFunctionOutput> projectedOutput = historicalFunctionOutput(raw);
-          if (!projectedOutput) invalid();
+          if (!projectedOutput) invalid("function_call_output:invalid_payload");
           json::object visibleCall{{"name", call.at("name")}, {"namespace", call.at("namespace")},
                                    {"call_id", callId}, {"arguments", call.at("arguments")}};
           json::object visibleResult{{"call_id", callId}};
@@ -333,7 +334,7 @@ namespace uos::provider::claude_code {
           input[outputIndex] = message("user", std::move(resultBlocks));
           continue;
         }
-        if (!onlyFields(output, {"type", "call_id", "output", "id", "status", "name", "namespace"})) invalid();
+        if (!onlyFields(output, {"type", "call_id", "output", "id", "status", "name", "namespace"})) invalid("custom_tool_call_output:invalid_fields");
         const json::value* outputType = rt::get(output, "type");
         const json::value* outputCallId = rt::get(output, "call_id");
         const json::value* rawOutput = rt::get(output, "output");
@@ -345,10 +346,10 @@ namespace uos::provider::claude_code {
             outputCallId == nullptr || !outputCallId->is_string() || outputCallId->get_string() != callId ||
             !validOutputPayload(rawOutput) || (outputId != nullptr && !foreignCustomOutputId(outputId)) || !completedStatus(outputStatus) ||
             (outputName != nullptr && !outputName->is_string()) || (!rt::isNullish(outputNamespace) && !outputNamespace->is_string()))
-          invalid();
+          invalid("custom_tool_call_output:invalid_fields");
         if (outputId != nullptr) {
           const std::string foreignOutputId(outputId->get_string());
-          if (!seenForeignIds.insert(foreignOutputId).second) invalid();
+          if (!seenForeignIds.insert(foreignOutputId).second) invalid("custom_tool_call_output:duplicate_id");
         }
         pairedOutputs.insert(outputIndex);
 
@@ -364,7 +365,7 @@ namespace uos::provider::claude_code {
                                                                         rt::jsonStringify(input[outputIndex]))});
       }
       for (const std::size_t index : foreignOutputs)
-        if (!pairedOutputs.contains(index)) invalid();
+        if (!pairedOutputs.contains(index)) invalid("custom_tool_call_output:unpaired_output");
 
       // An opaque-only foreign item has no public history to forward. Remove all
       // such items in one pass, preserving the relative order of the rest.
@@ -844,8 +845,12 @@ namespace uos::provider::claude_code {
     return headers;
   }
 
-  std::optional<surplus_claude_request::SurplusClaudeRequest> buildClaudeCodeRequest(const json::object& body, const BuildClaudeCodeRequestOptions& options) {
-    if (!surplus_claude_request::isSurplusClaudeModel(rt::get(body, "model"))) return std::nullopt;
+  std::optional<surplus_claude_request::SurplusClaudeRequest> buildClaudeCodeRequest(const json::object& body, const BuildClaudeCodeRequestOptions& options,
+                                                                                      std::string* failureReason) {
+    if (!surplus_claude_request::isSurplusClaudeModel(rt::get(body, "model"))) {
+      if (failureReason && failureReason->empty()) *failureReason = "model:unsupported";
+      return std::nullopt;
+    }
     std::optional<double> maxOutputTokens;
     if (rt::get(body, "max_output_tokens") == nullptr) maxOutputTokens = options.maxOutputTokens.value_or(CLAUDE_CODE_DEFAULT_MAX_OUTPUT_TOKENS);
     surplus_claude_request::SurplusClaudeRequestOptions builderOptions;
@@ -859,8 +864,12 @@ namespace uos::provider::claude_code {
     // Codex advertises hosted web_search by default; the direct Messages lane
     // has no equivalent server tool and must not reject the whole turn.
     builderOptions.omitHostedWebSearch = true;
-    std::optional<surplus_claude_request::SurplusClaudeRequest> built = surplus_claude_request::buildSurplusClaudeRequest(body, maxOutputTokens, builderOptions);
-    if (!built) return std::nullopt;
+    std::string reason;
+    std::optional<surplus_claude_request::SurplusClaudeRequest> built = surplus_claude_request::buildSurplusClaudeRequest(body, maxOutputTokens, builderOptions, &reason);
+    if (!built) {
+      if (failureReason && failureReason->empty()) *failureReason = reason.empty() ? "claude_code:not_representable" : reason;
+      return std::nullopt;
+    }
     // `prompt_cache_key` is a reseller-router affinity hint with no place in the
     // native Messages contract, so it never reaches the direct route.
     json::object nativeBody = built->body;
@@ -973,11 +982,17 @@ namespace uos::provider::claude_code {
       // Only the subscription lane carries the native attribution; a Console API
       // key request must stay a plain API request.
       buildOptions.systemAttribution = credential.kind == "oauth";
-      native = buildClaudeCodeRequest(*object, buildOptions);
+      std::string translation_reason;
+      native = buildClaudeCodeRequest(*object, buildOptions, &translation_reason);
       if (native) preserveHistoricalToolOrder(*object, historyBoundary, native->body);
+      if (!native) {
+        throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400,
+                              std::nullopt, translation_reason.empty() ? "claude_code:not_representable" : translation_reason);
+      }
     }
     if (!native) {
-      throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400);
+      throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400,
+                            std::nullopt, "body:non_object");
     }
 
     std::string encodedBody;

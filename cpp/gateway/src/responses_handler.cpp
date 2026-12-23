@@ -1567,6 +1567,12 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     telemetry->orchestratorDecision = std::move(decision);
   }
 
+  const auto candidateRank = [&](std::string_view model) -> std::size_t {
+    for (std::size_t index = 0; index < candidates.size(); ++index)
+      if (candidates[index] && candidates[index]->id == model) return index;
+    return candidates.size();
+  };
+  std::optional<std::size_t> highestTranslationFailureRank;
   auto cooldowns = co_await loadCooldowns(&candidates);
 
   std::vector<std::string> attempts;
@@ -1628,6 +1634,10 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       attempts.push_back(token);
       mark_candidate(plan_index, "attempted", failureClassName(attempt.failure_class));
       openai_telemetry::recordAttemptedProvider(usageContext, token);
+      if (attempt.failure_class == FailureClass::translation) {
+        const std::size_t rank = candidateRank(model);
+        if (!highestTranslationFailureRank || rank < *highestTranslationFailureRank) highestTranslationFailureRank = rank;
+      }
     }
 
     if (attempt.disposition == AttemptDisposition::delivered) {
@@ -1635,7 +1645,10 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       attempts.push_back(served_token);
       mark_candidate(plan_index, "served", "");
       openai_telemetry::recordAttemptedProvider(usageContext, served_token);
-      recordConversationPin(key, model, rt::dateNow());
+      // A lower-ranked fallback caused by a higher-ranked translation failure
+      // must not pin itself ahead of that candidate on the next turn.
+      const bool translation_fallback = highestTranslationFailureRank && candidateRank(model) > *highestTranslationFailureRank;
+      if (!translation_fallback) recordConversationPin(key, model, rt::dateNow());
       if (telemetry) {
         telemetry->provider = providerRoute(candidate_value->provider);
         if (fallback_reason) telemetry->fallbackReason = fallback_reason;

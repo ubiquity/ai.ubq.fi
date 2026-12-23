@@ -1,6 +1,7 @@
 #pragma once
 #include "uos/rt/ordered.hpp"
 #include "uos/rt/prelude.hpp"
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -19,7 +20,17 @@ namespace uos::provider::anthropic_replay {
   struct NativeReplayEntryOriginal {
     static constexpr std::string_view type = "original";
     json::object item;
+    // True when a native replay receipt was missing/expired and the public
+    // item is being degraded into ordinary history for a Claude request.
+    bool degraded_missing_receipt = false;
     friend bool operator==(const NativeReplayEntryOriginal&, const NativeReplayEntryOriginal&) = default;
+  };
+
+  // Content-free diagnostic for request-building replay restoration. Reasons use
+  // "<item_type>:<branch>" and never contain conversation content.
+  struct ReplayRestoreDiagnostic {
+    std::string failure_reason;
+    std::size_t degraded_missing_receipts = 0;
   };
   struct NativeReplayEntryNativeAssistant {
     static constexpr std::string_view type = "native_assistant";
@@ -75,6 +86,11 @@ namespace uos::provider::anthropic_replay {
 
     bool remember(const ReplayPublication& publication) const;
     std::optional<std::vector<NativeReplayEntry>> restore(const json::array& input, const AnthropicReplayContext& context) const;
+    // Request-building variant: a missing or expired receipt degrades native
+    // history (unverifiable reasoning is dropped; public messages and tool items
+    // stay marked as degraded) while live receipts keep strict validation.
+    std::optional<std::vector<NativeReplayEntry>> restoreForRequest(const json::array& input, const AnthropicReplayContext& context,
+                                                                   ReplayRestoreDiagnostic* diagnostic = nullptr) const;
     bool rememberChat(const ChatReplayPublication& publication) const;
     std::optional<std::vector<AnthropicChatReplayEntry>> restoreChat(const json::array& input, const AnthropicReplayContext& context) const;
 
@@ -86,6 +102,8 @@ namespace uos::provider::anthropic_replay {
 
   bool rememberAnthropicReplay(const ReplayPublication& publication);
   std::optional<std::vector<NativeReplayEntry>> restoreAnthropicReplay(const json::array& input, const AnthropicReplayContext& context);
+  std::optional<std::vector<NativeReplayEntry>> restoreAnthropicReplayForRequest(const json::array& input, const AnthropicReplayContext& context,
+                                                                               ReplayRestoreDiagnostic* diagnostic = nullptr);
   bool rememberAnthropicChatReplay(const ChatReplayPublication& publication);
   std::optional<std::vector<AnthropicChatReplayEntry>> restoreAnthropicChatReplay(const json::array& input, const AnthropicReplayContext& context);
 }
