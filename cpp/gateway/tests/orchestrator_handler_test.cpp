@@ -3879,14 +3879,9 @@ ASYNC_TEST("Claude Chat omits empty system blocks for direct and orchestrated re
   EXPECT(upstream.paid.empty());
 }
 
-ASYNC_TEST("direct Claude Chat rejects an unsupported configured none effort before transport") {
+ASYNC_TEST("direct Claude Chat rejects an explicitly requested unsupported none effort before transport") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA)}, false, true);
-  auto reading = fixture.store->get(uos::runtime_config::RUNTIME_CONFIG_V2_KEY);
-  auto runtime = (co_await std::move(reading)).value.toJson();
-  runtime.as_object()["default_reasoning_effort"] = "none";
-  co_await fixture.put(uos::runtime_config::RUNTIME_CONFIG_V2_KEY, runtime);
-  uos::runtime_config::resetRuntimeConfigCacheForTest();
   FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
   upstream.claude_models = {"claude-opus-5-6"};
   int claudeDispatches = 0;
@@ -3896,6 +3891,7 @@ ASYNC_TEST("direct Claude Chat rejects an unsupported configured none effort bef
   };
   const rt::GlobalFetchOverride fetch(upstream.fetch);
   const json::object body{{"model", "claude-opus-5-6"},
+                          {"reasoning_effort", "none"},
                           {"messages", json::array{json::object{{"role", "user"}, {"content", "hello"}}}}};
   const rt::Request req("https://ai.ubq.fi/v1/chat/completions",
     {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});

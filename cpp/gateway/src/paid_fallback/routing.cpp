@@ -394,7 +394,8 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
       auto task = health::fetchTemporaryFreeSurplusRoutedResponses(body, freeOptions); auto awaitedResult2 = co_await std::move(task); co_return awaitedResult2;
     }
   }
-  claude_code_route::SubscriptionOptions subscriptionOptions{.model = options.model, .signal = options.signal, .usageContext = options.usageContext};
+  claude_code_route::SubscriptionOptions subscriptionOptions{.model = options.model, .signal = options.signal, .usageContext = options.usageContext,
+    .defaultReasoningEffort = options.defaultReasoningEffort};
   auto subscriptionTask = claude_code_route::attemptClaudeCodeSubscription(body, subscriptionOptions);
   const auto subscription = co_await std::move(subscriptionTask);
   auto allowedForCatalogs = options.allowedPaidProviders;

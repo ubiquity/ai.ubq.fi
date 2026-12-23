@@ -2,6 +2,7 @@
 #include "tests/helpers/openai_compat_harness.hpp"
 #include "uos/chat/envelope.hpp"
 #include "uos/config.hpp"
+#include "uos/defaults.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
@@ -78,6 +79,7 @@ namespace {
     std::size_t codexCalls = 0;
     json::object codexBody;
     bool paidCatalogMatch = false;
+    bool supportsDisabledThinking = false;
     std::function<rt::Response()> claudeReply = claudeSuccess;
     rt::GlobalFetchOverride fetch{h::createFetchMock([this](std::string url, std::optional<std::string> body, rt::RequestInit init) {
       return rt::fulfilledTask(reply(url, body, init));
@@ -100,8 +102,10 @@ namespace {
     rt::Response reply(const std::string& url, const std::optional<std::string>& text, const rt::RequestInit& init) {
       if (url.starts_with("https://chatgpt.com/") || url.starts_with("https://auth.openai.com/")) ++codexCalls;
       if (url.starts_with("https://api.anthropic.com/v1/models")) {
+        const json::object thinkingTypes{{"adaptive", json::object{{"supported", true}}},
+                                         {"disabled", json::object{{"supported", supportsDisabledThinking}}}};
         const json::object caps{{"effort", json::object{{"supported", true}, {"high", json::object{{"supported", true}}}}},
-          {"thinking", json::object{{"types", json::object{{"adaptive", json::object{{"supported", true}}}}}}}};
+          {"thinking", json::object{{"types", thinkingTypes}}}};
         return rt::Response::json(json::object{{"data", json::array{json::object{{"id", MODEL}, {"capabilities", caps}}}},
                                               {"has_more", false}});
       }
@@ -135,15 +139,16 @@ namespace {
   };
 
   rt::Task<rt::Response> request(std::string endpoint, std::string id, std::string model = MODEL,
-                                std::string key = KEY, bool paidEnabled = true, bool nativeStream = false) {
+                                std::string key = KEY, bool paidEnabled = true, bool nativeStream = false,
+                                std::optional<std::string> effort = "high") {
     const bool chat = endpoint == "/v1/chat/completions";
     json::object body{{"model", model}, {"stream", nativeStream}};
     if (chat) {
       body["messages"] = json::array{json::object{{"role", "user"}, {"content", "hello"}}};
-      body["reasoning_effort"] = "high";
+      if (effort) body["reasoning_effort"] = *effort;
     } else {
       body["input"] = "hello";
-      body["reasoning"] = json::object{{"effort", "high"}};
+      if (effort) body["reasoning"] = json::object{{"effort", *effort}};
     }
     rt::Headers headers{{"content-type", "application/json"}};
     if (nativeStream) headers.set("x-codex-turn-metadata", R"({"session_id":"session","thread_id":"thread","turn_id":"turn"})");
@@ -174,6 +179,11 @@ namespace {
     const auto* config = rt::getObject(body, "output_config");
     ASSERT(config);
     EXPECT_EQ(rt::getString(*config, "effort"), "high");
+  }
+
+  void configureDefaultNone() {
+    h::kvStore.set(h::keyToString(uos::defaults::DEFAULT_REASONING_EFFORT_KEY), rt::KvValue("none"));
+    h::prepareFetchMock();
   }
 
   rt::Task<json::object> paidSettlement(std::string requestId) {
@@ -210,6 +220,65 @@ ASYNC_TEST("direct Claude high is served by the native subscription on both endp
   EXPECT_EQ(fixture.claudeCalls.size(), ENDPOINTS.size());
   EXPECT_EQ(fixture.codexCalls, 0u);
   EXPECT(fixture.paidCalls.empty());
+}
+
+ASYNC_TEST("direct Claude defaults to an advertised adaptive effort on both endpoints") {
+  Fixture fixture;
+  configureDefaultNone();
+  for (const auto* endpoint : ENDPOINTS) {
+    const auto response = co_await request(endpoint, endpoint, MODEL, KEY, true, false, std::nullopt);
+    ASSERT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-upstream"), "claude_code");
+    EXPECT((co_await response.text()).find("Claude served") != std::string::npos);
+    ASSERT(!fixture.claudeCalls.empty());
+    const auto& body = fixture.claudeCalls.back();
+    expectNativeClaude(body);
+    ASSERT(rt::getObject(body, "thinking"));
+    EXPECT_EQ(rt::getString(*rt::getObject(body, "thinking"), "type"), "adaptive");
+    const auto* messages = rt::getArray(body, "messages");
+    ASSERT(messages);
+    ASSERT_EQ(messages->size(), 1u);
+    EXPECT_EQ(rt::getString(messages->front(), "role"), "user");
+    const auto* content = rt::getArray(messages->front(), "content");
+    ASSERT(content);
+    ASSERT_EQ(content->size(), 1u);
+    EXPECT_EQ(rt::getString(content->front(), "type"), "text");
+    EXPECT_EQ(rt::getString(content->front(), "text"), "hello");
+  }
+  EXPECT_EQ(fixture.claudeCalls.size(), ENDPOINTS.size());
+}
+
+ASYNC_TEST("direct Claude rejects explicit unsupported efforts on both endpoints") {
+  Fixture fixture;
+  configureDefaultNone();
+  for (const auto* endpoint : ENDPOINTS) {
+    for (const auto* effort : {"none", "medium"}) {
+      const auto response = co_await request(endpoint, std::string(endpoint) + effort, MODEL, KEY, true, false, effort);
+      ASSERT_EQ(response.status(), 400);
+      const auto payload = co_await response.json();
+      ASSERT(rt::getObject(payload, "error"));
+      EXPECT_EQ(rt::getString(*rt::getObject(payload, "error"), "code"), "claude_code_request_invalid");
+    }
+  }
+  EXPECT(fixture.claudeCalls.empty());
+}
+
+ASYNC_TEST("direct Claude keeps configured none when disabled thinking is advertised on both endpoints") {
+  Fixture fixture;
+  fixture.supportsDisabledThinking = true;
+  configureDefaultNone();
+  for (const auto* endpoint : ENDPOINTS) {
+    const auto response = co_await request(endpoint, endpoint, MODEL, KEY, true, false, std::nullopt);
+    ASSERT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-upstream"), "claude_code");
+    EXPECT((co_await response.text()).find("Claude served") != std::string::npos);
+    ASSERT(!fixture.claudeCalls.empty());
+    const auto& body = fixture.claudeCalls.back();
+    ASSERT(rt::getObject(body, "thinking"));
+    EXPECT_EQ(rt::getString(*rt::getObject(body, "thinking"), "type"), "disabled");
+    EXPECT(!body.contains("output_config"));
+  }
+  EXPECT_EQ(fixture.claudeCalls.size(), ENDPOINTS.size());
 }
 
 ASYNC_TEST("direct Claude quota and cooling survive legacy paid enablement without an exact metered grant") {

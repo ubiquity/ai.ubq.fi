@@ -68,6 +68,7 @@ namespace uos::responses_attempts {
     std::optional<std::vector<std::string>> allowedPaidProviders{};
     std::optional<std::string> deepSeekWaterfallPaidHop{};
     bool orchestratorCandidate = false;
+    std::optional<std::string> defaultReasoningEffort{};
   };
   struct PrimaryResponsesReady { static constexpr std::string_view kind = "ready"; ResponsesRouteAttempt value; };
   struct PrimaryResponsesFailed { static constexpr std::string_view kind = "failed"; ResponsesRouteFailure value; };

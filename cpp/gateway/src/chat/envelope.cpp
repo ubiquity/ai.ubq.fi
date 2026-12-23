@@ -264,6 +264,8 @@ namespace {
     try {
       paid_fallback::routing::FetchResponsesWithPaidFallbackOptions fetchOptions{.model = model.model, .route = "chat.completions", .stream = options.stream, .reasoning = reasoning, .usageContext = context, .clientVersion = rt::orUndefined(clientVersion), .signal = signal};
       fetchOptions.codexStreamPreflight = codexPreflight;
+      if (!options.reasoningEffort)
+        fetchOptions.defaultReasoningEffort = policy::reasoningEffortForCodexRequest(reasoning, options.modelMetadata.reasoning);
       auto task = paid_fallback::routing::fetchResponsesWithPaidFallback(body, fetchOptions); rt::Promise<tel::RoutedResponsesUpstream> pending(std::move(task)); routed = co_await pending.wait();
     } catch (...) { dispatchError = std::current_exception(); }
     if (dispatchError) { clear(); auto task = respondChatCompletionsDispatchFailure(dispatchError, signal, downstream, context); rt::Promise<rt::Response> pending(std::move(task)); const auto response = co_await pending.wait(); co_return NotOk{response}; }

@@ -18,6 +18,7 @@ namespace uos::responses_request {
     defaults::ReasoningEffort reasoningLabel;
     json::object codexBody;
     json::object removedProviderBody;
+    std::optional<std::string> defaultReasoningEffort;
   };
   struct ResponsesCircuitRoute { std::string route; std::optional<provider::removed_provider_circuit::RemovedProviderCircuitProbe> probe; };
   struct ResponsesFailureCorrelation {
@@ -74,7 +75,12 @@ namespace uos::responses_request {
     ResolveResponsesModelOptions options);
   ResponsesStep<std::vector<::uos::types::ResponseInputItem>> normalizeResponsesInput(const json::value* inputRaw);
   ResponsesStep<std::vector<::uos::types::ResponseInputItem>> normalizeResponsesInput(const json::value& inputRaw);
-  struct ResponsesReasoning { defaults::ReasoningEffort reasoningLabel; std::optional<std::string> instructions; std::optional<json::object> reasoning; };
+  struct ResponsesReasoning {
+    defaults::ReasoningEffort reasoningLabel;
+    std::optional<std::string> instructions;
+    std::optional<json::object> reasoning;
+    std::optional<std::string> defaultReasoningEffort;
+  };
   rt::Task<ResponsesStep<ResponsesReasoning>> resolveResponsesReasoning(const json::object& rawRecord, const ::uos::types::ResponsesRequest& rawBody,
     const request_policy::CodexModelMetadata& modelMetadata, const openai_telemetry::UsageContext* usageContext = nullptr);
   struct ResponsesUpstreamBodies { json::object codexBody; json::object removedProviderBody; };

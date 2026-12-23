@@ -1,5 +1,9 @@
 # Gateway decisions
 
+## 2026-12-23 — Direct Claude resolves omitted effort from the selected account catalog
+
+Chat Completions and Responses carry the configured default separately when the caller omits effort. The native Claude route keeps that default if the selected account's current catalog supports it. Otherwise it prefers advertised medium, uses the first advertised adaptive effort when medium is absent, or uses none if disabled thinking is the only supported option. With no current proof for any effort, the native request leaves thinking selection to Anthropic. Explicit unsupported efforts, including none without disabled-thinking support, still fail before transport. The resolved Claude default applies only to the native Claude attempt.
+
 ## 2026-12-23 — Claude Chat instructions and request-local fallback
 
 Chat leaves omitted and empty system instructions out of the Responses projection. The Claude Messages adapter drops empty text from system and developer instructions before placing system blocks or applying cache controls. The orchestrator retries candidate HTTP 400, 413 and 422 rejections before semantic output without changing availability, quota or affinity. If the candidates reject the request, it returns the highest-ranked rejection with its original client status and error fields. Aggregate context exhaustion retains the Codex compaction contract. The gateway still rejects malformed requests before dispatch.
