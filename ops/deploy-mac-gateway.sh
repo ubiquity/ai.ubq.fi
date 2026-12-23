@@ -36,8 +36,13 @@ SQLITE_PREFIX="${SQLITE_PREFIX:-/opt/homebrew/opt/sqlite}"
 DEPLOY_SUCCESS=0
 worktree=""
 lock=""
+lock_recovery=""
+lock_pid_tmp=""
 status=""
 identity=""
+
+original_args=("$@")
+original_argc=$#
 
 usage() {
   cat <<'EOF'
@@ -88,12 +93,77 @@ cleanup() {
     git -C "$ROOT" worktree remove --force "$worktree" >/dev/null 2>&1 || true
     git -C "$ROOT" worktree prune >/dev/null 2>&1 || true
   fi
+  if [ -n "${lock_pid_tmp:-}" ]; then
+    rm -f "$lock_pid_tmp" 2>/dev/null || true
+  fi
+  if [ -n "${lock_recovery:-}" ] && [ -d "$lock_recovery" ]; then
+    rmdir "$lock_recovery" 2>/dev/null || true
+  fi
   if [ -n "${lock:-}" ] && [ -d "$lock" ]; then
-    rm -f "$lock/pid" 2>/dev/null || true
-    rmdir "$lock" 2>/dev/null || true
+    owner_pid=$(cat "$lock/pid" 2>/dev/null || true)
+    if [ "$owner_pid" = "$$" ]; then
+      rm -f "$lock/pid" 2>/dev/null || true
+      rmdir "$lock" 2>/dev/null || true
+    fi
   fi
 }
 trap cleanup EXIT
+
+read_lock_pid() {
+  local pid
+  pid=$(cat "$1/pid" 2>/dev/null || true)
+  case "$pid" in
+    ''|*[!0-9]*) return 1 ;;
+  esac
+  while [ "${pid#0}" != "$pid" ]; do
+    pid=${pid#0}
+  done
+  [ -n "$pid" ] || return 1
+  [ "${#pid}" -le 7 ] || return 1
+  printf '%s\n' "$pid"
+}
+
+acquire_lock() {
+  local deploy_lock owner_pid current_pid
+  deploy_lock="$SERVICE/.deploy.lock"
+  mkdir -p "$SERVICE" || die "cannot create service root: $SERVICE"
+
+  if mkdir "$deploy_lock" 2>/dev/null; then
+    if ! printf '%s\n' "$$" > "$deploy_lock/pid"; then
+      rmdir "$deploy_lock" 2>/dev/null || true
+      die "cannot record deploy lock owner: $deploy_lock/pid"
+    fi
+    lock="$deploy_lock"
+    return 0
+  fi
+
+  [ -L "$deploy_lock" ] && die "deploy lock is a symbolic link: $deploy_lock"
+  [ -d "$deploy_lock" ] || die "deploy lock is not a directory: $deploy_lock"
+  owner_pid=$(read_lock_pid "$deploy_lock") || die "deploy lock pid is missing or invalid: $deploy_lock/pid"
+  if kill -0 "$owner_pid" 2>/dev/null; then
+    die "another deploy is running with pid $owner_pid"
+  fi
+
+  if ! mkdir "$deploy_lock/recover" 2>/dev/null; then
+    die "another deploy is recovering the stale lock: $deploy_lock"
+  fi
+  lock_recovery="$deploy_lock/recover"
+  current_pid=$(read_lock_pid "$deploy_lock") || die "deploy lock pid changed during recovery: $deploy_lock/pid"
+  [ "$current_pid" = "$owner_pid" ] || die "deploy lock ownership changed during recovery: $deploy_lock"
+  if kill -0 "$current_pid" 2>/dev/null; then
+    die "deploy lock owner is running with pid $current_pid"
+  fi
+
+  lock_pid_tmp="$deploy_lock/pid.$$"
+  if ! printf '%s\n' "$$" > "$lock_pid_tmp"; then
+    die "cannot record replacement deploy lock owner: $lock_pid_tmp"
+  fi
+  mv -f "$lock_pid_tmp" "$deploy_lock/pid" || die "cannot replace stale deploy lock owner: $deploy_lock/pid"
+  lock_pid_tmp=""
+  rmdir "$lock_recovery" || die "cannot finish stale deploy lock recovery: $lock_recovery"
+  lock_recovery=""
+  lock="$deploy_lock"
+}
 
 while [ $# -gt 0 ]; do
   case "$1" in
@@ -133,7 +203,10 @@ esac
 
 if [ "$NO_CAFFEINATE" = 0 ] && [ "${UOS_DEPLOY_CAFFEINATED:-0}" != 1 ] && command -v caffeinate >/dev/null 2>&1; then
   export UOS_DEPLOY_CAFFEINATED=1
-  exec caffeinate -dimsu "$0" "$@"
+  if [ "$original_argc" -eq 0 ]; then
+    exec caffeinate -dimsu "$0"
+  fi
+  exec caffeinate -dimsu "$0" "${original_args[@]}"
 fi
 
 [ "$(uname -s)" = Darwin ] || die "this deploy is macOS only"
@@ -158,6 +231,9 @@ if git diff --name-only --diff-filter=U | grep -q .; then
   die "resolve unmerged paths before deploying"
 fi
 
+acquire_lock
+
+mkdir -p "$SERVICE"
 base_commit=$(git rev-parse HEAD)
 if [ -n "$(git status --porcelain --untracked-files=no)" ]; then
   dirty=1
@@ -187,19 +263,6 @@ write_status identity
 
 line "deploy start identity=$identity base=$base_commit dirty=$dirty log=$log"
 line "host=$(uname -nsmr) uid=$(id -u)"
-
-mkdir -p "$SERVICE"
-lock="$SERVICE/.deploy.lock"
-if ! mkdir "$lock" 2>/dev/null; then
-  owner_pid=$(cat "$lock/pid" 2>/dev/null || true)
-  if [ -n "$owner_pid" ] && kill -0 "$owner_pid" 2>/dev/null; then
-    die "another deploy is running with pid $owner_pid (log $log)"
-  fi
-  rm -f "$lock/pid" 2>/dev/null || true
-  rmdir "$lock" 2>/dev/null || die "stale deploy lock is not removable: $lock"
-  mkdir "$lock" || die "cannot acquire deploy lock: $lock"
-fi
-printf '%s\n' "$$" > "$lock/pid"
 
 if [ -n "$ARCHIVE_OVERRIDE" ]; then
   archive=$(cd "$(dirname "$ARCHIVE_OVERRIDE")" && pwd -P)/$(basename "$ARCHIVE_OVERRIDE")
