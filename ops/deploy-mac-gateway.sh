@@ -29,6 +29,8 @@ JOBS=3
 DRY_RUN=0
 NO_CAFFEINATE=0
 SKIP_ADMIN_SMOKE=0
+CODEX_ONLY=0
+CODEX_SYNC_EXIT=0
 ARCHIVE_OVERRIDE=""
 BUILD_ROOT_OVERRIDE=""
 SQLITE_OBJECT_OVERRIDE=""
@@ -53,6 +55,8 @@ Usage: bash ops/deploy-mac-gateway.sh [options]
 Options:
   --dry-run             Build and install the release, but do not switch current
                         or restart the LaunchAgent.
+  --codex-only          Sync the owner-local Codex CLI and shared daemon only;
+                        do not rebuild, extract, or restart the gateway.
   --archive PATH        Use an existing package archive instead of building one.
                         VERSION.gitCommit must match the current source identity.
   --build-root PATH     Reuse a completed macos-build.sh tree instead of a full
@@ -79,6 +83,681 @@ die() {
 
 line() {
   printf '%s %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "$*"
+}
+
+run_codex_sync() {
+  python3 - "$SERVICE" "$(id -u)" "$CODEX_ONLY" "${identity:-}" <<'PY'
+import glob, json, os, plistlib, re, signal, sqlite3, subprocess, sys, time
+from collections import Counter
+from datetime import datetime, timezone
+from pathlib import Path
+from urllib.parse import quote
+
+SERVICE, UID, CODEX_ONLY = Path(sys.argv[1]), int(sys.argv[2]), sys.argv[3] == "1"
+GATEWAY = sys.argv[4] if len(sys.argv) > 4 else ""
+HOME = Path(os.environ.get("HOME", ""))
+CODEX_HOME = HOME / ".codex"
+WRAPPER = CODEX_HOME / "bin/codex"
+STANDALONE = CODEX_HOME / "packages/standalone"
+CURRENT = STANDALONE / "current"
+CURRENT_BIN = CURRENT / "bin/codex"
+SETTINGS = CODEX_HOME / "app-server-daemon/settings.json"
+PID_FILE = CODEX_HOME / "app-server-daemon/app-server.pid"
+OWNER_FILE = CODEX_HOME / "app-server-daemon/launcher-owner.json"
+PLIST = HOME / "Library/LaunchAgents/com.openai.codex-remote-daemon.plist"
+DENO, START = HOME / ".deno/bin/deno", CODEX_HOME / "bin/codex-daemon-start.ts"
+LABEL = "com.openai.codex-remote-daemon"
+QUIET, RECENT, MAX_THREADS, TAIL_BYTES = 60, 86400, 64, 256 * 1024
+SEMVER = re.compile(r"(?<![0-9A-Za-z])([0-9]+\.[0-9]+\.[0-9]+(?:[-+][0-9A-Za-z.-]+)?)(?![0-9A-Za-z])")
+START_EVENTS, END_EVENTS = {"task_started", "turn_started"}, {"task_complete", "task_completed", "task_aborted", "turn_aborted", "turn_failed"}
+STAMP = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+LOG, STATUS = SERVICE / f"codex-sync-{STAMP}-{os.getpid()}.log", SERVICE / "codex-sync-status.json"
+STATE = dict(status="failed", reason="internal_error", exit_code=1, updated_at="", pid=os.getpid(), identity=GATEWAY,
+             cli_version_before="", cli_version_after="", standalone_before="", standalone_after="",
+             daemon_version_before="", daemon_version_after="", daemon_pid_before=None, daemon_pid_after=None, action="failed")
+
+
+def now():
+    return datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def emit(message, error=False):
+    text = f"{now()} {message}"
+    print(text, file=sys.stderr if error else sys.stdout, flush=True)
+    try:
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as handle:
+            handle.write(text + "\n")
+    except OSError:
+        pass
+
+
+def finish(status, reason, action, error=False):
+    STATE.update(status=status, reason=reason, action=action, updated_at=now(), exit_code=0 if status in {"aligned", "deferred"} else 1)
+    try:
+        temp = STATUS.with_name(f".{STATUS.name}.{os.getpid()}.tmp")
+        fd = os.open(temp, os.O_WRONLY | os.O_CREAT | os.O_TRUNC, 0o600)
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(json.dumps(STATE, indent=2, sort_keys=True) + "\n")
+        os.replace(temp, STATUS)
+    except OSError as exc:
+        emit(f"codex sync cannot persist {STATUS}: {exc}", True)
+        return 1
+    details = f"codex sync {status} reason={reason} action={action}"
+    if STATE["cli_version_after"]:
+        details += f" cli={STATE['cli_version_after']}"
+    if STATE["daemon_version_after"]:
+        details += f" daemon={STATE['daemon_version_after']}"
+    if STATE["daemon_pid_after"] is not None:
+        details += f" daemon_pid={STATE['daemon_pid_after']}"
+    emit(details, error or status == "failed")
+    return STATE["exit_code"]
+
+
+def run(argv, timeout=10, env=None):
+    try:
+        return subprocess.run(argv, capture_output=True, text=True, timeout=timeout, env=env, check=False)
+    except FileNotFoundError:
+        return subprocess.CompletedProcess(argv, 127, "", "missing command")
+    except subprocess.TimeoutExpired:
+        return subprocess.CompletedProcess(argv, 124, "", "timeout")
+
+
+def codex_env():
+    env = os.environ.copy()
+    env.update(HOME=str(HOME), CODEX_HOME=str(CODEX_HOME))
+    return env
+
+
+def under(path, root):
+    try:
+        real, base = os.path.realpath(path), os.path.realpath(root)
+        return os.path.commonpath([real, base]) == base
+    except (OSError, ValueError):
+        return False
+
+
+def owned(path, follow=True):
+    try:
+        return (os.stat(path) if follow else os.lstat(path)).st_uid == UID
+    except OSError:
+        return False
+
+
+def read_json(path):
+    try:
+        with path.open(encoding="utf-8") as handle:
+            return json.load(handle)
+    except (OSError, ValueError, TypeError):
+        return None
+
+
+def version(text):
+    match = SEMVER.search(text or "")
+    return match.group(1) if match else None
+
+
+def binary_version(binary):
+    result = run([str(binary), "--version"], 20, env=codex_env())
+    return version(result.stdout) if result.returncode == 0 else None
+
+
+def numeric(value):
+    match = re.match(r"^(\d+)\.(\d+)\.(\d+)", value or "")
+    return tuple(map(int, match.groups())) if match else ()
+
+
+def norm_space(value):
+    return " ".join((value or "").split())
+
+
+def install_snapshot():
+    if CURRENT.is_symlink() and not CURRENT.exists():
+        return None, "unsafe_standalone"
+    if any(not path.exists() for path in (WRAPPER, STANDALONE, CURRENT, CURRENT_BIN)):
+        return None, "standalone_missing"
+    releases = STANDALONE / "releases"
+    if (not WRAPPER.is_file() or not os.access(WRAPPER, os.X_OK) or not owned(WRAPPER) or not under(WRAPPER, CODEX_HOME)
+            or not CURRENT.is_symlink() or not owned(CURRENT, False) or not releases.is_dir() or not owned(releases)
+            or not under(CURRENT, releases) or not CURRENT_BIN.is_file() or not os.access(CURRENT_BIN, os.X_OK) or not owned(CURRENT_BIN)
+            or not owned(os.path.realpath(CURRENT))):
+        return None, "unsafe_standalone"
+    try:
+        return os.readlink(CURRENT), ""
+    except OSError:
+        return None, "unsafe_standalone"
+
+
+def release_root(raw, expected=None):
+    if not isinstance(raw, str) or not raw:
+        return None
+    candidate = Path(raw) if os.path.isabs(raw) else STANDALONE / raw
+    try:
+        release = Path(os.path.realpath(candidate))
+        releases = Path(os.path.realpath(STANDALONE / "releases"))
+        if os.path.commonpath([str(release), str(releases)]) != str(releases):
+            return None
+    except (OSError, ValueError):
+        return None
+    binary = release / "bin/codex"
+    if not release.is_dir() or not owned(release) or not binary.is_file() or not os.access(binary, os.X_OK) or not owned(binary):
+        return None
+    if expected is not None and binary_version(binary) != expected:
+        return None
+    return release
+
+
+def switch_current(raw, expected):
+    release = release_root(raw, expected)
+    if not release or not owned(STANDALONE):
+        return False
+    target = raw
+    temp = STANDALONE / f".current-switch-{os.getpid()}-{time.time_ns()}"
+    try:
+        os.symlink(target, temp)
+        os.replace(temp, CURRENT)
+    except OSError:
+        try:
+            temp.unlink()
+        except OSError:
+            pass
+        return False
+    current, reason = install_snapshot()
+    return not reason and current == target and binary_version(WRAPPER) == expected
+
+
+def restore_cli(raw, expected):
+    return switch_current(raw, expected)
+
+
+def settings_safe():
+    value = read_json(SETTINGS)
+    updater = value.get("updater") if isinstance(value, dict) else None
+    return isinstance(updater, dict) and updater.get("autoUpdateEnabled") is False
+
+
+def daemon_probe():
+    result = run([str(WRAPPER), "app-server", "daemon", "version"], 10, env=codex_env())
+    try:
+        value = json.loads(result.stdout.strip()) if result.returncode == 0 else None
+    except (ValueError, TypeError):
+        return None
+    if not isinstance(value, dict) or value.get("status") != "running":
+        return None
+    return value if all(isinstance(value.get(key), str) and value[key] for key in ("cliVersion", "managedCodexVersion", "appServerVersion")) else None
+
+
+def daemon_record():
+    value = read_json(PID_FILE)
+    if not isinstance(value, dict) or not isinstance(value.get("pid"), int) or value["pid"] <= 1:
+        return None
+    ident = value.get("processIdentity") if isinstance(value.get("processIdentity"), dict) else {}
+    boot, started = value.get("bootId") or ident.get("bootId"), value.get("processStartTime")
+    return {"pid": value["pid"], "boot": boot, "start": started} if isinstance(boot, str) and boot and isinstance(started, str) and started else None
+
+
+def ps_full(pid):
+    result = run(["ps", "-ww", "-p", str(pid), "-o", "uid=,ppid=,lstart=,command="], 5)
+    lines = [line.strip() for line in result.stdout.splitlines() if line.strip()]
+    if result.returncode != 0 or len(lines) != 1:
+        return None
+    parts = lines[0].split(None, 7)
+    if len(parts) < 8:
+        return None
+    try:
+        return {"uid": int(parts[0]), "ppid": int(parts[1]), "start": norm_space(" ".join(parts[2:7])), "command": parts[7]}
+    except ValueError:
+        return None
+
+
+def ps_table():
+    result = run(["ps", "-ax", "-o", "pid=,ppid=,uid=,command="], 10)
+    table = {}
+    if result.returncode != 0:
+        return None
+    for line in result.stdout.splitlines():
+        parts = line.strip().split(None, 3)
+        if len(parts) < 4:
+            continue
+        try:
+            pid, ppid, uid = int(parts[0]), int(parts[1]), int(parts[2])
+        except ValueError:
+            return None
+        table[pid] = (ppid, uid, parts[3])
+    return table or None
+
+
+def codex_command(command):
+    return bool(re.search(r"(?:^|\s)(?:\S*/)?codex(?:\s|$)", command) or "codex-daemon-start.ts" in command or ("app-server" in command and "--remote-control" in command))
+
+
+def independent(known=()):
+    if any(os.environ.get(name) for name in ("CODEX_THREAD_ID", "CODEX_SESSION_ID", "CODEX_TOOL_CALL_ID")):
+        return False
+    table = ps_table()
+    if not table:
+        return False
+    pid, seen = os.getppid(), set()
+    while pid > 1 and pid not in seen:
+        seen.add(pid)
+        row = table.get(pid)
+        if not row:
+            return False
+        ppid, uid, command = row
+        if pid in known or (uid == UID and codex_command(command)):
+            return False
+        if uid != UID:
+            break
+        pid = ppid
+    return True
+
+
+def inspect_daemon():
+    if any(not path.exists() or not owned(path) for path in (PLIST, DENO, START)) or not under(DENO, HOME) or not under(START, CODEX_HOME):
+        return None
+    try:
+        with PLIST.open("rb") as handle:
+            plist = plistlib.load(handle)
+    except (OSError, ValueError, plistlib.InvalidFileException):
+        return None
+    args = plist.get("ProgramArguments") if isinstance(plist, dict) else None
+    if (plist.get("Label") != LABEL or plist.get("KeepAlive") is not True or not isinstance(args, list)
+            or not all(isinstance(arg, str) for arg in args) or str(DENO) not in " ".join(args) or str(START) not in " ".join(args)
+            or DENO.stat().st_mode & 0o022 or START.stat().st_mode & 0o022):
+        return None
+    if run(["codesign", "--verify", "--strict", str(DENO)], 10).returncode != 0:
+        return None
+    launchctl = run(["launchctl", "print", f"gui/{UID}/{LABEL}"], 10)
+    match = re.search(r"^\s*pid\s*=\s*(\d+)\s*$", launchctl.stdout, re.M)
+    if launchctl.returncode != 0 or not match or not re.search(r"^\s*state\s*=\s*running\s*$", launchctl.stdout, re.M):
+        return None
+    launcher_pid = int(match.group(1))
+    launcher = ps_full(launcher_pid)
+    if not launcher or launcher["uid"] != UID or str(DENO) not in launcher["command"] or str(START) not in launcher["command"]:
+        return None
+    daemon, owner = daemon_record(), read_json(OWNER_FILE)
+    owner_boot = owner.get("bootId") if isinstance(owner, dict) else None
+    boot = run(["sysctl", "-n", "kern.bootsessionuuid"], 5)
+    if (not daemon or not isinstance(owner, dict) or owner.get("pid") != daemon["pid"] or not isinstance(owner_boot, str)
+            or owner_boot.strip().casefold() != daemon["boot"].strip().casefold()
+            or boot.returncode != 0 or boot.stdout.strip().casefold() != daemon["boot"].strip().casefold()):
+        return None
+    child = ps_full(daemon["pid"])
+    if not child or child["uid"] != UID or child["ppid"] not in {1, launcher_pid} or norm_space(child["start"]) != norm_space(daemon["start"]):
+        return None
+    exe = re.match(r"^(.*?/bin/codex)\s+app-server\b", child["command"])
+    if not exe or "--remote-control" not in child["command"]:
+        return None
+    release = Path(os.path.realpath(exe.group(1))).parent.parent
+    if not under(release, STANDALONE / "releases") or not release_root(str(release)):
+        return None
+    return {"launcher_pid": launcher_pid, "daemon_pid": daemon["pid"], "launcher": launcher, "daemon": child,
+            "release": str(release), "release_raw": os.path.relpath(release, os.path.realpath(STANDALONE))}
+
+
+def rollout_state(path, cutoff):
+    try:
+        stat = path.stat()
+    except OSError:
+        return "unverified"
+    if stat.st_mtime > cutoff:
+        return "busy"
+    offset = max(0, stat.st_size - TAIL_BYTES)
+    try:
+        with path.open("rb") as handle:
+            handle.seek(offset)
+            lines = handle.read().splitlines()
+    except OSError:
+        return "unverified"
+    if offset and lines:
+        lines = lines[1:]
+    latest = None
+    for raw in lines:
+        try:
+            event = json.loads(raw)
+        except (ValueError, UnicodeDecodeError):
+            continue
+        payload = event.get("payload") if isinstance(event, dict) and event.get("type") == "event_msg" else None
+        kind = payload.get("type") if isinstance(payload, dict) else None
+        if kind in START_EVENTS or kind in END_EVENTS:
+            latest = kind
+    if latest in START_EVENTS:
+        return "busy"
+    return "idle" if latest in END_EVENTS else "unverified"
+
+
+def latest_db(pattern):
+    paths = [Path(item) for item in glob.glob(str(CODEX_HOME / pattern)) if Path(item).is_file()]
+    def key(path):
+        match = re.search(r"_(\d+)\.sqlite$", path.name)
+        return int(match.group(1)) if match else 0
+    return max(paths, key=lambda path: (key(path), path.stat().st_mtime)) if paths else None
+
+
+def connect_ro(path):
+    return sqlite3.connect("file:" + quote(str(path), safe="/") + "?mode=ro", uri=True, timeout=2)
+
+
+def lsof_groups():
+    result = run(["lsof", "-nP", "-U", "-F", "pcnf"], 10)
+    groups, pid = {}, None
+    for line in result.stdout.splitlines():
+        if not line:
+            continue
+        if line[0] == "p":
+            try:
+                pid = int(line[1:])
+            except ValueError:
+                groups, pid = {}, None
+                break
+            groups.setdefault(pid, [])
+        elif line[0] == "n" and pid is not None:
+            groups[pid].append(line[1:])
+    if groups:
+        return groups
+    table = run(["lsof", "-nP", "-U"], 10)
+    for line in table.stdout.splitlines():
+        parts = line.split(None, 7)
+        if len(parts) < 8 or parts[4] != "unix":
+            continue
+        try:
+            pid = int(parts[1])
+        except ValueError:
+            continue
+        groups.setdefault(pid, []).append(parts[7])
+    return groups or None
+
+
+def owner_idle_reason(daemon_pid, launcher_pid):
+    table = ps_table()
+    if not table:
+        return "daemon_unverified"
+    excluded = {daemon_pid, launcher_pid, os.getpid(), os.getppid()}
+    if any(pid not in excluded and uid == UID and codex_command(command) for pid, (_, uid, command) in table.items()):
+        return "daemon_busy"
+    groups = lsof_groups()
+    if not groups or daemon_pid not in groups:
+        return "daemon_unverified"
+    names = groups[daemon_pid]
+    if any(name.startswith("->") for name in names):
+        return "daemon_busy"
+    if not names:
+        return "daemon_unverified"
+    if any(count > 1 for count in Counter(names).values()):
+        return "daemon_busy"
+    daemon_paths = set(names)
+    if any(pid not in {daemon_pid, launcher_pid} and any(name in daemon_paths for name in other) for pid, other in groups.items()):
+        return "daemon_busy"
+    now_epoch = time.time()
+    cutoff, recent_ms = now_epoch - QUIET, int((now_epoch - RECENT) * 1000)
+    state_db = latest_db("state_*.sqlite")
+    if not state_db:
+        return "daemon_unverified"
+    try:
+        state = connect_ro(state_db)
+        try:
+            if state.execute("select count(*) from threads where archived=0 and updated_at_ms>?", (int(cutoff * 1000),)).fetchone()[0]:
+                return "daemon_busy"
+            history_db = latest_db("thread_history_*.sqlite")
+            checked = False
+            if history_db:
+                history = connect_ro(history_db)
+                try:
+                    try:
+                        tables = {row[0] for row in history.execute("select name from sqlite_master where type='table'")}
+                        if "thread_realtime_items" in tables and history.execute("select count(*) from thread_realtime_items").fetchone()[0]:
+                            return "daemon_busy"
+                        if "thread_turns" in tables:
+                            rows = history.execute(
+                                "select thread_id from thread_turns where status in ('inProgress','in_progress','running') "
+                                "and started_at>=? order by started_at desc limit ?", (int(now_epoch - RECENT), MAX_THREADS + 1)
+                            ).fetchall()
+                            if len(rows) > MAX_THREADS:
+                                return "daemon_busy"
+                            for (thread_id,) in rows:
+                                row = state.execute("select rollout_path from threads where id=?", (thread_id,)).fetchone()
+                                if not row or not isinstance(row[0], str) or not row[0]:
+                                    return "daemon_unverified"
+                                proof = rollout_state(Path(row[0]), cutoff)
+                                if proof == "busy":
+                                    return "daemon_busy"
+                                if proof != "idle":
+                                    return "daemon_unverified"
+                            checked = True
+                    except sqlite3.Error:
+                        checked = False
+                finally:
+                    history.close()
+            if not checked:
+                rows = state.execute(
+                    "select rollout_path from threads where archived=0 and updated_at_ms>? order by updated_at_ms desc limit ?",
+                    (recent_ms, MAX_THREADS)
+                ).fetchall()
+                for (path,) in rows:
+                    if not isinstance(path, str) or not path:
+                        return "daemon_unverified"
+                    proof = rollout_state(Path(path), cutoff)
+                    if proof == "busy":
+                        return "daemon_busy"
+                    if proof != "idle":
+                        return "daemon_unverified"
+        finally:
+            state.close()
+        queue_db = latest_db("queue_*.sqlite")
+        if queue_db:
+            queue = connect_ro(queue_db)
+            try:
+                if queue.execute("select count(*) from queued_items where updated_at_ms>?", (int(cutoff * 1000),)).fetchone()[0]:
+                    return "daemon_busy"
+            finally:
+                queue.close()
+    except sqlite3.Error:
+        return "daemon_unverified"
+    return ""
+
+
+def idle_reason(daemon_pid, launcher_pid):
+    if not independent({daemon_pid, launcher_pid}):
+        return "not_independent"
+    return owner_idle_reason(daemon_pid, launcher_pid)
+
+
+def wait_owner(old_launcher, old_daemon, expected, attempts):
+    for _ in range(attempts):
+        owner = inspect_daemon()
+        if owner and owner["launcher_pid"] != old_launcher and owner["daemon_pid"] != old_daemon:
+            probe = daemon_probe()
+            if probe and all(probe[key] == expected for key in ("cliVersion", "managedCodexVersion", "appServerVersion")):
+                return owner, probe
+        run(["sleep", "1"], 2)
+    return None, None
+
+
+def group_alive(pgid):
+    try:
+        os.killpg(pgid, 0)
+        return True
+    except ProcessLookupError:
+        return False
+    except PermissionError:
+        return True
+
+
+def stop_owned_group(process):
+    pgid = process.pid
+    process.poll()
+    if not group_alive(pgid):
+        return True
+    try:
+        os.killpg(pgid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True
+    except OSError:
+        return False
+    for _ in range(15):
+        process.poll()
+        if not group_alive(pgid):
+            return True
+        run(["sleep", "1"], 2)
+    process.poll()
+    return not group_alive(pgid)
+
+
+def recover_daemon(cli_raw, cli_ver, daemon_raw, daemon_ver):
+    if not release_root(daemon_raw, daemon_ver):
+        switch_current(cli_raw, cli_ver)
+        return None, None
+    owner = inspect_daemon()
+    probe = daemon_probe() if owner else None
+    if owner and probe and probe["appServerVersion"] == daemon_ver:
+        return (owner, probe) if switch_current(cli_raw, cli_ver) else (None, None)
+    if not switch_current(daemon_raw, daemon_ver):
+        switch_current(cli_raw, cli_ver)
+        return None, None
+    owner = inspect_daemon()
+    probe = daemon_probe() if owner else None
+    if owner and not (probe and probe["appServerVersion"] == daemon_ver):
+        if idle_reason(owner["daemon_pid"], owner["launcher_pid"]) or inspect_daemon() != owner:
+            switch_current(cli_raw, cli_ver)
+            return None, None
+        old_launcher, old_daemon = owner["launcher_pid"], owner["daemon_pid"]
+        try:
+            os.kill(old_launcher, signal.SIGTERM)
+        except OSError:
+            switch_current(cli_raw, cli_ver)
+            return None, None
+    else:
+        old_launcher, old_daemon = -1, -1
+    recovered, probe = wait_owner(old_launcher, old_daemon, daemon_ver, 95)
+    if not recovered or not probe:
+        switch_current(cli_raw, cli_ver)
+        return None, None
+    if not switch_current(cli_raw, cli_ver):
+        return None, None
+    final_probe = daemon_probe()
+    return (recovered, final_probe) if final_probe and final_probe["appServerVersion"] == daemon_ver else (None, None)
+
+
+def main():
+    raw, reason = install_snapshot()
+    if raw is None:
+        return finish("deferred" if reason == "standalone_missing" else "failed", reason, "deferred" if reason == "standalone_missing" else "failed")
+    STATE["standalone_before"] = STATE["standalone_after"] = raw
+    before, current_before = binary_version(WRAPPER), binary_version(CURRENT_BIN)
+    STATE["cli_version_before"] = STATE["cli_version_after"] = before or ""
+    if not before or before != current_before:
+        return finish("failed", "version_mismatch", "failed")
+    if not settings_safe():
+        return finish("failed", "unsafe_settings", "failed")
+    known_pids = {record["pid"]} if (record := daemon_record()) else set()
+    independent_before = independent(known_pids)
+    pre_daemon, pre_record = daemon_probe(), daemon_record()
+    if pre_daemon:
+        STATE["daemon_version_before"] = STATE["daemon_version_after"] = pre_daemon["appServerVersion"]
+    if pre_record:
+        STATE["daemon_pid_before"] = STATE["daemon_pid_after"] = pre_record["pid"]
+    emit(f"updating owner-local Codex CLI from {before} with managed daemon auto-update disabled")
+    process = None
+    try:
+        fd = os.open(LOG, os.O_WRONLY | os.O_CREAT | os.O_APPEND, 0o600)
+        with os.fdopen(fd, "a", encoding="utf-8") as output:
+            output.write(f"\n=== codex update {now()} ===\n")
+            output.flush()
+            process = subprocess.Popen([str(WRAPPER), "update"], stdout=output, stderr=subprocess.STDOUT, env=codex_env(), start_new_session=True)
+            try:
+                update_code = process.wait(timeout=180)
+            except subprocess.TimeoutExpired:
+                update_code = 124
+    except OSError:
+        update_code = 127
+    group_quiet = stop_owned_group(process) if process is not None else True
+    if update_code or not group_quiet:
+        rolled = restore_cli(raw, before) if group_quiet else False
+        if rolled:
+            STATE["cli_version_after"], STATE["standalone_after"] = before, raw
+        return finish("failed", "updater_failed", "group_alive" if not group_quiet else ("rolled_back" if rolled else "failed"))
+    raw_after, snapshot_reason = install_snapshot()
+    STATE["standalone_after"] = raw_after or ""
+    if snapshot_reason:
+        rolled = restore_cli(raw, before)
+        if rolled:
+            STATE["cli_version_after"], STATE["standalone_after"] = before, raw
+        return finish("failed", "updater_failed", "rolled_back" if rolled else "failed")
+    current_after = binary_version(CURRENT_BIN)
+    after = binary_version(WRAPPER)
+    STATE["cli_version_after"] = after or ""
+    if not after or after != current_after:
+        rolled = restore_cli(raw, before)
+        if rolled:
+            STATE["cli_version_after"], STATE["standalone_after"] = before, raw
+        return finish("failed", "updater_failed", "rolled_back" if rolled else "failed")
+    post_daemon, post_record = daemon_probe(), daemon_record()
+    unexpected = bool(pre_daemon and (not post_daemon or not pre_record or not post_record or post_record["pid"] != pre_record["pid"] or post_daemon["appServerVersion"] != pre_daemon["appServerVersion"]))
+    if not pre_daemon and (post_daemon or (post_record and (not pre_record or post_record["pid"] != pre_record["pid"]))):
+        unexpected = True
+    if unexpected:
+        rolled = restore_cli(raw, before)
+        if rolled:
+            STATE["cli_version_after"], STATE["standalone_after"] = before, raw
+        return finish("failed", "updater_changed_daemon", "rolled_back" if rolled else "failed")
+    action = "already_current" if after == before else "updated"
+    if not post_daemon:
+        return finish("deferred", "daemon_unverified", action)
+    STATE["daemon_version_after"] = post_daemon["appServerVersion"]
+    STATE["daemon_pid_after"] = post_record["pid"] if post_record else None
+    if post_daemon["appServerVersion"] == after:
+        if post_daemon["cliVersion"] != after or post_daemon["managedCodexVersion"] != after or not inspect_daemon():
+            return finish("deferred", "daemon_unverified", action)
+        return finish("aligned", "daemon_already_current", action)
+    daemon_key, cli_key = numeric(post_daemon["appServerVersion"]), numeric(after)
+    if not daemon_key or not cli_key or daemon_key > cli_key:
+        return finish("deferred", "daemon_unverified", action)
+    owner = inspect_daemon()
+    if not owner or not release_root(owner["release_raw"], post_daemon["appServerVersion"]):
+        return finish("deferred", "daemon_unverified", action)
+    reason = idle_reason(owner["daemon_pid"], owner["launcher_pid"])
+    if reason or not independent_before:
+        return finish("deferred", "not_independent" if not independent_before else reason, "deferred")
+    owner_again = inspect_daemon()
+    if owner_again != owner or idle_reason(owner["daemon_pid"], owner["launcher_pid"]):
+        return finish("deferred", "daemon_unverified", "deferred")
+    if not settings_safe():
+        return finish("failed", "unsafe_settings", "failed")
+    try:
+        os.kill(owner["launcher_pid"], signal.SIGTERM)
+    except OSError:
+        return finish("failed", "daemon_recovery_failed", "failed")
+    emit(f"sent TERM to verified Codex launcher pid={owner['launcher_pid']}; waiting for KeepAlive recovery")
+    new_owner, probe = wait_owner(owner["launcher_pid"], owner["daemon_pid"], after, 125)
+    if new_owner and probe:
+        STATE["daemon_pid_after"], STATE["daemon_version_after"] = new_owner["daemon_pid"], probe["appServerVersion"]
+        return finish("aligned", "daemon_caught_up", "updated_and_daemon_caught_up" if action == "updated" else "daemon_caught_up")
+    recovered_owner, recovered_probe = recover_daemon(raw, before, owner["release_raw"], post_daemon["appServerVersion"])
+    if recovered_owner and recovered_probe:
+        STATE["cli_version_after"], STATE["standalone_after"] = before, raw
+        STATE["daemon_pid_after"], STATE["daemon_version_after"] = recovered_owner["daemon_pid"], recovered_probe["appServerVersion"]
+        return finish("failed", "daemon_catchup_failed", "rolled_back")
+    return finish("failed", "daemon_recovery_failed", "failed")
+
+
+try:
+    raise SystemExit(main())
+except SystemExit:
+    raise
+except Exception as exc:
+    emit(f"codex sync internal error: {type(exc).__name__}", True)
+    finish("failed", "internal_error", "failed", True)
+    raise SystemExit(1)
+PY
+}
+
+run_codex_sync_after_gateway() {
+  if run_codex_sync; then
+    CODEX_SYNC_EXIT=0
+  else
+    CODEX_SYNC_EXIT=$?
+  fi
+  return 0
 }
 
 write_status() {
@@ -168,6 +847,7 @@ acquire_lock() {
 while [ $# -gt 0 ]; do
   case "$1" in
     --dry-run) DRY_RUN=1 ;;
+    --codex-only) CODEX_ONLY=1 ;;
     --archive)
       shift
       [ $# -gt 0 ] || { usage >&2; exit 2; }
@@ -211,6 +891,22 @@ fi
 
 [ "$(uname -s)" = Darwin ] || die "this deploy is macOS only"
 [ "$(uname -m)" = arm64 ] || die "this deploy requires Apple Silicon arm64"
+
+if [ "$CODEX_ONLY" = 1 ] && [ "$DRY_RUN" = 1 ]; then
+  printf 'dry-run complete; Codex sync skipped\n'
+  exit 0
+fi
+
+if [ "$CODEX_ONLY" = 1 ]; then
+  command -v python3 >/dev/null 2>&1 || die "missing required tool: python3"
+  acquire_lock
+  if run_codex_sync; then
+    exit 0
+  else
+    codex_rc=$?
+  fi
+  exit "$codex_rc"
+fi
 
 for tool in git python3 curl tar shasum launchctl lsof codesign otool; do
   command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
@@ -547,7 +1243,9 @@ if [ "$current_target" = "$new_target" ]; then
     line "already healthy identity=$identity"
     DEPLOY_SUCCESS=1
     write_status success
-    exit 0
+    run_codex_sync_after_gateway
+    if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
+    exit 21
   fi
   line "current release is not healthy; restarting it"
   launchctl kickstart -k "$JOB" || line "kickstart returned nonzero"
@@ -556,7 +1254,9 @@ if [ "$current_target" = "$new_target" ]; then
     line "healthy identity=$identity"
     DEPLOY_SUCCESS=1
     write_status success
-    exit 0
+    run_codex_sync_after_gateway
+    if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
+    exit 21
   fi
   previous_target=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_target", ""))' "$deploy_root/activation.json" 2>/dev/null || true)
   [ -n "$previous_target" ] && [ "$previous_target" != "$new_target" ] || die "new release is unhealthy and no rollback target is recorded"
@@ -582,6 +1282,7 @@ else
   rollback
 fi
 
+run_codex_sync_after_gateway
 admin_status="skipped"
 if [ "$SKIP_ADMIN_SMOKE" = 0 ]; then
   codex_bin=$(command -v codex 2>/dev/null || true)
@@ -642,3 +1343,4 @@ DEPLOY_SUCCESS=1
 write_status success
 line "deploy success identity=$identity release=$release previous=$previous_target"
 printf 'release=%s\nprevious=%s\nreceipt=%s\n' "$release" "$previous_target" "$deploy_root/DEPLOY-RECEIPT.json"
+if [ "$CODEX_SYNC_EXIT" -ne 0 ]; then exit 21; fi
