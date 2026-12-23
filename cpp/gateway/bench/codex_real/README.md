@@ -51,6 +51,8 @@ for isolated attribution, using a fresh output directory each time. Omit
 
 ## CI memory budget
 
+Exact-version catalog reads send the stored upstream ETag on a conditional request. The fixture answers matching validators with a bodyless 304, and the benchmark checks the served body digest and gateway ETag against the seed read. Concurrent reads may report `wait` when they share another request's revalidation.
+
 Run the same launch with `--check` in place of `--sessions 500`. The fixed
 profile runs 20 sessions, checks health and terminal memory fields, and compares
 ending anonymous RSS and peak RSS to the Release budgets of 17 MiB and 58 MiB.

@@ -229,7 +229,20 @@ namespace {
     }
     rt::Task<void> finish(json::value outcome, const char* file, int line) {
       expectJson(outcome, expected.at("outcome"), name + " outcome", file, line);
-      expectJson(json::value(*fetch.calls), expected.at("calls"), name + " calls", file, line);
+      // The recorded adapter cached only the tail. Preserve the recorded wire
+      // comparison with the additional Opus system breakpoint.
+      auto calls = expected.at("calls");
+      for (auto& call : calls.as_array()) {
+        const auto bodyText = rt::getString(call, "body");
+        if (!bodyText || rt::getString(call, "url") != cc::CLAUDE_CODE_MESSAGES_URL) continue;
+        auto request = rt::jsonParse(*bodyText);
+        if (rt::getString(request, "model") != "claude-opus-5-5") continue;
+        auto* system = rt::getArray(request.as_object(), "system");
+        if (!system || system->empty() || rt::getString(system->back(), "text") != "be brief") continue;
+        system->back().as_object()["cache_control"] = json::object{{"type", "ephemeral"}};
+        call.as_object()["body"] = rt::jsonStringify(request);
+      }
+      expectJson(json::value(*fetch.calls), calls, name + " calls", file, line);
       auto reading = rowsOf(kv);
       const json::value rows = co_await std::move(reading);
       json::value expectedRows = expected.at("rows");

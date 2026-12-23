@@ -286,6 +286,44 @@ ASYNC_TEST("Passport verifies signature, expiry, issuer, audience, client, algor
   AWAIT(badSignature, auth::authenticateAdmin(request("/admin/api-keys", rt::join(signature, ".")))); refused(badSignature, 401);
 }
 
+ASYNC_TEST("Passport LAN binding uses ai-lan with port-scoped non-Secure cookies") {
+  AWAIT(login, passport::handlePassportRoute(rt::Request("http://m1.local:7999/auth/login?return_to=%2Fadmin"), "/auth/login"));
+  ASSERT(login); EXPECT_EQ(login->status(), 302);
+  const rt::URL authorize(login->headers().get("Location").value_or(""));
+  EXPECT_EQ(authorize.origin(), std::string("https://auth.ubq.fi"));
+  EXPECT_EQ(authorize.searchParams().get("client_id"), std::optional<std::string>("ai-lan"));
+  EXPECT_EQ(authorize.searchParams().get("audience"), std::optional<std::string>("ai-lan"));
+  EXPECT_EQ(authorize.searchParams().get("origin"), std::optional<std::string>("http://m1.local:7999"));
+  EXPECT_EQ(authorize.searchParams().get("redirect_uri"), std::optional<std::string>("http://m1.local:7999/auth/callback"));
+  const auto cookies = login->headers().getSetCookie(); ASSERT_EQ(cookies.size(), 2u);
+  EXPECT(rt::startsWith(cookies[0], "uos_ai_passport_7999_state="));
+  EXPECT(rt::startsWith(cookies[1], "uos_ai_passport_7999_verifier="));
+  for (const auto& value : cookies) {
+    EXPECT(!rt::includes(value, "; Secure"));
+    EXPECT(rt::includes(value, "HttpOnly; SameSite=Lax"));
+  }
+}
+
+ASYNC_TEST("Passport LAN JWT authenticates an admin and rejects cross-origin mutation") {
+  Fixture fixture;
+  const std::string token = sign({{"aud", "ai-lan"}, {"clientId", "ai-lan"}});
+  const rt::Headers cookie{{"Cookie", "uos_ai_passport_7999_session=" + token}};
+  AWAIT(admin, auth::authenticateAdmin(rt::Request("http://m1.local:7999/admin/api-keys", {.headers = cookie})));
+  const auto* ok = std::get_if<auth::AdminAuthResultOk>(&admin); ASSERT(ok);
+  const auto* passportMethod = std::get_if<auth::PassportAuthMethod>(&ok->method); ASSERT(passportMethod); EXPECT(passportMethod->user.is_admin);
+  AWAIT(cross, auth::authenticateAdmin(rt::Request("http://m1.local:7999/admin/api-keys", {.method = "POST", .headers = rt::Headers{{"Cookie", "uos_ai_passport_7999_session=" + token}, {"Origin", "http://evil.example"}}, .body = rt::BodyInit(std::string("{}"))})));
+  refused(cross, 403);
+  const rt::Request invalidLan("http://m1.local:7999/admin/api-keys",
+    {.headers = rt::Headers{{"Cookie", "uos_ai_passport_7999_session=invalid"}}});
+  AWAIT(invalid, passport::authenticatePassportSession(invalidLan));
+  ASSERT(invalid);
+  const auto* rejected = std::get_if<passport::PassportResultNotOk>(&*invalid);
+  ASSERT(rejected);
+  EXPECT_EQ(rejected->response.status(), 401);
+  EXPECT_EQ(rejected->response.headers().getSetCookie(),
+    (std::vector<std::string>{"uos_ai_passport_7999_session=; Max-Age=0; Path=/; HttpOnly; SameSite=Lax"}));
+}
+
 ASYNC_TEST("Passport unavailable keys fail closed, proxy origin stays fixed and logout clears only its cookie") {
   Fixture fixture; fixture.jwksStatus = 503; const auto token = sign();
   AWAIT(unavailable, auth::authenticateAdmin(request("/admin/api-keys", token))); refused(unavailable, 502);
@@ -293,6 +331,8 @@ ASYNC_TEST("Passport unavailable keys fail closed, proxy origin stays fixed and 
   AWAIT(proxy, handler(rt::Request(proxyUrl.href(), {.headers = rt::Headers{{"X-Forwarded-Proto", "https"}, {"X-Forwarded-Host", "evil.example"}}})));
   EXPECT_EQ(proxy.status(), 302); EXPECT_EQ(rt::URL(proxy.headers().get("Location").value_or("")).searchParams().get("origin"), std::optional<std::string>(ORIGIN));
   AWAIT(foreignHost, passport::handlePassportRoute(rt::Request("https://evil.example/auth/login"), "/auth/login")); ASSERT(foreignHost); EXPECT_EQ(foreignHost->status(), 401);
+  AWAIT(foreignPort, passport::handlePassportRoute(rt::Request("https://ai.ubq.fi:8443/auth/login"), "/auth/login"));
+  ASSERT(foreignPort); EXPECT_EQ(foreignPort->status(), 401);
   AWAIT(foreignLogout, handler(request("/auth/logout", token, {.method = "POST", .headers = rt::Headers{{"Origin", "https://evil.example"}}}))); EXPECT_EQ(foreignLogout.status(), 403);
   AWAIT(logout, handler(request("/auth/logout", token, {.method = "POST", .headers = rt::Headers{{"Origin", ORIGIN}}}))); EXPECT_EQ(logout.status(), 204);
   const std::vector<std::string> expected{SESSION_COOKIE + "=; Max-Age=0; Path=/; HttpOnly; Secure; SameSite=Lax"}; EXPECT_EQ(logout.headers().getSetCookie(), expected);

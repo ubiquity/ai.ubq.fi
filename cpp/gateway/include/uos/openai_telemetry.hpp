@@ -106,6 +106,42 @@ namespace uos::openai_telemetry {
   // "response.completed" | "response.failed" | "response.incomplete" | "error" | "eof" | "cancelled" | "deadline"
   using ResponseStreamTerminalType = std::string;
 
+  /**
+   * One candidate in the synthetic orchestrator's ordered decision trace.
+   * `outcome` is "served", "attempted", "skipped" or "not_reached". `reason`
+   * carries the failure class for an attempt or the skip reason for a skipped
+   * candidate; it is empty for served and not-reached entries.
+   */
+  struct OrchestratorCandidateTelemetry {
+    std::string model;
+    std::string provider;
+    std::string outcome;
+    std::string reason;
+    friend bool operator==(const OrchestratorCandidateTelemetry&, const OrchestratorCandidateTelemetry&) = default;
+  };
+
+  /**
+   * Decision details for one `ubiquity/orchestrator` request. It travels on the
+   * ordinary request telemetry so the existing `request_terminal` record stays
+   * the single request-correlated log line. Conversation keys and credentials
+   * never enter this structure.
+   */
+  struct OrchestratorDecisionTelemetry {
+    /** "artificial_analysis", "kv" or "builtin" (including before ranking on an early whitelist denial). */
+    std::string rankingSource;
+    /** Number of candidates that carried a ranking score. */
+    std::size_t rankingScored = 0;
+    /** "none", "applied", "already_first", "not_in_plan" or "not_evaluated". */
+    std::string pinState;
+    std::optional<std::string> pinModel;
+    /** Zero-based index of the pinned candidate in the filtered plan before rotation. */
+    std::optional<double> pinPreviousIndex;
+    /** Plan order after pin influence, followed by candidates skipped during filtering. */
+    std::vector<OrchestratorCandidateTelemetry> candidates;
+    std::optional<std::string> servedModel;
+    friend bool operator==(const OrchestratorDecisionTelemetry&, const OrchestratorDecisionTelemetry&) = default;
+  };
+
   struct ResponseTelemetry {
     std::string provider;
     std::optional<RecordedFallbackReason> fallbackReason;
@@ -161,6 +197,10 @@ namespace uos::openai_telemetry {
     std::size_t inStreamRetries = 0;
     json::array upstreamFailureEvents{};
     bool upstreamAuthFollowerStale = false;
+    std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
+    std::optional<json::array> claudeCacheBreakpoints{};
+    /** Content-free "<item_type>:<branch>" reason for a Claude translation failure. */
+    std::optional<std::string> translationFailureReason;
     friend bool operator==(const ResponseTelemetry&, const ResponseTelemetry&) = default;
   };
 
@@ -220,7 +260,12 @@ namespace uos::openai_telemetry {
     std::size_t inStreamRetries = 0;
     json::array upstreamFailureEvents{};
     bool upstreamAuthFollowerStale = false;
+    std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
+    std::optional<json::array> claudeCacheBreakpoints{};
     friend bool operator==(const ResponseTelemetryState&, const ResponseTelemetryState&) = default;
+    /** Content-free "<item_type>:<branch>" reason for a Claude translation failure. */
+    std::optional<std::string> translationFailureReason;
+
   };
 
   // `export const responseTelemetry = new WeakMap<Response, ResponseTelemetryState>()`: an exported

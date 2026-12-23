@@ -87,6 +87,8 @@ namespace uos::openai_telemetry {
       .removedProviderSemanticCommitment = std::nullopt,
       .removedProviderLatencyMs = std::nullopt,
       .removedProviderTerminalStatus = std::nullopt,
+      .orchestratorDecision = std::nullopt,
+      .translationFailureReason = std::nullopt,
     });
   }
 
@@ -227,6 +229,19 @@ namespace uos::openai_telemetry {
       }
       return values;
     }
+
+    // An aggregate carries an orchestrator decision only when every source
+    // response contributed telemetry with the identical decision. A missing
+    // source state, missing decision or differing decision is ambiguous and
+    // therefore omitted.
+    std::optional<OrchestratorDecisionTelemetry> commonOrchestratorDecision(const TelemetryStates& states, std::size_t sourceCount) {
+      if (sourceCount == 0 || states.size() != sourceCount || !states.front()->orchestratorDecision) return std::nullopt;
+      const OrchestratorDecisionTelemetry& first = *states.front()->orchestratorDecision;
+      for (const std::shared_ptr<ResponseTelemetryState>& state : states) {
+        if (!state->orchestratorDecision || !(*state->orchestratorDecision == first)) return std::nullopt;
+      }
+      return first;
+    }
   }
 
   rt::Response aggregateResponseTelemetry(const std::vector<rt::Response>& sources, rt::Response target) {
@@ -344,6 +359,8 @@ namespace uos::openai_telemetry {
     aggregate->removedProviderLatencyMs =
       !removedProviderLatencies.empty() ? std::optional<double>(rt::Math::max(std::span<const double>(removedProviderLatencies))) : std::nullopt;
     aggregate->removedProviderTerminalStatus = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::removedProviderTerminalStatus));
+    aggregate->orchestratorDecision = commonOrchestratorDecision(states, sources.size());
+    aggregate->translationFailureReason = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::translationFailureReason));
     return attachResponseTelemetry(std::move(target), std::move(aggregate));
   }
 
@@ -402,6 +419,9 @@ namespace uos::openai_telemetry {
       .inStreamRetries = state.inStreamRetries,
       .upstreamFailureEvents = state.upstreamFailureEvents,
       .upstreamAuthFollowerStale = state.upstreamAuthFollowerStale,
+      .orchestratorDecision = state.orchestratorDecision,
+      .claudeCacheBreakpoints = state.claudeCacheBreakpoints,
+      .translationFailureReason = state.translationFailureReason,
     };
   }
 
@@ -621,6 +641,9 @@ namespace uos::openai_telemetry {
     const UsageContext telemetryContext = withResponseTelemetryContext(context, state);
     rt::Promise<rt::Response> running(run(telemetryContext));
     rt::Response response = co_await running.wait();
+    // A translation failure that was recovered by a later candidate is not a
+    // terminal failure of the delivered response.
+    if (response.ok()) state->translationFailureReason.reset();
     // An error normalizer may be the only source of final-response diagnostics.
     // Retain those fields before replacing its response attachment, without
     // replacing dispatch/accounting state or borrowing another provider's ID.
@@ -825,6 +848,11 @@ namespace uos::openai_telemetry {
       telemetry.promptCacheKeyPresent = details.promptCacheKeyPresent.value_or(false);
       telemetry.promptCacheMode = details.promptCacheMode.value_or("unspecified");
       telemetry.explicitBreakpointCount = details.explicitBreakpointCount.value_or(0);
+      if (telemetry.claudeCacheBreakpoints) {
+        telemetry.claudeCacheBreakpoints.reset();
+        telemetry.providerRequestId.reset();
+        telemetry.accountCohortId.reset();
+      }
     }
     return rt::Promise<void>::resolve();
   }

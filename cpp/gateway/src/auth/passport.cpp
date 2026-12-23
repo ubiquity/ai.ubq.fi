@@ -32,13 +32,80 @@ namespace uos::auth::passport {
     using rt::record::Writer;
 
     constexpr std::string_view ISSUER = "https://auth.ubq.fi";
-    constexpr std::string_view ORIGIN = "https://ai.ubq.fi";
-    const std::string CALLBACK = std::string(ORIGIN) + "/auth/callback";
-    constexpr std::string_view SESSION_COOKIE = "__Host-uos_ai_passport_session";
-    constexpr std::string_view STATE_COOKIE = "__Host-uos_ai_passport_state";
-    constexpr std::string_view VERIFIER_COOKIE = "__Host-uos_ai_passport_verifier";
     constexpr double JWKS_TTL_MS = 300'000;
-    constexpr std::string_view COOKIE_ATTRIBUTES = "; Path=/; HttpOnly; Secure; SameSite=Lax";
+
+    struct PassportBinding {
+      std::string client_id;
+      std::string audience;
+      std::string origin;
+      std::string redirect_uri;
+      std::string session_cookie;
+      std::string state_cookie;
+      std::string verifier_cookie;
+      std::string cookie_attributes;
+      bool persistent_sessions;
+    };
+
+    const PassportBinding& productionBinding() {
+      static const PassportBinding binding{
+        .client_id = "ai",
+        .audience = "ai",
+        .origin = "https://ai.ubq.fi",
+        .redirect_uri = "https://ai.ubq.fi/auth/callback",
+        .session_cookie = "__Host-uos_ai_passport_session",
+        .state_cookie = "__Host-uos_ai_passport_state",
+        .verifier_cookie = "__Host-uos_ai_passport_verifier",
+        .cookie_attributes = "; Path=/; HttpOnly; Secure; SameSite=Lax",
+        .persistent_sessions = true,
+      };
+      return binding;
+    }
+
+    bool isIpv4LoopbackHost(std::string_view hostname) {
+      const std::vector<std::string> octets = rt::split(hostname, ".");
+      if (octets.size() != 4) return false;
+      std::vector<double> parsed;
+      for (const std::string& octet : octets) parsed.push_back(rt::stringToNumber(octet));
+      for (std::size_t index = 0; index < parsed.size(); ++index) {
+        const double octet = parsed[index];
+        if (!(rt::Number::isInteger(octet) && octet >= 0 && octet <= 255 && rt::numberToString(octet) == octets[index])) return false;
+      }
+      return parsed[0] == 127;
+    }
+
+    bool isLocalPassportHost(std::string_view hostname) {
+      const std::string host = rt::toLowerCase(hostname);
+      return host == "m1.local" || host == "localhost" || host == "::1" || host == "[::1]" || host == "0:0:0:0:0:0:0:1" || isIpv4LoopbackHost(host);
+    }
+
+    /** The production binding stays fixed. The Mac LAN service may use the Cloudflare
+     * Passport development client for an exact HTTP origin on port 7999. That path
+     * stores the short-lived JWT directly instead of creating a persistent app session. */
+    std::optional<PassportBinding> passportBinding(const rt::Request& req) {
+      try {
+        const rt::URL url(req.url());
+        const std::string host = rt::toLowerCase(url.hostname());
+        if (url.host() == "ai.ubq.fi" && (url.protocol() == "https:" || (url.protocol() == "http:" && req.headers().get("x-forwarded-proto") == "https"))) {
+          return productionBinding();
+        }
+        if (url.protocol() != "http:" || url.port() != "7999" || !isLocalPassportHost(host)) return std::nullopt;
+        const std::string origin = url.origin();
+        if (origin.empty()) return std::nullopt;
+        return PassportBinding{
+          .client_id = "ai-lan",
+          .audience = "ai-lan",
+          .origin = origin,
+          .redirect_uri = origin + "/auth/callback",
+          .session_cookie = "uos_ai_passport_7999_session",
+          .state_cookie = "uos_ai_passport_7999_state",
+          .verifier_cookie = "uos_ai_passport_7999_verifier",
+          .cookie_attributes = "; Path=/; HttpOnly; SameSite=Lax",
+          .persistent_sessions = false,
+        };
+      } catch (...) {
+        return std::nullopt;
+      }
+    }
 
     // `PassportClaims`, once validClaims accepted them.
     struct PassportClaims {
@@ -106,17 +173,13 @@ namespace uos::auth::passport {
       return matches.size() == 1 ? std::optional<std::string>(rt::slice(matches[0], static_cast<double>(rt::length(name)) + 1)) : std::nullopt;
     }
 
-    std::string sessionCookie(const std::string& token) {
-      return std::string(SESSION_COOKIE) + "=" + token + "; Max-Age=" + rt::numberToString(passport_sessions::PASSPORT_COOKIE_MAX_AGE_SECONDS) +
-             std::string(COOKIE_ATTRIBUTES);
+    std::string sessionCookie(const PassportBinding& binding, const std::string& token) {
+      return binding.session_cookie + "=" + token + "; Max-Age=" + rt::numberToString(passport_sessions::PASSPORT_COOKIE_MAX_AGE_SECONDS) + binding.cookie_attributes;
     }
 
-    // node:http receives Caddy's HTTP request with the original Host. Never derive
-    // the registered client, issuer or callback from forwarded hosts or user input.
-    bool isPassportRequest(const rt::Request& req) {
-      const rt::URL url(req.url());
-      return url.host() == "ai.ubq.fi" && (url.protocol() == "https:" || (url.protocol() == "http:" && req.headers().get("x-forwarded-proto") == "https"));
-    }
+    std::string clearSessionCookie(const PassportBinding& binding) { return binding.session_cookie + "=; Max-Age=0" + binding.cookie_attributes; }
+    std::string clearStateCookie(const PassportBinding& binding) { return binding.state_cookie + "=; Max-Age=0" + binding.cookie_attributes; }
+    std::string clearVerifierCookie(const PassportBinding& binding) { return binding.verifier_cookie + "=; Max-Age=0" + binding.cookie_attributes; }
 
     // `await response.body?.cancel()`
     rt::Task<void> cancelBody(rt::Response response) {
@@ -233,7 +296,7 @@ namespace uos::auth::passport {
       return text && *text == expected;
     }
 
-    std::optional<PassportClaims> validClaims(const json::value& value) {
+    std::optional<PassportClaims> validClaims(const json::value& value, const PassportBinding& binding) {
       if (!utils::isRecord(value)) return std::nullopt;
       const double now = rt::Math::floor(rt::dateNow() / 1000);
       const json::value* handle = rt::get(value, "handle");
@@ -246,7 +309,7 @@ namespace uos::auth::passport {
         !scopes || (scopes->is_array() && scopes->as_array().size() <= 128 && std::all_of(scopes->as_array().begin(), scopes->as_array().end(), [](const json::value& scope) {
                       return scope.is_string() && rt::length(std::string_view(scope.get_string())) <= 500;
                     }));
-      const bool valid = isText(rt::get(value, "iss"), ISSUER) && isText(rt::get(value, "aud"), "ai") && isText(rt::get(value, "clientId"), "ai") &&
+      const bool valid = isText(rt::get(value, "iss"), ISSUER) && isText(rt::get(value, "aud"), binding.audience) && isText(rt::get(value, "clientId"), binding.client_id) &&
                          boundedString(rt::get(value, "sub"), 500) && boundedString(rt::get(value, "jti"), 500) && boundedString(rt::get(value, "auth"), 160) &&
                          isAdmin && (!handle || (handle->is_string() && rt::length(std::string_view(handle->get_string())) <= 500)) && scopesValid && iat &&
                          rt::Number::isSafeInteger(*iat) && *iat <= now + 60 && exp && rt::Number::isSafeInteger(*exp) && *exp > now && *exp > *iat &&
@@ -265,8 +328,8 @@ namespace uos::auth::passport {
         .handle = handle ? std::optional<std::string>(std::string(handle->get_string())) : std::nullopt,
         .isAdmin = *isAdmin,
         .scopes = std::move(scopeList),
-        .aud = "ai",
-        .clientId = "ai",
+        .aud = binding.audience,
+        .clientId = binding.client_id,
         .auth = std::string(*rt::getString(rt::get(value, "auth"))),
         .iat = *iat,
         .exp = *exp,
@@ -275,7 +338,7 @@ namespace uos::auth::passport {
       };
     }
 
-    rt::Task<PassportClaims> verifyToken(std::string token) {
+    rt::Task<PassportClaims> verifyToken(std::string token, const PassportBinding& binding) {
       static const rt::Regex PART("^[A-Za-z0-9_-]+$", "");
       if (token.empty() || rt::length(token) > 32'768) throw PassportError();
       const std::vector<std::string> parts = rt::split(token, ".");
@@ -287,7 +350,7 @@ namespace uos::auth::passport {
       if (!utils::isRecord(header) || !isText(rt::get(header, "alg"), "RS256") || !isText(rt::get(header, "typ"), "JWT") || !boundedString(rt::get(header, "kid"), 200)) {
         throw PassportError();
       }
-      const std::optional<PassportClaims> claims = validClaims(claimsValue);
+      const std::optional<PassportClaims> claims = validClaims(claimsValue, binding);
       constexpr std::array<std::string_view, 5> FORBIDDEN_HEADERS{"jku", "x5u", "x5c", "jwk", "crit"};
       if (std::any_of(FORBIDDEN_HEADERS.begin(), FORBIDDEN_HEADERS.end(), [&header](std::string_view name) { return rt::get(header, name) != nullptr; }) || !claims) {
         throw PassportError();
@@ -315,13 +378,15 @@ namespace uos::auth::passport {
     }
 
     std::optional<rt::Response> passportAdminRejection(const rt::Request& req, const PassportAuthMethod& method) {
+      const std::optional<PassportBinding> binding = passportBinding(req);
+      if (!binding) return errorResponse(PassportError());
       if (method.user.agent_token_id) return errorResponse(PassportError());
       if (!method.user.is_admin) return http::openaiError(403, "Forbidden", std::string("forbidden"));
       const std::string requestMethod = req.method();
       if (requestMethod == "GET" || requestMethod == "HEAD" || requestMethod == "OPTIONS") return std::nullopt;
       const std::optional<std::string> origin = req.headers().get("origin");
       const std::optional<std::string> site = req.headers().get("sec-fetch-site");
-      if ((origin && *origin != ORIGIN) || (site && *site != "same-origin" && *site != "none")) return http::openaiError(403, "Forbidden", std::string("forbidden"));
+      if ((origin && *origin != binding->origin) || (site && *site != "same-origin" && *site != "none")) return http::openaiError(403, "Forbidden", std::string("forbidden"));
       return std::nullopt;
     }
 
@@ -333,9 +398,6 @@ namespace uos::auth::passport {
       init.headers = std::move(headers);
       return rt::Response(rt::BodyInit(nullptr), std::move(init));
     }
-
-    std::string clearStateCookie() { return std::string(STATE_COOKIE) + "=; Max-Age=0" + std::string(COOKIE_ATTRIBUTES); }
-    std::string clearVerifierCookie() { return std::string(VERIFIER_COOKIE) + "=; Max-Age=0" + std::string(COOKIE_ATTRIBUTES); }
 
     rt::Task<rt::Response> exchangeCode(const json::object& exchange) {
       rt::RequestInit init;
@@ -359,21 +421,23 @@ namespace uos::auth::passport {
       std::optional<rt::Response> success;
       rt::Reason failure;
       try {
+        const std::optional<PassportBinding> binding = passportBinding(req);
+        if (!binding) throw PassportError();
         rt::URL url(req.url());
         const rt::URLSearchParams& params = url.searchParams();
         const std::optional<std::string> state = params.get("state");
         const std::optional<std::string> code = params.get("code");
-        const std::optional<std::string> codeVerifier = cookie(req, VERIFIER_COOKIE);
+        const std::optional<std::string> codeVerifier = cookie(req, binding->verifier_cookie);
         const json::value codeValue = code ? json::value(*code) : json::value(nullptr);
-        if (!state || state->empty() || !STATE.test(*state) || state != cookie(req, STATE_COOKIE) || !codeVerifier || codeVerifier->empty() ||
+        if (!state || state->empty() || !STATE.test(*state) || state != cookie(req, binding->state_cookie) || !codeVerifier || codeVerifier->empty() ||
             !VERIFIER.test(*codeVerifier) || !boundedString(code ? &codeValue : nullptr, 500) || params.getAll("state").size() != 1 || params.getAll("code").size() != 1)
           throw PassportError();
         json::object exchange;
         exchange["code"] = *code;
-        exchange["clientId"] = "ai";
-        exchange["audience"] = "ai";
-        exchange["origin"] = std::string(ORIGIN);
-        exchange["redirectUri"] = CALLBACK;
+        exchange["clientId"] = binding->client_id;
+        exchange["audience"] = binding->audience;
+        exchange["origin"] = binding->origin;
+        exchange["redirectUri"] = binding->redirect_uri;
         exchange["codeVerifier"] = *codeVerifier;
         exchange["appSession"] = true;
         auto call = exchangeCode(exchange);
@@ -387,21 +451,27 @@ namespace uos::auth::passport {
         const json::value body = co_await std::move(reading);
         const std::optional<std::string_view> accessToken = rt::getString(rt::get(body, "accessToken"));
         if (!utils::isRecord(body) || !accessToken) throw PassportError();
-        auto verifying = verifyToken(std::string(*accessToken));
+        auto verifying = verifyToken(std::string(*accessToken), *binding);
         const PassportClaims claims = co_await std::move(verifying);
         if (!claims.agentTokenId.isNullish()) throw PassportError();
-        const json::value* appSession = rt::get(body, "appSession");
-        const json::value grant = appSession ? *appSession : json::value(nullptr);
-        auto creating = passport_sessions::createPassportSession(grant, claims.sub, cookie(req, SESSION_COOKIE));
-        const std::string token = co_await std::move(creating);
-        success = redirect(rt::endsWith(*state, ".admin") ? "/admin" : "/chat", {sessionCookie(token), clearStateCookie(), clearVerifierCookie()});
+        std::string token = std::string(*accessToken);
+        if (binding->persistent_sessions) {
+          const json::value* appSession = rt::get(body, "appSession");
+          const json::value grant = appSession ? *appSession : json::value(nullptr);
+          auto creating = passport_sessions::createPassportSession(grant, claims.sub, cookie(req, binding->session_cookie));
+          token = co_await std::move(creating);
+        }
+        success = redirect(rt::endsWith(*state, ".admin") ? "/admin" : "/chat", {sessionCookie(*binding, token), clearStateCookie(*binding), clearVerifierCookie(*binding)});
       } catch (...) {
         failure = std::current_exception();
       }
       if (success) co_return *success;
       rt::Response response = errorResponse(failure);
-      response.headers().append("Set-Cookie", clearStateCookie());
-      response.headers().append("Set-Cookie", clearVerifierCookie());
+      const std::optional<PassportBinding> binding = passportBinding(req);
+      if (binding) {
+        response.headers().append("Set-Cookie", clearStateCookie(*binding));
+        response.headers().append("Set-Cookie", clearVerifierCookie(*binding));
+      }
       co_return response;
     }
   }
@@ -449,15 +519,23 @@ namespace uos::auth::passport {
   }
 
   rt::Response renewPassportSessionCookie(const rt::Request& req, rt::Response response) {
-    const std::optional<std::string> token = cookie(req, SESSION_COOKIE);
-    if (response.ok() && token && !token->empty() && passport_sessions::isPersistentPassportSession(*token)) response.headers().append("Set-Cookie", sessionCookie(*token));
+    const std::optional<PassportBinding> binding = passportBinding(req);
+    if (!binding) return response;
+    const std::optional<std::string> token = cookie(req, binding->session_cookie);
+    if (response.ok() && token && !token->empty() && passport_sessions::isPersistentPassportSession(*token)) {
+      response.headers().append("Set-Cookie", sessionCookie(*binding, *token));
+    }
     return response;
   }
 
   rt::Task<std::optional<PassportResult>> authenticatePassportSession(rt::Request req) {
-    const std::optional<std::string> token = cookie(req, SESSION_COOKIE);
+    const std::optional<PassportBinding> binding = passportBinding(req);
+    if (!binding) {
+      if (!cookie(req, productionBinding().session_cookie)) co_return std::nullopt;
+      co_return PassportResult(PassportResultNotOk{.response = errorResponse(PassportError())});
+    }
+    const std::optional<std::string> token = cookie(req, binding->session_cookie);
     if (!token) co_return std::nullopt;
-    if (!isPassportRequest(req)) co_return PassportResult(PassportResultNotOk{.response = errorResponse(PassportError())});
     std::optional<PassportResultOk> accepted;
     rt::Reason failure;
     try {
@@ -482,7 +560,7 @@ namespace uos::auth::passport {
             },
         };
       } else {
-        auto verifying = verifyToken(*token);
+        auto verifying = verifyToken(*token, *binding);
         const PassportClaims claims = co_await std::move(verifying);
         accepted = PassportResultOk{
           .method =
@@ -507,8 +585,8 @@ namespace uos::auth::passport {
     }
     if (accepted) co_return PassportResult(std::move(*accepted));
     rt::Response response = errorResponse(failure);
-    if (passport_sessions::isPersistentPassportSession(*token) && response.status() == 401) {
-      response.headers().append("Set-Cookie", std::string(SESSION_COOKIE) + "=; Max-Age=0" + std::string(COOKIE_ATTRIBUTES));
+    if (response.status() == 401 && (!binding->persistent_sessions || passport_sessions::isPersistentPassportSession(*token))) {
+      response.headers().append("Set-Cookie", clearSessionCookie(*binding));
     }
     co_return PassportResult(PassportResultNotOk{.response = response});
   }
@@ -527,7 +605,8 @@ namespace uos::auth::passport {
 
   rt::Task<std::optional<rt::Response>> handlePassportRoute(rt::Request req, std::string path) {
     if (path != "/auth/login" && path != "/auth/callback" && path != "/auth/logout") co_return std::nullopt;
-    if (!isPassportRequest(req)) co_return errorResponse(PassportError());
+    const std::optional<PassportBinding> binding = passportBinding(req);
+    if (!binding) co_return errorResponse(PassportError());
     if (req.method() != (path == "/auth/logout" ? "POST" : "GET")) co_return http::openaiError(405, "Method not allowed", std::string("method_not_allowed"));
     if (path == "/auth/callback") {
       auto handling = callback(req);
@@ -537,17 +616,17 @@ namespace uos::auth::passport {
     if (path == "/auth/logout") {
       const std::optional<std::string> origin = req.headers().get("origin");
       const std::optional<std::string> site = req.headers().get("sec-fetch-site");
-      if ((origin && *origin != ORIGIN) || (site && *site != "same-origin" && *site != "none")) {
+      if ((origin && *origin != binding->origin) || (site && *site != "same-origin" && *site != "none")) {
         co_return http::openaiError(403, "Forbidden", std::string("forbidden"));
       }
       std::optional<rt::Response> revoked;
       rt::Reason failure;
       try {
-        auto revoking = passport_sessions::revokePassportSession(cookie(req, SESSION_COOKIE).value_or(""));
+        auto revoking = passport_sessions::revokePassportSession(cookie(req, binding->session_cookie).value_or(""));
         const std::string upstream = co_await std::move(revoking);
         rt::ResponseInit init;
         init.status = 204;
-        init.headers = rt::Headers{{"Set-Cookie", std::string(SESSION_COOKIE) + "=; Max-Age=0" + std::string(COOKIE_ATTRIBUTES)},
+        init.headers = rt::Headers{{"Set-Cookie", clearSessionCookie(*binding)},
                                    {"Cache-Control", "no-store"},
                                    {"X-UOS-Passport-Upstream-Revoke", upstream}};
         revoked = rt::Response(rt::BodyInit(nullptr), std::move(init));
@@ -570,16 +649,16 @@ namespace uos::auth::passport {
     const std::string challenge = utils::base64UrlEncode(digest);
     rt::URL authorize(std::string(ISSUER) + "/authorize");
     const std::array<std::pair<std::string_view, std::string>, 5> parameters{{
-      {"client_id", "ai"},
-      {"audience", "ai"},
-      {"origin", std::string(ORIGIN)},
-      {"redirect_uri", CALLBACK},
+      {"client_id", binding->client_id},
+      {"audience", binding->audience},
+      {"origin", binding->origin},
+      {"redirect_uri", binding->redirect_uri},
       {"state", state},
     }};
     for (const auto& [name, value] : parameters) authorize.searchParams().set(name, value);
     authorize.searchParams().set("code_challenge", challenge);
     authorize.searchParams().set("code_challenge_method", "S256");
-    co_return redirect(authorize.toString(), {std::string(STATE_COOKIE) + "=" + state + "; Max-Age=600" + std::string(COOKIE_ATTRIBUTES),
-                                              std::string(VERIFIER_COOKIE) + "=" + verifier + "; Max-Age=600" + std::string(COOKIE_ATTRIBUTES)});
+    co_return redirect(authorize.toString(), {binding->state_cookie + "=" + state + "; Max-Age=600" + binding->cookie_attributes,
+                                              binding->verifier_cookie + "=" + verifier + "; Max-Age=600" + binding->cookie_attributes});
   }
 }

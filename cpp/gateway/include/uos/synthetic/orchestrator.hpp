@@ -1,14 +1,16 @@
 #pragma once
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
+#include "uos/kv.hpp"
+#include "uos/models/family_latest.hpp"
 #include "uos/openai_telemetry.hpp"
-#include "uos/provider/gemini.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/date.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/kv_js.hpp"
 #include "uos/rt/number.hpp"
 #include "uos/rt/prelude.hpp"
 #include "uos/rt/string.hpp"
@@ -21,6 +23,7 @@
 #include <map>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <string>
 #include <string_view>
 #include <unordered_map>
@@ -33,7 +36,11 @@ namespace uos::synthetic::orchestrator {
     "Most intelligent currently available subscription-backed frontier model, with availability-aware waterfall fallback.";
   inline constexpr double CREATED = 1'796'860'800;
   inline constexpr double EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95;
+  inline constexpr double ADVERTISED_CONTEXT_WINDOW_CAP = 1'000'000;
+  inline constexpr std::string_view CONTEXT_LENGTH_EXCEEDED = "context_length_exceeded";
   inline constexpr double RANKING_TTL_MS = 24 * 60 * 60'000;
+  inline constexpr double RANKING_REFRESH_MIN_AGE_MS = 60 * 60'000;
+  inline constexpr std::size_t MAX_RANKING_ROWS = 64;
   inline constexpr std::size_t MAX_COOLDOWNS = 64;
   inline constexpr std::size_t MAX_PINS = 4096;
   inline constexpr std::size_t MAX_COOLDOWN_CAS_ATTEMPTS = 4;
@@ -41,46 +48,29 @@ namespace uos::synthetic::orchestrator {
   inline constexpr std::string_view RANKING_API = "https://artificialanalysis.ai/api/v2/language/models/free";
   inline constexpr std::string_view RANKING_ENV = "UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY";
   // The synthetic model advertises the normal Codex choices. Each candidate
-  // receives the closest level it advertises: Claude MAX (including XHIGH),
-  // Gemini XHIGH (HIGH for MAX), and GPT MAX (XHIGH and MAX are native).
+  // receives the closest level it advertises: Claude MAX (including XHIGH) and
+  // GPT MAX (XHIGH and MAX are native).
   inline constexpr std::array<std::string_view, 6> REASONING_LEVELS{"low", "medium", "high", "xhigh", "max", "ultra"};
   inline constexpr std::array<std::string_view, 8> SUPPORTED_REASONING_LEVELS{"none", "minimal", "low", "medium", "high", "xhigh", "max", "ultra"};
   inline constexpr std::string_view DEFAULT_REASONING_LEVEL = "medium";
 
   struct CandidateDefinition {
     std::string_view id;
-    std::string_view provider;  // codex | claude_code | gemini
-    double context_window;
+    std::string_view provider;  // codex | claude_code
+    double context_window;  // Zero when the provider does not declare a limit.
     std::string_view max_reasoning_level;
+    // Exact advertised tiers for a runtime-resolved candidate. Empty keeps the
+    // historical low..max clamp for legacy callers.
+    std::span<const std::string_view> reasoning_levels{};
+    // Catalog release/created timestamp in epoch seconds when the provider
+    // publishes one; zero otherwise. Orders unscored candidates.
+    double released_at = 0;
   };
-
-  inline constexpr std::array<CandidateDefinition, 6> CANDIDATES{{
-    {"claude-fable-5-2", "claude_code", 200'000, "max"},
-    {"gemini-4-neon", "gemini", 524'288, "xhigh"},
-    {"gpt-6.2-astra", "codex", 400'000, "max"},
-    {"claude-opus-5-5", "claude_code", 200'000, "max"},
-    {"gpt-6.2-sol", "codex", 400'000, "max"},
-    {"gpt-6-luna", "codex", 400'000, "max"},
-  }};
 
   inline bool isOrchestratorModel(std::string_view model) { return rt::toLowerCase(rt::trim(model)) == MODEL_ID; }
 
-  inline const CandidateDefinition* candidate(std::string_view id) {
-    for (const auto& value : CANDIDATES) if (value.id == id) return &value;
-    return nullptr;
-  }
-
   inline std::optional<std::string> aliasGatewayId(std::string_view aaSlug) {
-    static constexpr std::array<std::pair<std::string_view, std::string_view>, 6> ALIASES{{
-      {"claude-fable-5-2", "claude-fable-5-2"},
-      {"gpt-6-2-astra", "gpt-6.2-astra"},
-      {"gemini-4-neon", "gemini-4-neon"},
-      {"claude-opus-5-5", "claude-opus-5-5"},
-      {"gpt-6-2-sol", "gpt-6.2-sol"},
-      {"gpt-6-luna", "gpt-6-luna"},
-    }};
-    for (const auto& alias : ALIASES) if (alias.first == aaSlug) return std::string(alias.second);
-    return std::nullopt;
+    return models::family_latest::gatewayModelIdFromAaSlug(aaSlug);
   }
 
   inline std::string requestedEffort(const json::object& rawRecord) {
@@ -103,6 +93,25 @@ namespace uos::synthetic::orchestrator {
     return value;
   }
 
+  /** Closest advertised effort to the normal Codex default, preferring the lower tier on ties. */
+  inline std::string defaultReasoningLevelFor(const std::vector<std::string>& levels) {
+    const int target = reasoningLevelRank(DEFAULT_REASONING_LEVEL);
+    int best_distance = -1;
+    int best_rank = -1;
+    std::string best;
+    for (const auto& level : levels) {
+      const int rank = reasoningLevelRank(level);
+      if (rank < 0) continue;
+      const int distance = rank > target ? rank - target : target - rank;
+      if (best_rank < 0 || distance < best_distance || (distance == best_distance && rank < best_rank)) {
+        best = level;
+        best_rank = rank;
+        best_distance = distance;
+      }
+    }
+    return best.empty() ? std::string(DEFAULT_REASONING_LEVEL) : best;
+  }
+
   inline bool isSupportedEffort(std::string_view effort) {
     return reasoningLevelRank(rt::toLowerCase(rt::trim(effort))) >= 0;
   }
@@ -115,6 +124,23 @@ namespace uos::synthetic::orchestrator {
   inline std::string effortForCandidate(const CandidateDefinition& candidate, std::string_view requested) {
     const auto normalized = normalizeEffort(requested);
     const int requested_rank = reasoningLevelRank(normalized);
+    if (!candidate.reasoning_levels.empty()) {
+      std::string best;
+      int best_rank = -1;
+      int best_distance = 0;
+      for (const auto level : candidate.reasoning_levels) {
+        const std::string candidate_level = rt::toLowerCase(rt::trim(level));
+        const int rank = reasoningLevelRank(candidate_level);
+        if (rank < 0) continue;
+        const int distance = requested_rank < 0 ? rank : (rank > requested_rank ? rank - requested_rank : requested_rank - rank);
+        if (best_rank < 0 || distance < best_distance || (distance == best_distance && rank < best_rank)) {
+          best = candidate_level;
+          best_rank = rank;
+          best_distance = distance;
+        }
+      }
+      if (best_rank >= 0) return best;
+    }
     const int lowest_rank = reasoningLevelRank("low");
     const int highest_rank = reasoningLevelRank(candidate.max_reasoning_level);
     if (requested_rank < lowest_rank) return "low";
@@ -138,52 +164,119 @@ namespace uos::synthetic::orchestrator {
     return record;
   }
 
+  // Only a supplied, finite numeric intelligence index counts as a ranking
+  // score. A missing, null, empty or invalid value stays unranked instead of
+  // becoming a synthetic zero that would sort ahead of unranked candidates.
+  inline std::optional<double> suppliedRankingScore(const json::value& row) {
+    const auto* evaluations = rt::getObject(row, "evaluations");
+    if (!evaluations) return std::nullopt;
+    if (const auto score = rt::getNumber(*evaluations, "artificial_analysis_intelligence_index")) {
+      if (!rt::Number::isFinite(*score)) return std::nullopt;
+      return score;
+    }
+    const auto text = rt::getString(*evaluations, "artificial_analysis_intelligence_index");
+    if (!text) return std::nullopt;
+    const std::string trimmed = rt::trim(*text);
+    if (trimmed.empty()) return std::nullopt;
+    const double score = rt::stringToNumber(trimmed);
+    if (!rt::Number::isFinite(score)) return std::nullopt;
+    return score;
+  }
+
+  // Keep at most MAX_RANKING_ROWS entries. The retained set is the highest
+  // scores, tie-broken by key, so pagination and KV writes stay bounded and
+  // deterministic while a dropped lower score still sorts after every
+  // retained score.
+  inline void insertBoundedRankingScore(std::map<std::string, double>& scores, std::string key, double score) {
+    const auto existing = scores.find(key);
+    if (existing != scores.end()) {
+      if (score > existing->second) existing->second = score;
+      return;
+    }
+    if (scores.size() < MAX_RANKING_ROWS) {
+      scores.emplace(std::move(key), score);
+      return;
+    }
+    auto weakest = scores.begin();
+    for (auto it = std::next(scores.begin()); it != scores.end(); ++it) {
+      if (it->second < weakest->second || (it->second == weakest->second && it->first > weakest->first)) weakest = it;
+    }
+    if (score > weakest->second || (score == weakest->second && key < weakest->first)) {
+      scores.erase(weakest);
+      scores.emplace(std::move(key), score);
+    }
+  }
+
   inline std::map<std::string, double> parseAaRanking(const json::array& pages) {
-    std::map<std::string, double> scores;
+    std::map<std::string, double> slugScores;
     for (const auto& page : pages) {
       const auto* rows = rt::getArray(page, "data");
       if (!rows) continue;
       for (const auto& row : *rows) {
         const auto slug = rt::getString(row, "slug");
         if (!slug) continue;
-        const auto mapped = aliasGatewayId(rt::trim(*slug));
-        if (!mapped) continue;
-        const auto* evaluations = rt::getObject(row, "evaluations");
-        if (!evaluations) continue;
-        double score = 0;
-        if (const auto number = rt::getNumber(*evaluations, "artificial_analysis_intelligence_index")) score = *number;
-        else if (const auto text = rt::getString(*evaluations, "artificial_analysis_intelligence_index")) score = rt::stringToNumber(std::string(*text));
-        if (!rt::Number::isFinite(score)) continue;
-        auto found = scores.find(*mapped);
-        if (found == scores.end() || score > found->second) scores[*mapped] = score;
+        const std::string trimmed = rt::trim(*slug);
+        if (!aliasGatewayId(trimmed)) continue;
+        const auto score = suppliedRankingScore(row);
+        if (!score) continue;
+        insertBoundedRankingScore(slugScores, trimmed, *score);
       }
+    }
+    std::map<std::string, double> scores;
+    for (const auto& [slug, score] : slugScores) {
+      const auto mapped = aliasGatewayId(slug);
+      if (!mapped) continue;
+      auto found = scores.find(*mapped);
+      if (found == scores.end() || score > found->second) scores[*mapped] = score;
     }
     return scores;
   }
 
-  inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking) {
-    std::vector<std::pair<const CandidateDefinition*, double>> ranked;
-    std::vector<const CandidateDefinition*> unranked;
-    for (const auto& value : CANDIDATES) {
-      const auto found = ranking.find(std::string(value.id));
-      if (found == ranking.end()) unranked.push_back(&value);
-      else ranked.emplace_back(&value, found->second);
+  // Resolve a concrete candidate id to its exact score. Exact matches win;
+  // otherwise compare canonical family ids so dotted and dashed gateway ids
+  // for the same version share a score without crossing versions or families.
+  inline std::optional<double> rankingScoreFor(const std::map<std::string, double>& ranking, std::string_view modelId) {
+    if (const auto exact = ranking.find(std::string(modelId)); exact != ranking.end()) return exact->second;
+    const auto canonical = models::family_latest::canonicalGatewayModelId(modelId, true);
+    if (!canonical) return std::nullopt;
+    std::optional<double> best;
+    for (const auto& [key, score] : ranking) {
+      const auto candidate_key = models::family_latest::canonicalGatewayModelId(key, true);
+      if (!candidate_key || *candidate_key != *canonical) continue;
+      if (!best || score > *best) best = score;
     }
-    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right) {
-      if (left.second != right.second) return left.second > right.second;
-      return std::distance(CANDIDATES.data(), left.first) < std::distance(CANDIDATES.data(), right.first);
+    return best;
+  }
+
+  // Deterministic pool order without a named candidate list: scored candidates
+  // by Artificial Analysis intelligence index descending, then unscored
+  // candidates by newest catalog release/created timestamp descending and id.
+  inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking,
+                                                 const std::vector<const CandidateDefinition*>& candidates) {
+    std::vector<const CandidateDefinition*> ordered;
+    ordered.reserve(candidates.size());
+    for (const auto* value : candidates) if (value) ordered.push_back(value);
+    const auto timestamp_then_id = [](const CandidateDefinition* left, const CandidateDefinition* right) {
+      if (left->released_at != right->released_at) return left->released_at > right->released_at;
+      return left->id < right->id;
+    };
+    std::stable_sort(ordered.begin(), ordered.end(), [&](const CandidateDefinition* left, const CandidateDefinition* right) {
+      const auto left_score = rankingScoreFor(ranking, left->id);
+      const auto right_score = rankingScoreFor(ranking, right->id);
+      if (left_score && right_score) {
+        if (*left_score != *right_score) return *left_score > *right_score;
+        return timestamp_then_id(left, right);
+      }
+      if (left_score.has_value() != right_score.has_value()) return left_score.has_value();
+      return timestamp_then_id(left, right);
     });
     std::vector<std::string> result;
-    result.reserve(CANDIDATES.size());
-    for (const auto& [value, score] : ranked) {
-      (void)score;
-      result.emplace_back(value->id);
-    }
-    for (const auto* value : unranked) result.emplace_back(value->id);
+    result.reserve(ordered.size());
+    for (const auto* value : ordered) result.emplace_back(value->id);
     return result;
   }
 
-  enum class FailureClass { rate_limit, auth, model_not_found, upstream, translation, transport, stream, client };
+  enum class FailureClass { rate_limit, auth, model_not_found, upstream, context_window, translation, request_rejected, transport, stream, client };
 
   inline std::string failureClassName(FailureClass value) {
     switch (value) {
@@ -191,7 +284,9 @@ namespace uos::synthetic::orchestrator {
       case FailureClass::auth: return "auth";
       case FailureClass::model_not_found: return "model_not_found";
       case FailureClass::upstream: return "upstream";
+      case FailureClass::context_window: return "context_window";
       case FailureClass::translation: return "translation";
+      case FailureClass::request_rejected: return "request_rejected";
       case FailureClass::transport: return "transport";
       case FailureClass::stream: return "stream";
       case FailureClass::client: return "client";
@@ -200,18 +295,55 @@ namespace uos::synthetic::orchestrator {
   }
 
   inline bool isTranslationErrorCode(std::string_view errorCode) {
-    return errorCode == "claude_code_request_invalid" || errorCode == "gemini_unsupported_content" ||
-           errorCode == "gemini_invalid_messages" || errorCode == "gemini_empty_prompt";
+    return errorCode == "claude_code_request_invalid" || errorCode == "unsupported_input" ||
+           errorCode == "unsupported_content" || errorCode == "unsupported_value" ||
+           errorCode == "unsupported_parameter" || errorCode == "unsupported_model_capability" ||
+           errorCode == "unsupported_reasoning_effort";
+  }
+
+  inline std::optional<std::string_view> requestFailureCode(const json::object& error) {
+    const auto code = rt::getString(error, "code").value_or("");
+    if (code == CONTEXT_LENGTH_EXCEEDED || isTranslationErrorCode(code)) return code;
+    const auto type = rt::getString(error, "type").value_or("");
+    if (type == CONTEXT_LENGTH_EXCEEDED || isTranslationErrorCode(type)) return type;
+    // Messages can carry only a generic invalid_request_error and a message.
+    // Keep arbitrary validation failures and availability errors distinct.
+    if (code != "invalid_request_error" && code != "upstream_error" && !code.empty() && type != "invalid_request_error")
+      return std::nullopt;
+    const auto message = rt::toLowerCase(rt::getString(error, "message").value_or(""));
+    if (message.starts_with("prompt is too long") || message.starts_with("input is too long") ||
+        message.starts_with("maximum context length") || message.starts_with("this model's maximum context length") ||
+        rt::includes(message, "exceeds the context window") ||
+        rt::includes(message, "exceeds the maximum context length") || rt::includes(message, "exceeds the context limit"))
+      return CONTEXT_LENGTH_EXCEEDED;
+    if (message.starts_with("unsupported input") || message.starts_with("unsupported content") ||
+        rt::includes(message, "not support image") || rt::includes(message, "not support this input") ||
+        rt::includes(message, "not supported by this model"))
+      return "unsupported_input";
+    return std::nullopt;
+  }
+
+  inline bool isRequestRejectionStatus(double status) {
+    return status == 400 || status == 413 || status == 422;
+  }
+
+  inline std::optional<double> streamRequestRejectionStatus(const json::object& error, const json::object& event) {
+    for (const auto* record : {&error, &event}) {
+      for (const auto* field : {"status", "status_code"}) {
+        if (const auto status = rt::getNumber(*record, field))
+          return isRequestRejectionStatus(*status) ? status : std::nullopt;
+      }
+    }
+    if (requestFailureCode(error) || rt::getString(error, "code") == "invalid_request_error" ||
+        rt::getString(error, "type") == "invalid_request_error") return 400;
+    return std::nullopt;
   }
 
   inline FailureClass failureClassForStatus(double status, std::string_view errorCode) {
     // The provider error code is authoritative when a provider maps a sign-in
     // or quota failure onto an HTTP status that would otherwise look generic.
-    // Gemini reports an expired Antigravity session as gemini_auth_rejected
-    // even when the surrounding response carries a 429.
-    if (errorCode == "gemini_auth_rejected") return FailureClass::auth;
-    if (errorCode == "gemini_rate_limited" || errorCode == "claude_code_quota_exhausted" ||
-        errorCode == "claude_code_cooling_down" || errorCode == "codex_quota_blocked" ||
+    if (errorCode == "claude_code_quota_exhausted" || errorCode == "claude_code_cooling_down" ||
+        errorCode == "codex_quota_blocked" ||
         errorCode == "codex_capacity_unavailable") return FailureClass::rate_limit;
     if (status == 401 || status == 403) return FailureClass::auth;
     // A dispatch-time 404 is provider-scoped and not authoritative: the same
@@ -221,9 +353,16 @@ namespace uos::synthetic::orchestrator {
     if (status == 404) return FailureClass::upstream;
     if (status == 402 || status == 429) return FailureClass::rate_limit;
     if (status == 408 || status >= 500) return FailureClass::upstream;
-    if (status == 400 && errorCode == "gemini_upstream_error") return FailureClass::upstream;
-    if (status == 400 && isTranslationErrorCode(errorCode)) return FailureClass::translation;
+    if (isRequestRejectionStatus(status)) {
+      if (errorCode == CONTEXT_LENGTH_EXCEEDED) return FailureClass::context_window;
+      if (isTranslationErrorCode(errorCode)) return FailureClass::translation;
+      return FailureClass::request_rejected;
+    }
     return FailureClass::client;
+  }
+
+  inline bool isRequestFailure(FailureClass failure) {
+    return failure == FailureClass::context_window || failure == FailureClass::translation || failure == FailureClass::request_rejected;
   }
 
   enum class AttemptDisposition { delivered, retry, client_error, committed_failure };
@@ -357,24 +496,83 @@ namespace uos::synthetic::orchestrator {
   }
 
   struct CatalogContract {
-    double context_window = 0;
-    std::vector<std::string> reasoning_levels;
+    double context_window = ADVERTISED_CONTEXT_WINDOW_CAP;
+    std::vector<std::string> reasoning_levels{};
     std::string default_reasoning_level = std::string(DEFAULT_REASONING_LEVEL);
+    friend bool operator==(const CatalogContract&, const CatalogContract&) = default;
   };
 
-  inline CatalogContract catalogContract() {
+  inline std::optional<CatalogContract>& catalogContractMemoStorage() {
+    static std::optional<CatalogContract> value;
+    return value;
+  }
+
+  inline std::optional<CatalogContract> resolvedCatalogContract() { return catalogContractMemoStorage(); }
+  inline void rememberCatalogContract(const CatalogContract& contract) { catalogContractMemoStorage() = contract; }
+  inline void resetCatalogContractForTest() { catalogContractMemoStorage().reset(); }
+
+  inline std::optional<CatalogContract> parseCatalogContract(const json::value& raw) {
+    if (!raw.is_object()) return std::nullopt;
+    const auto window = rt::getNumber(raw, "context_window");
+    if (!window || !rt::Number::isSafeInteger(*window) || *window <= 0) return std::nullopt;
+    std::vector<std::string> levels;
+    if (const auto* rawLevels = rt::getArray(raw, "reasoning_levels")) {
+      for (const auto& row : *rawLevels) {
+        const auto level = rt::getString(row);
+        if (!level) continue;
+        const std::string normalized = rt::toLowerCase(rt::trim(*level));
+        if (reasoningLevelRank(normalized) < 0) continue;
+        if (std::find(levels.begin(), levels.end(), normalized) == levels.end()) levels.push_back(normalized);
+      }
+    }
+    if (levels.empty()) return std::nullopt;
+    std::sort(levels.begin(), levels.end(), [](const auto& left, const auto& right) { return reasoningLevelRank(left) < reasoningLevelRank(right); });
+    std::string defaultEffort = defaultReasoningLevelFor(levels);
+    if (const auto rawDefault = rt::getString(raw, "default_reasoning_level")) {
+      const std::string normalized = rt::toLowerCase(rt::trim(*rawDefault));
+      if (std::find(levels.begin(), levels.end(), normalized) != levels.end()) defaultEffort = normalized;
+    }
     CatalogContract result;
-    result.context_window = CANDIDATES.front().context_window;
-    for (const auto& value : CANDIDATES) result.context_window = std::min(result.context_window, value.context_window);
+    result.context_window = std::min(*window, ADVERTISED_CONTEXT_WINDOW_CAP);
+    result.reasoning_levels = std::move(levels);
+    result.default_reasoning_level = std::move(defaultEffort);
+    return result;
+  }
+
+  /** Load the persisted contract from the ranking record when the process has none. */
+  inline rt::Task<void> restoreCatalogContract() {
+    if (catalogContractMemoStorage()) co_return;
+    try {
+      auto kvPromise = kv::getKv();
+      std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+      if (!kv) co_return;
+      const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+      auto reading = kv->get(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"}, options);
+      const auto entry = co_await std::move(reading);
+      const auto raw = rt::storedJsonView(entry.value);
+      if (!raw.is_object()) co_return;
+      if (const auto* contractRaw = rt::get(raw, "contract")) {
+        if (auto parsed = parseCatalogContract(*contractRaw)) rememberCatalogContract(*parsed);
+      }
+    } catch (...) {
+    }
+  }
+
+  inline CatalogContract defaultCatalogContract() {
+    CatalogContract result;
     for (const auto level : REASONING_LEVELS) result.reasoning_levels.emplace_back(level);
     return result;
+  }
+
+  inline CatalogContract catalogContract() {
+    if (const auto stored = resolvedCatalogContract()) return *stored;
+    return defaultCatalogContract();
   }
 
   inline bool catalogConfigured() {
     if (codex::auth::cachedAuthPool && !codex::auth::cachedAuthPool->accounts.empty()) return true;
     if (!config::config.codexAuthJsonB64.empty()) return true;
-    if (rt::env::get("CODEX_AUTH_JSON_B64") || rt::env::get("CLAUDE_CODE_OAUTH_TOKEN") || rt::env::get("CLAUDE_API_KEY")) return true;
-    return provider::gemini::geminiSubscriptionConfigured();
+    return rt::env::get("CODEX_AUTH_JSON_B64") || rt::env::get("CLAUDE_CODE_OAUTH_TOKEN") || rt::env::get("CLAUDE_API_KEY");
   }
 
   inline bool catalogEnabled(const std::optional<provider::selection::ProviderSelection>& selection) {
@@ -384,16 +582,21 @@ namespace uos::synthetic::orchestrator {
     if (provider::selection::isProviderEnabled("claude_code", selection)) {
       if (rt::env::get("CLAUDE_CODE_OAUTH_TOKEN") || rt::env::get("CLAUDE_API_KEY")) return true;
     }
-    return provider::selection::isProviderEnabled("gemini", selection) && provider::gemini::geminiSubscriptionConfigured();
+    return false;
   }
 
   struct Ranking {
     double generated_at_ms = 0;
     std::map<std::string, double> scores;
+    /** Where the effective scores came from: "artificial_analysis", "kv" or "builtin". */
+    std::string source = "builtin";
+    std::optional<CatalogContract> contract;
   };
 
-  rt::Task<Ranking> loadRanking();
-  rt::Task<std::vector<ModelCooldown>> loadCooldowns();
+  rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds = {});
+  /** Test seam: forget the process-local ranking memo so the next request re-reads KV. */
+  void resetRankingForTest();
+  rt::Task<std::vector<ModelCooldown>> loadCooldowns(const std::vector<const CandidateDefinition*>* candidates = nullptr);
   rt::Task<void> storeCooldown(ModelCooldown cooldown);
   rt::Task<std::optional<std::string>> providerGeneration(const CandidateDefinition& candidate);
 

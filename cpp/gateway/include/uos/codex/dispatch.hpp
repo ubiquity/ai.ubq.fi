@@ -163,6 +163,7 @@ namespace uos::codex::dispatch {
     std::optional<::uos::sentinel::upstream_capture::SentinelUpstreamRecorder> sentinelUpstreamRecorder{};
     std::optional<CodexStreamRetryHooks> streamRetry{};
     std::function<void()> onFollowerStale{};
+    bool learnModelUnavailable = true;
   };
 
   // `type CodexProviderDispatchCoordinator` (exported through the type list).

@@ -140,10 +140,39 @@ ASYNC_TEST("a Codex TUI request omits enabled hosted web search and still serves
   Fixture fixture;
   auto request = rt::jsonParse(R"({"model":"claude-opus-5-5","stream":true,"store":false,"prompt_cache_key":"tui-conversation","reasoning":{"summary":"concise"},"include":["reasoning.encrypted_content"],"parallel_tool_calls":true,"tool_choice":"auto","tools":[{"type":"namespace","name":"clock","description":"Tools for reading time.","tools":[{"type":"function","name":"curr_time","strict":false,"parameters":{"type":"object","properties":{},"additionalProperties":false}}]},{"type":"web_search","external_web_access":true,"user_location":{"type":"approximate","country":"US"}}],"input":[{"type":"message","role":"developer","content":[{"type":"input_text","text":"global instructions"}]},{"type":"message","role":"user","content":[{"type":"input_text","text":"Reply with TUI_READY"}]},{"type":"message","role":"developer","content":[{"type":"input_text","text":"later hook reminder"}]}]})").as_object();
   AWAIT(routed, fixture.call(request)); EXPECT(routed); EXPECT_EQ(fixture.captured.size(), 1u);
-  const auto& sent = fixture.captured.front(); const auto expected = rt::jsonParse(R"([{"name":"clock_curr_time","input_schema":{"type":"object","properties":{},"additionalProperties":false}}])");
+  const auto& sent = fixture.captured.front(); const auto expected = rt::jsonParse(R"([{"name":"clock_curr_time","input_schema":{"type":"object","properties":{},"additionalProperties":false},"cache_control":{"type":"ephemeral"}}])");
   EXPECT(rt::deepEqual(*rt::get(sent.body, "tools"), expected)); EXPECT(rt::jsonStringify(sent.body).find("web_search") == std::string::npos);
-  const std::vector<std::string> systems{"You are Claude Code, Anthropic's official CLI for Claude.", "global instructions", "later hook reminder"}; EXPECT_EQ(systemText(sent.body), systems);
+  const std::vector<std::string> systems{"You are Claude Code, Anthropic's official CLI for Claude.", "global instructions"};
+  EXPECT_EQ(systemText(sent.body), systems);
+  EXPECT(rt::deepEqual(sent.body.at("messages").at(1), rt::jsonParse(R"({"role":"system","content":[{"type":"text","text":"later hook reminder"}]})")));
   AWAIT(delivered, routed->routed.response.text()); EXPECT(delivered.find("response.completed") != std::string::npos);
+}
+ASYNC_TEST("Claude reports explicit nested cache markers and the effective TTL after projection") {
+  Fixture fixture;
+  fixture.usage.responseTelemetry = uos::openai_telemetry::createResponseTelemetryState();
+  const auto request = rt::jsonParse(R"({
+    "model":"claude-opus-5-5","stream":true,
+    "tools":[{"type":"function","name":"lookup","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+    "input":[{"role":"user","content":"question"},
+             {"type":"function_call","name":"lookup","call_id":"q","arguments":"{}"},
+             {"type":"function_call_output","call_id":"q","output":[
+               {"type":"input_text","text":"result","prompt_cache_breakpoint":{"mode":"explicit"}}]}]
+  })").as_object();
+  AWAIT(attempt, fixture.call(request));
+  ASSERT(attempt);
+  const auto& state = *fixture.usage.responseTelemetry;
+  EXPECT_EQ(state.promptCacheMode, "explicit");
+  EXPECT_EQ(state.explicitBreakpointCount, 2);
+  ASSERT(state.claudeCacheBreakpoints);
+  EXPECT(rt::deepEqual(*state.claudeCacheBreakpoints, rt::jsonParse(R"([
+    {"path":"tools[0]","ttl":"1h"},{"path":"messages[2].content[0].content[0]","ttl":"5m"}])")));
+  AWAIT(delivered, attempt->routed.response.text());
+  EXPECT(delivered.find("response.completed") != std::string::npos);
+  EXPECT(state.providerRequestId && state.accountCohortId);
+  const uos::openai_telemetry::RecordRequestUsageDetails next{
+    .model = "claude-fable-5-2", .route = "responses", .stream = true, .reasoning = std::nullopt};
+  co_await uos::openai_telemetry::recordRequestUsage(&fixture.usage, next).wait();
+  EXPECT(!state.claudeCacheBreakpoints && !state.providerRequestId && !state.accountCohortId);
 }
 ASYNC_TEST("an ineligible request never reaches the subscription transport") {
   Fixture fixture; fixture.configured = false; auto request = body();

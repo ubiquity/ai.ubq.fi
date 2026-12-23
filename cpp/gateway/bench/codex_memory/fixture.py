@@ -8,6 +8,7 @@ from threading import Thread
 from urllib.parse import parse_qs, urlsplit
 
 from cases import CATALOG_MODEL
+from codex_catalog import CatalogFixture, read_catalog
 from driver import connection, control, require
 from fixtures import ADMIN_TOKEN, API_TOKEN, encode
 from run import settled
@@ -54,8 +55,7 @@ class Handler(BaseHTTPRequestHandler):
         url = urlsplit(self.path)
         version = parse_qs(url.query).get("client_version", [None])[0]
         if url.path == "/codex/models" and version in (SEED_VERSION, VERSION):
-            self.server.catalog_calls += 1
-            self.reply(self.server.catalog if version == VERSION else encode({"models": [CATALOG_MODEL]}))
+            self.server.catalogs[version].reply(self, version)
         else:
             self.reject()
 
@@ -90,9 +90,11 @@ def upstream(account):
         require(server.server_port not in (7999, 8000), "Mock received a reserved port")
         models = [dict(CATALOG_MODEL, slug=MODEL if index == 0 else f"gpt-fixture-{index:03}",
                        base_instructions=INSTRUCTIONS) for index in range(MODEL_COUNT)]
-        server.catalog = encode({"models": models})
+        server.catalogs = {VERSION: CatalogFixture(encode({"models": models})),
+                           SEED_VERSION: CatalogFixture(encode({"models": [CATALOG_MODEL]}))}
         server.account = account
-        server.catalog_calls = server.completions = server.failures = 0
+        server.catalog_calls = []
+        server.completions = server.failures = 0
         worker = Thread(target=server.serve_forever, daemon=True)
         worker.start()
         try:
@@ -102,17 +104,14 @@ def upstream(account):
             worker.join()
 
 
-def catalog(client, expected_cache):
+def catalog(client, expected_cache, *, expected=None):
     client.request("GET", CATALOG_PATH, headers=HEADERS)
-    response = client.getresponse()
-    require(response.status == 200, f"Catalog returned HTTP {response.status}")
-    require(response.getheader("x-uos-cache") == expected_cache, "Unexpected exact-version catalog cache state")
-    body = response.read()
+    body, identity = read_catalog(client.getresponse(), expected_cache, expected=expected)
     models = json.loads(body)["models"]
     match = [row for row in models if row.get("slug") == MODEL]
     require(len(models) >= MODEL_COUNT and len(match) == 1 and match[0]["base_instructions"] == INSTRUCTIONS,
             "Catalog lost the fixture models or their instructions")
-    return len(models), len(body), response.getheader("etag")
+    return {"models": len(models), **identity}
 
 
 def completion(client):
@@ -141,10 +140,10 @@ def seed(port, auth):
         "auth": auth, "models": {"client_version": SEED_VERSION}}))
     require(seeded["stored"] and seeded["catalog_seeded"] and seeded["account_count"] == 1, "Codex pool seed failed")
     with closing(connection(port)) as client:
-        models, size, etag = catalog(client, "miss")
+        expected_catalog = catalog(client, "miss")
         ids = [completion(client) for _ in range(HISTORY)]
     settled(port, key, HISTORY)
-    return key, ids, (models, size, etag)
+    return key, ids, expected_catalog
 
 
 def populate(database, rows):

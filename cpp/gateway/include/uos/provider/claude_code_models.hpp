@@ -88,6 +88,8 @@ namespace uos::provider::claude_code_models {
   // std::nullopt is null.
   rt::Task<std::optional<ClaudeCodeModelsSnapshot>> fetchClaudeCodeModels();
   rt::Task<std::optional<ClaudeCodeModelsSnapshot>> fetchClaudeCodeModels(CatalogOptions options);
+  /** Return the cached snapshot for the current binding without fetching upstream. */
+  rt::Task<std::optional<ClaudeCodeModelsSnapshot>> cachedClaudeCodeModels();
 
   /** Reuse the successful upload validation without publishing it for a rotated credential/workspace. */
   // `workspaceId: string | null`, `env?: ClaudeCodeEnvLookup` (an empty one is undefined too),

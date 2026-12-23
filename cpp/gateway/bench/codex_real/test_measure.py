@@ -1,16 +1,19 @@
 #!/usr/bin/env python3
-"""Deterministic checks for tailing a gateway log while it is being written."""
+"""Deterministic checks for catalog validation and tailing a gateway log."""
 
+from contextlib import closing
 import json
 from pathlib import Path
 import sys
 import tempfile
 import unittest
-from unittest.mock import patch
+from unittest.mock import Mock, patch
 
 sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import measure
+from codex_catalog import check_revalidations, read_catalog
+from programmed import upstream
 
 
 class TerminalTests(unittest.TestCase):
@@ -68,6 +71,36 @@ class TerminalTests(unittest.TestCase):
                         {"stream_terminal_type": "response.failed"}, {"total_tokens": 0}):
             with self.subTest(changes=changes), self.assertRaises(RuntimeError):
                 self.read_chunks([self.terminal(**changes)])
+
+
+class CatalogTests(unittest.TestCase):
+    def test_mock_revalidates_only_matching_etag(self):
+        version = measure.VERSION
+        with upstream(measure.synthetic_auth(), version) as mock, closing(measure.connection(mock.server_port)) as conn:
+            path = "/codex/models?client_version=" + version
+            for validator, status in ((None, 200), ('"different"', 200), (mock.catalog.etag, 304)):
+                conn.request("GET", path, headers={"If-None-Match": validator} if validator else {})
+                response = conn.getresponse()
+                self.assertEqual(response.status, status)
+                self.assertEqual(response.getheader("etag"), mock.catalog.etag)
+                self.assertEqual(response.read(), b"" if status == 304 else mock.catalog.body)
+            check_revalidations(mock.catalog_calls[-1:], version, mock.catalog.etag)
+            with self.assertRaisesRegex(RuntimeError, "Expected conditional upstream 304s"):
+                check_revalidations(mock.catalog_calls, version, mock.catalog.etag)
+
+    def test_readback_requires_exact_identity_and_cache_state(self):
+        def response(state, body=b"catalog", etag='"served"'):
+            return Mock(status=200, read=Mock(return_value=body),
+                        getheader=lambda name: {"x-uos-cache": state, "etag": etag}[name])
+
+        _, identity = read_catalog(response("revalidated"), "revalidated")
+        read_catalog(response("wait"), "revalidated", expected=identity, coalesced=True)
+        for state in ("hit", "stale", "miss", "wait"):
+            with self.subTest(state=state), self.assertRaisesRegex(RuntimeError, "cache state"):
+                read_catalog(response(state), "revalidated", expected=identity)
+        for result in (response("revalidated", b"altered"), response("revalidated", etag='"changed"')):
+            with self.assertRaisesRegex(RuntimeError, "body or ETag changed"):
+                read_catalog(result, "revalidated", expected=identity)
 
 
 if __name__ == "__main__":

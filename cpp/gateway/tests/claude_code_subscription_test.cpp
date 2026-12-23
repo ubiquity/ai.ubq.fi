@@ -391,7 +391,9 @@ TEST("standard per-family rate limits are captured for API-key credentials") {
 
 TEST("response classification keeps durable exhaustion, transient limits, and auth failures apart") {
   EXPECT(classified(cc::classifyClaudeCodeResponse(200, rt::Headers()), "ok", std::nullopt, std::nullopt, std::nullopt));
-  const rt::Headers durable{{"anthropic-ratelimit-unified-5h-status", "limited"}, {"anthropic-ratelimit-unified-5h-reset", "1783180800"}};
+  const rt::Headers limited{{"anthropic-ratelimit-unified-5h-status", "limited"}, {"anthropic-ratelimit-unified-5h-reset", "1783180800"}};
+  EXPECT_EQ(cc::classifyClaudeCodeResponse(429, limited).kind, "transient_rate_limited");
+  const rt::Headers durable{{"anthropic-ratelimit-unified-5h-status", "rejected"}, {"anthropic-ratelimit-unified-5h-reset", "1783180800"}};
   EXPECT(classified(cc::classifyClaudeCodeResponse(429, durable), "durable_exhaustion",
                     quota::ClaudeCodeQuotaExhaustion{.window = "5h", .reset_at_ms = 1'783'180'800'000}, std::nullopt, std::nullopt));
   const rt::Headers utilizationFull{{"anthropic-ratelimit-unified-7d-utilization", "1"}, {"anthropic-ratelimit-unified-7d-reset", "1783180800"}};
@@ -583,6 +585,202 @@ TEST("the native request builder defaults max_tokens, strips router hints, and r
   const auto explicitBuilt = cc::buildClaudeCodeRequest(requestBody(R"({"model":"claude-sonnet-5-5","input":"hi","max_output_tokens":4096})"));
   EXPECT(explicitBuilt.has_value() && rt::getNumber(explicitBuilt->body, "max_tokens") == std::optional<double>(4'096));
   EXPECT(!cc::buildClaudeCodeRequest(requestBody(R"({"model":"gpt-5.6-sol","input":"hi"})")).has_value());
+}
+
+TEST("Claude anchors keep the requested TTL, tool order and authoritative post-result reminders") {
+  auto request = requestBody(R"({
+    "model":"claude-opus-5-5","cache_control":{"type":"ephemeral","ttl":"1h"},
+    "tools":[{"type":"function","name":"z"},{"type":"function","name":"a"}],
+    "instructions":"policy","input":[
+      {"role":"developer","content":"static"},
+      {"role":"user","content":"run both"},
+      {"type":"function_call","name":"z","call_id":"z1","arguments":"{}"},
+      {"type":"function_call","name":"a","call_id":"a1","arguments":"{}"},
+      {"role":"developer","content":"before results"},
+      {"type":"function_call_output","call_id":"z1","output":"one"},
+      {"role":"system","content":"between results"},
+      {"type":"function_call_output","call_id":"a1","output":"two"}
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
+  ASSERT(built);
+  const auto& tools = built->body.at("tools").as_array();
+  const auto& system = built->body.at("system").as_array();
+  const auto& messages = built->body.at("messages").as_array();
+  EXPECT_EQ(rt::getString(tools.at(0), "name"), "z");
+  EXPECT_EQ(rt::getString(tools.at(1), "name"), "a");
+  EXPECT(!rt::get(tools.at(0), "cache_control"));
+  EXPECT(!rt::get(system.at(0), "cache_control"));
+  EXPECT_EQ(rt::getString(tools.at(1).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(system.at(1).at("cache_control"), "ttl"), "1h");
+  ASSERT_EQ(messages.size(), 4u);
+  const auto& results = messages.at(2).at("content").as_array();
+  ASSERT_EQ(results.size(), 2u);
+  EXPECT_EQ(rt::getString(results.at(0), "tool_use_id"), "z1");
+  EXPECT_EQ(rt::getString(results.at(1), "tool_use_id"), "a1");
+  EXPECT_EQ(rt::getString(results.at(1).at("cache_control"), "ttl"), "1h");
+  EXPECT(rt::deepEqual(messages.back(), rt::jsonParse(R"({"role":"system","content":[
+    {"type":"text","text":"before results"},{"type":"text","text":"between results"}]})")));
+  request["model"] = "claude-unknown";
+  const auto other = cc::buildClaudeCodeRequest(request);
+  ASSERT(other);
+  EXPECT_EQ(other->body.at("system").as_array().size(), 4u);
+  EXPECT_EQ(other->body.at("messages").as_array().size(), 3u);
+}
+
+TEST("Claude never supplements explicit policy or exceeds four markers across native sections") {
+  auto request = requestBody(R"({
+    "model":"claude-fable-5-2","prompt_cache_options":{"mode":"explicit"},
+    "tools":[{"type":"function","name":"lookup","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+    "instructions":[{"type":"input_text","text":"rules","cache_control":{"type":"ephemeral","ttl":"1h"}}],
+    "input":[
+      {"role":"user","content":[{"type":"input_text","text":"question","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+      {"role":"developer","content":[{"type":"input_text","text":"hint","cache_control":{"type":"ephemeral","ttl":"5m"}}]},
+      {"role":"assistant","content":"answer"},{"role":"user","content":"more"}
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
+  ASSERT(built);
+  EXPECT_EQ(built->promptCacheMode, "explicit");
+  EXPECT_EQ(built->explicitBreakpointCount, 4);
+  const auto& messages = built->body.at("messages").as_array();
+  EXPECT_EQ(rt::getString(messages.at(1), "role"), "system");
+  EXPECT_EQ(rt::getString(messages.at(1).at("content").at(0).at("cache_control"), "ttl"), "5m");
+  EXPECT(!rt::get(messages.back().at("content").at(0), "cache_control"));
+  request.at("input").as_array().back().as_object()["content"] = rt::jsonParse(
+    R"([{"type":"input_text","text":"extra","cache_control":{"type":"ephemeral"}}])");
+  EXPECT(!cc::buildClaudeCodeRequest(request));
+  const auto none = cc::buildClaudeCodeRequest(requestBody(
+    R"({"model":"claude-fable-5-2","prompt_cache_options":{"mode":"explicit"},"instructions":"rules","input":"hi"})"));
+  ASSERT(none);
+  EXPECT_EQ(rt::jsonStringify(none->body).find("cache_control"), std::string::npos);
+}
+
+TEST("Claude cache anchors skip empty instructions and keep unplaceable reminders in order") {
+  EXPECT(!cc::buildClaudeCodeRequest(requestBody(R"({"model":"claude-fable-5-2","input":[{"role":"user","content":[]}]})")));
+  const auto empty = cc::buildClaudeCodeRequest(requestBody(
+    R"({"model":"claude-opus-5-5","instructions":"","input":"hello"})"));
+  ASSERT(empty);
+  EXPECT(!rt::get(empty->body, "system"));
+  EXPECT(rt::get(empty->body.at("messages").at(0).at("content").at(0), "cache_control"));
+  const auto mixed = cc::buildClaudeCodeRequest(requestBody(R"({
+    "model":"claude-fable-5-2","input":[
+      {"role":"user","content":"question"},{"role":"developer","content":"A"},
+      {"role":"assistant","content":"commentary"},{"role":"system","content":"B"},
+      {"type":"function_call","name":"run","call_id":"c","arguments":"{}"},
+      {"type":"function_call_output","call_id":"c","output":"result"},
+      {"role":"developer","content":"C"}
+    ]})"));
+  ASSERT(mixed);
+  const auto& system = mixed->body.at("system").as_array();
+  EXPECT_EQ(rt::getString(system.at(0), "text"), "A");
+  EXPECT_EQ(rt::getString(system.at(1), "text"), "B");
+  const auto& messages = mixed->body.at("messages").as_array();
+  ASSERT_EQ(messages.size(), 4u);
+  EXPECT_EQ(rt::getString(messages.back().at("content").at(0), "text"), "C");
+}
+
+TEST("Claude keeps an explicit long-lived reminder before a short-lived user breakpoint") {
+  const auto built = cc::buildClaudeCodeRequest(requestBody(R"({
+    "model":"claude-opus-5-5","input":[
+      {"role":"user","content":"question"},
+      {"role":"developer","content":[{"type":"input_text","text":"policy","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
+      {"role":"user","content":[{"type":"input_text","text":"more","cache_control":{"type":"ephemeral","ttl":"5m"}}]}
+    ]})"));
+  ASSERT(built);
+  EXPECT_EQ(built->explicitBreakpointCount, 2);
+  EXPECT_EQ(rt::getString(built->body.at("system").at(0).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(built->body.at("messages").at(0).at("content").at(1).at("cache_control"), "ttl"), "5m");
+}
+
+TEST("Claude keeps explicit user markers on their blocks when an interleaved reminder has to follow the turn") {
+  auto request = requestBody(R"({
+    "model":"claude-fable-5-2","input":[
+      {"role":"user","content":"first"},{"role":"developer","content":"include this"},
+      {"role":"user","content":[{"type":"input_text","text":"second","prompt_cache_breakpoint":{"mode":"explicit"}}]}
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
+  ASSERT(built);
+  EXPECT_EQ(built->explicitBreakpointCount, 1);
+  EXPECT(!rt::get(built->body, "system"));
+  const auto& messages = built->body.at("messages").as_array();
+  ASSERT_EQ(messages.size(), 2u);
+  EXPECT_EQ(rt::getString(messages.at(1), "role"), "system");
+  EXPECT_EQ(rt::getString(messages.at(1).at("content").at(0), "text"), "include this");
+  EXPECT(rt::get(messages.at(0).at("content").at(1), "cache_control"));
+  auto& input = request.at("input").as_array();
+  input.at(2).at("content").at(0).as_object().erase("prompt_cache_breakpoint");
+  input.at(0).as_object()["content"] = rt::jsonParse(R"([{"type":"input_text","text":"first","prompt_cache_breakpoint":{"mode":"explicit"}}])");
+  const auto earlier = cc::buildClaudeCodeRequest(request);
+  ASSERT(earlier);
+  EXPECT(!rt::get(earlier->body, "system"));
+  EXPECT(rt::get(earlier->body.at("messages").at(0).at("content").at(0), "cache_control"));
+  EXPECT(rt::deepEqual(messages.at(1), earlier->body.at("messages").at(1)));
+  input.at(0).as_object()["content"] = "first";
+  input.emplace_back(rt::jsonParse(R"({"role":"assistant","content":"answer"})"));
+  input.emplace_back(rt::jsonParse(R"({"role":"user","content":[{"type":"input_text","text":"third","prompt_cache_breakpoint":{"mode":"explicit"}}]})"));
+  const auto next = cc::buildClaudeCodeRequest(request);
+  ASSERT(next);
+  EXPECT_EQ(next->explicitBreakpointCount, 1);
+  EXPECT(!rt::get(next->body, "system"));
+  EXPECT(rt::deepEqual(messages.at(1), next->body.at("messages").at(1)));
+  auto prefix = messages.at(0);
+  prefix.at("content").at(1).as_object().erase("cache_control");
+  EXPECT(rt::deepEqual(prefix, next->body.at("messages").at(0)));
+  EXPECT(rt::get(next->body.at("messages").at(3).at("content").at(0), "cache_control"));
+}
+
+TEST("retiring an earlier explicit marker does not move a later Claude reminder") {
+  auto request = requestBody(R"({
+    "model":"claude-fable-5-2","input":[
+      {"role":"user","content":[{"type":"input_text","text":"A","prompt_cache_breakpoint":{"mode":"explicit"}}]},
+      {"role":"assistant","content":"answer A"},{"role":"developer","content":"reminder"},
+      {"role":"user","content":"B"},{"role":"assistant","content":"answer B"},
+      {"role":"user","content":[{"type":"input_text","text":"C","prompt_cache_breakpoint":{"mode":"explicit"}}]}
+    ]})");
+  const auto first = cc::buildClaudeCodeRequest(request);
+  ASSERT(first);
+  request.at("input").at(0).at("content").at(0).as_object().erase("prompt_cache_breakpoint");
+  const auto next = cc::buildClaudeCodeRequest(request);
+  ASSERT(next);
+  auto expected = first->body;
+  EXPECT_EQ(rt::getString(expected.at("messages").at(3), "role"), "system");
+  expected.at("messages").at(0).at("content").at(0).as_object().erase("cache_control");
+  EXPECT(rt::deepEqual(next->body, expected));
+  request.at("input").at(3).as_object()["content"] = rt::jsonParse(R"([{"type":"input_text","text":"B","prompt_cache_breakpoint":{"mode":"explicit"}}])");
+  const auto marked = cc::buildClaudeCodeRequest(request);
+  ASSERT(marked);
+  expected.at("messages").at(2).at("content").at(0).as_object()["cache_control"] = json::object{{"type", "ephemeral"}};
+  EXPECT(rt::deepEqual(marked->body, expected));
+}
+
+TEST("a short-lived Claude reminder stays after a long-lived tool result") {
+  auto request = requestBody(R"({
+    "model":"claude-fable-5-2","input":[
+      {"role":"user","content":"question"},
+      {"type":"function_call","name":"run","call_id":"c","arguments":"{}"},
+      {"type":"function_call_output","call_id":"c","output":"result","cache_control":{"type":"ephemeral","ttl":"1h"}},
+      {"role":"developer","content":[{"type":"input_text","text":"reminder","prompt_cache_breakpoint":{"mode":"explicit"}}]}
+    ]})");
+  const auto built = cc::buildClaudeCodeRequest(request);
+  ASSERT(built);
+  EXPECT_EQ(built->explicitBreakpointCount, 2);
+  EXPECT(!rt::get(built->body, "system"));
+  const auto& messages = built->body.at("messages").as_array();
+  EXPECT_EQ(rt::getString(messages.at(2).at("content").at(0).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(messages.at(3), "role"), "system");
+  EXPECT(rt::deepEqual(messages.at(3).at("content").at(0).at("cache_control"), rt::jsonParse(R"({"type":"ephemeral"})")));
+  auto& input = request.at("input").as_array();
+  input.emplace_back(rt::jsonParse(R"({"type":"function_call","name":"run","call_id":"d","arguments":"{}"})"));
+  input.emplace_back(rt::jsonParse(R"({"role":"developer","content":"next reminder"})"));
+  input.emplace_back(rt::jsonParse(R"({"type":"function_call_output","call_id":"d","output":"more"})"));
+  const auto next = cc::buildClaudeCodeRequest(request);
+  ASSERT(next);
+  EXPECT_EQ(next->explicitBreakpointCount, 2);
+  EXPECT(!rt::get(next->body, "system"));
+  const auto& extended = next->body.at("messages").as_array();
+  ASSERT_EQ(extended.size(), 7u);
+  for (std::size_t i = 0; i < messages.size(); ++i) EXPECT(rt::deepEqual(messages[i], extended[i]));
+  EXPECT_EQ(rt::getString(extended.at(5).at("content").at(0), "tool_use_id"), "d");
+  EXPECT_EQ(rt::getString(extended.at(6), "role"), "system");
 }
 
 TEST("the subscription lane leads its system blocks with the native attribution") {

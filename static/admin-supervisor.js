@@ -3,6 +3,7 @@
 
 const REFRESH_MS = 15_000;
 const FOLLOW_ENTRY_LIMIT = 200;
+const RESTING_BADGE_LABELS = new Set(["idle", "not loaded", "waiting", "not checked", "not sampled"]);
 const STATE_LABELS = {
   active: "Active",
   idle: "Idle",
@@ -11,6 +12,7 @@ const STATE_LABELS = {
   system_error: "System error",
 };
 const text = (value) => (typeof value === "string" && value.length > 0 ? value : null);
+const capitalize = (value) => (value ? `${value.charAt(0).toUpperCase()}${value.slice(1)}` : "Unknown");
 
 const repoOf = (cwd) => {
   const path = text(cwd);
@@ -119,16 +121,12 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
   providersCard.dataset.card = "";
   providersCard.id = "supervisor-providers-card";
   const providersHeader = document.createElement("header");
-  const providersEyebrow = document.createElement("span");
-  providersEyebrow.dataset.adminEyebrow = "";
-  providersEyebrow.textContent = "Read-only observation";
   const providersTitle = document.createElement("h2");
   providersTitle.id = "card-supervisor-providers";
   providersTitle.textContent = "Upstream providers";
   const providersNote = document.createElement("p");
-  providersNote.textContent =
-    "Health and activation of every gateway upstream, read from the same registry the Providers tab manages.";
-  providersHeader.append(providersEyebrow, providersTitle, providersNote);
+  providersNote.textContent = "Current routing status and health for each gateway provider.";
+  providersHeader.append(providersTitle, providersNote);
   const providersBody = document.createElement("div");
   providersBody.dataset.cardBody = "";
   const providersList = document.createElement("div");
@@ -183,7 +181,7 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
     // An empty (including blank-only) selection is deliberately no filter:
     // every provider remains routable, just as it does on the inference path.
     // The raw list decides whether a filter exists, while only live ids can
-    // make any provider's badge say "Routing selected".
+    // make any provider's badge say "Routing enabled".
     const filterActive = selection?.data?.filter_active === true && rawSelectedProviderIds.length > 0;
     const rows = entries.map((entry) => {
       const health =
@@ -217,16 +215,18 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
       tier.textContent = entry.tier_label ?? entry.tier;
       const activation = document.createElement("span");
       activation.dataset.providerActivationBadge = routingEnabled ? "selected" : "disabled";
-      activation.textContent = routingEnabled ? "Routing selected" : "Routing disabled";
+      activation.textContent = routingEnabled ? "Routing enabled" : "Routing disabled";
       const badge = document.createElement("span");
       badge.dataset.providerHealthBadge = configured ? (state ?? "unknown") : "unknown";
       if (!configured) badge.textContent = "Not configured";
-      else if (healthUnavailable) badge.textContent = "Health unknown · refresh failed";
+      else if (healthUnavailable) badge.textContent = "Unavailable";
       else {
-        badge.textContent = `Health ${providerStateLabel({
-          state: state ?? "unknown",
-          stale: health?.health?.stale === true,
-        })}`;
+        badge.textContent = capitalize(
+          providerStateLabel({
+            state: state ?? "unknown",
+            stale: health?.health?.stale === true,
+          })
+        );
       }
       badges.append(tier, activation, badge);
       body.append(name, badges);
@@ -315,8 +315,12 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
   };
 
   const setBadge = (state, label) => {
+    const normalized = String(label ?? "").trim();
+    const resting = !normalized || RESTING_BADGE_LABELS.has(normalized.toLowerCase());
     badge.dataset.state = state;
-    setText(badge, label);
+    if (resting) badge.dataset.resting = "true";
+    else delete badge.dataset.resting;
+    setText(badge, resting ? "" : label);
   };
 
   const setNotice = (lines) => {
@@ -668,10 +672,7 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
     }
     const age = formatClock(payload.sampledAtMs);
     const turn = followTurnStatus ? `turn ${followTurnStatus}` : "turn status unknown";
-    setFollowStatus(
-      `Recorded output · ${turn} · updated ${age}. Updates as Codex records output, not a token-level stream.`,
-      "ok"
-    );
+    setFollowStatus(`Recorded output · ${turn} · updated ${age}`, "ok");
     if (stickToBottom) followLog.scrollTop = followLog.scrollHeight;
   };
 
@@ -778,12 +779,12 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
     if (briefState) briefState.textContent = text(payload?.status) ?? "";
     if (briefBody) briefBody.hidden = false;
     const transcript = payload?.transcript ?? {};
-    const notes = [`logs sampled ${formatClock(payload?.sampledAtMs)}`, `brief ${formatClock(payload?.generatedAtMs)}`];
-    if (transcript.truncated) notes.push("log truncated to the bounded context");
+    const notes = [`sampled ${formatClock(payload?.sampledAtMs)}`, `brief ${formatClock(payload?.generatedAtMs)}`];
+    if (transcript.truncated) notes.push("transcript truncated");
     if (typeof transcript.redactions === "number" && transcript.redactions > 0) {
       notes.push(`${transcript.redactions} secret${transcript.redactions === 1 ? "" : "s"} redacted`);
     }
-    if (transcript.available === false) notes.push("no recorded transcript was available");
+    if (transcript.available === false) notes.push("no transcript available");
     setBriefStatus(notes.join(" · "), "ok");
   };
 
@@ -853,10 +854,7 @@ export const createSupervisorView = ({ section, getToken, apiUrl }) => {
       renderQuota();
       render();
       setBadge("ok", `Sampled ${formatClock(snapshot.sampledAtMs)}`);
-      setText(
-        updated,
-        `Last sampled ${formatClock(snapshot.sampledAtMs)} · refreshes every 15s while this tab is visible`
-      );
+      setText(updated, `Last sampled ${formatClock(snapshot.sampledAtMs)}`);
       if (followKey && !snapshot.sessions.some((session) => `${session.sourceId}:${session.id}` === followKey)) {
         stopFollow("Selected session left the sampled inventory.");
       }

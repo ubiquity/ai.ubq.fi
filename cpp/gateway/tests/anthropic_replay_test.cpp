@@ -485,3 +485,67 @@ TEST("differential: restored payloads carry the store's canonical key order") {
   nullPart.output[1].as_object()["content"] = parse("[null]");
   EXPECT_EQ(store.remember(nullPart), false);
 }
+
+TEST("request replay degrades missing and expired native receipts without trusting unknown shapes") {
+  double at = 100;
+  ReplayLimits limits;
+  limits.now = [&at] { return at; };
+  limits.ttlMs = 10;
+  const AnthropicReplayStore store = createAnthropicReplayStore(limits);
+  const ReplayPublication receipt = fixture("req1", true);
+  EXPECT_EQ(store.remember(receipt), true);
+  json::array input;
+  input.push_back(parse(R"({"type":"message","role":"user","content":"hello"})"));
+  for (const auto& item : receipt.output) input.push_back(item);
+  input.push_back(parse(R"({"type":"function_call_output","call_id":"call-req1","output":"ok"})"));
+
+  ReplayRestoreDiagnostic live;
+  const auto restored = store.restoreForRequest(input, context, &live);
+  ASSERT(restored.has_value());
+  EXPECT_EQ(live.degraded_missing_receipts, std::size_t{0});
+  EXPECT_EQ(live.failure_reason, std::string());
+  bool sawNative = false;
+  for (const auto& entry : *restored) if (std::holds_alternative<NativeReplayEntryNativeAssistant>(entry)) sawNative = true;
+  EXPECT(sawNative);
+
+  at = 111;
+  EXPECT(!store.restore(input, context).has_value());
+  ReplayRestoreDiagnostic expired;
+  const auto degraded = store.restoreForRequest(input, context, &expired);
+  ASSERT(degraded.has_value());
+  EXPECT_EQ(expired.failure_reason, std::string());
+  EXPECT_EQ(expired.degraded_missing_receipts, std::size_t{3});
+  bool sawReasoning = false, sawMessage = false, sawCall = false;
+  for (const auto& entry : *degraded) {
+    const auto* original = std::get_if<NativeReplayEntryOriginal>(&entry);
+    if (!original) continue;
+    const auto type = rt::getString(original->item, "type").value_or("");
+    if (type == "reasoning") sawReasoning = true;
+    if (type == "message" && rt::getString(original->item, "id").value_or("").starts_with("msg_resp_")) {
+      sawMessage = true;
+      EXPECT(original->degraded_missing_receipt);
+    }
+    if (type == "function_call") {
+      sawCall = true;
+      EXPECT(original->degraded_missing_receipt);
+    }
+  }
+  EXPECT(!sawReasoning);
+  EXPECT(sawMessage);
+  EXPECT(sawCall);
+}
+
+TEST("request replay keeps strict live receipt checks and rejects malformed reasoning") {
+  const AnthropicReplayStore store = createAnthropicReplayStore();
+  const ReplayPublication receipt = fixture("live1", true);
+  EXPECT_EQ(store.remember(receipt), true);
+  json::array tampered = receipt.output;
+  tampered[1].as_object()["content"] = parse(R"([{"type":"output_text","text":"changed"}])");
+  ReplayRestoreDiagnostic mismatch;
+  EXPECT(!store.restoreForRequest(tampered, context, &mismatch).has_value());
+  EXPECT_EQ(mismatch.failure_reason, std::string("message:live_receipt_mismatch"));
+
+  ReplayRestoreDiagnostic malformed;
+  EXPECT(!store.restoreForRequest(parse(R"([{"type":"reasoning","id":"rs_resp_bad_0","summary":"not-array"}])").as_array(), context, &malformed).has_value());
+  EXPECT_EQ(malformed.failure_reason, std::string("reasoning:invalid_fields"));
+}

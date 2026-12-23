@@ -9,10 +9,10 @@
 #include "uos/provider/presentation.hpp"
 #include "uos/http.hpp"
 #include "uos/responses_failover_stream.hpp"
+#include "uos/responses_replay.hpp"
 #include "uos/responses_stream.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/string.hpp"
-#include "uos/rt/text_codec.hpp"
 namespace uos::deepseek::waterfall_handler {
 namespace {
   namespace wf = waterfall;
@@ -52,20 +52,6 @@ namespace {
       return handlers::handleDeepSeekResponses(input.req, input.rawRecord, input.model, input.usageContext);
     };
   }
-  rt::Task<void> pumpPrepared(rs::ResponsesStreamIterator iterator, rt::ReadableStreamDefaultController<rt::Bytes> controller) {
-    try { for (;;) { auto next = co_await iterator.next(); if (next.done) break; controller.enqueue(rt::TextEncoder().encode(next.value->raw)); } controller.close(); }
-    catch (...) { controller.error(std::current_exception()); }
-  }
-  rt::Response replayPreparedResponses(rt::Response response, fs::PreparedResponsesStream prepared) {
-    rt::UnderlyingSource<rt::Bytes> source;
-    source.start = [prepared](rt::ReadableStreamDefaultController<rt::Bytes> controller) {
-      for (const auto& event : prepared.buffered) controller.enqueue(rt::TextEncoder().encode(event.raw));
-      rt::spawn(pumpPrepared(prepared.iterator, controller));
-    };
-    source.cancel = [iterator = prepared.iterator](rt::Reason) { rt::spawn(iterator.return_(), rt::ignoreRejection); };
-    rt::ByteStream stream(source);
-    return rt::Response(stream, {.status = response.status(), .statusText = response.statusText(), .headers = response.headers()});
-  }
   struct Gated { bool committed; rt::Response response; };
   rt::Task<Gated> gateStreamingHop(rt::Response response, rt::AbortSignal signal) {
     if (!response.ok() || !response.body() || !rt::includes(response.headers().get("content-type").value_or(""), "text/event-stream")) co_return Gated{true, response};
@@ -76,7 +62,7 @@ namespace {
     if (!prepared->semantic && prepared->terminal && (prepared->terminal->type == "response.failed" || prepared->terminal->type == "error")) {
       try { co_await iterator.return_(); } catch (...) {} co_await rt::microtask(); co_return Gated{false, response};
     }
-    co_return Gated{true, replayPreparedResponses(response, *prepared)};
+    co_return Gated{true, responses_replay::replayPreparedResponses(std::move(response), *prepared)};
   }
   struct HopResult { bool delivered; rt::Response response; std::variant<double, std::string> failure; };
   rt::Task<HopResult> attemptHop(DeepSeekWaterfallDispatch dispatch, std::string provider, std::string model,

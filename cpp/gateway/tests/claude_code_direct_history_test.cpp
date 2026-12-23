@@ -174,6 +174,7 @@ namespace {
     EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
     const json::value expectedTools = json::array{json::object{
       {"name", "clock_curr_time"},
+      {"cache_control", json::object{{"type", "ephemeral"}}},
       {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
     EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
 
@@ -225,6 +226,7 @@ namespace {
     EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
     const json::value expectedTools = json::array{json::object{
       {"name", "clock_curr_time"},
+      {"cache_control", json::object{{"type", "ephemeral"}}},
       {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
     EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
     const std::string toolsJson = rt::jsonStringify(*rt::get(native, "tools"));
@@ -416,6 +418,163 @@ ASYNC_TEST("direct Claude preserves foreign public reasoning and completed custo
   expectPreparedHistory(captured.front());
 }
 
+ASYNC_TEST("direct Claude preserves grouped shell and high-detail view_image results in order across retry") {
+  const std::string redBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP4z8DwHwAFAAH/VscvDQAAAABJRU5ErkJggg==";
+  const std::string greenBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNg+M/wHwAEAQH/rrVV9QAAAABJRU5ErkJggg==";
+  const std::string redUrl = "data:image/png;base64," + redBase64;
+  const std::string greenUrl = "data:image/png;base64," + greenBase64;
+  const json::object schema{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}};
+  const json::object shellTool{{"type", "function"}, {"name", "exec_command"}, {"strict", false}, {"parameters", schema}};
+  const json::object imageTool{{"type", "function"}, {"name", "view_image"}, {"strict", false}, {"parameters", schema}};
+  const json::object shellCall{{"type", "function_call"}, {"call_id", "call_shell"}, {"name", "exec_command"},
+                               {"arguments", "{\"cmd\":\"printf shell-ok\"}"}, {"status", "completed"}};
+  const json::object firstCall{{"type", "function_call"}, {"call_id", "call_image_1"}, {"name", "view_image"},
+                               {"arguments", "{\"path\":\"/tmp/red.png\"}"}, {"status", "completed"}};
+  const json::object secondCall{{"type", "function_call"}, {"call_id", "call_image_2"}, {"name", "view_image"},
+                                {"arguments", "{\"path\":\"/tmp/green.png\"}"}, {"status", "completed"}};
+  const json::object shellOutput{{"type", "function_call_output"}, {"call_id", "call_shell"}, {"output", "shell-ok"}};
+  const json::object firstOutput{{"type", "function_call_output"}, {"call_id", "call_image_1"},
+                                 {"output", json::array{json::object{{"type", "input_image"}, {"image_url", redUrl}, {"detail", "high"}}}}};
+  const json::object secondOutput{{"type", "function_call_output"}, {"call_id", "call_image_2"},
+                                  {"output", json::array{json::object{{"type", "input_image"}, {"image_url", greenUrl}, {"detail", "high"}}}}};
+  const json::object reminder{{"role", "developer"}, {"content", "Finish the task after both images."}};
+  json::object body = codexBody(json::array{
+    json::object{{"type", "message"}, {"role", "user"},
+                 {"content", json::array{json::object{{"type", "input_text"}, {"text", "Inspect both images."}}}}},
+    shellCall, firstCall, secondCall, shellOutput, firstOutput, secondOutput, reminder,
+  });
+  body["tools"] = json::array{shellTool, imageTool};
+  json::object retryBody = body;
+  retryBody.at("input").as_array().push_back(json::object{{"type", "message"}, {"role", "user"},
+                                                          {"content", "Continue after the image review."}});
+
+  AWAIT(outcome, directCapture(std::move(body)));
+  EXPECT(!outcome.threw);
+  EXPECT_EQ(outcome.code, std::string());
+  EXPECT_EQ(outcome.status, 200.0);
+  EXPECT_EQ(outcome.classification, std::string("ok"));
+  ASSERT_EQ(outcome.calls, 1u);
+  ASSERT_EQ(outcome.captured.size(), 1u);
+  const json::object& native = outcome.captured.front();
+  EXPECT_EQ(rt::jsonStringify(native).find("\"detail\""), std::string::npos);
+  const json::array& messages = native.at("messages").as_array();
+  ASSERT_EQ(messages.size(), 4u);
+  EXPECT_EQ(rt::getString(messages.at(0), "role"), std::optional<std::string>("user"));
+  EXPECT_EQ(rt::getString(messages.at(1), "role"), std::optional<std::string>("assistant"));
+  const json::array& uses = messages.at(1).at("content").as_array();
+  ASSERT_EQ(uses.size(), 3u);
+  const std::vector<std::string> expectedIds{"call_shell", "call_image_1", "call_image_2"};
+  const std::vector<std::string> expectedNames{"exec_command", "view_image", "view_image"};
+  for (std::size_t index = 0; index < uses.size(); ++index) {
+    EXPECT_EQ(rt::getString(uses.at(index), "type"), std::optional<std::string>("tool_use"));
+    EXPECT_EQ(rt::getString(uses.at(index), "id"), std::optional<std::string>(expectedIds[index]));
+    EXPECT_EQ(rt::getString(uses.at(index), "name"), std::optional<std::string>(expectedNames[index]));
+  }
+  EXPECT_EQ(rt::getString(messages.at(2), "role"), std::optional<std::string>("user"));
+  const json::array& results = messages.at(2).at("content").as_array();
+  ASSERT_EQ(results.size(), 3u);
+  for (std::size_t index = 0; index < results.size(); ++index) {
+    EXPECT_EQ(rt::getString(results.at(index), "type"), std::optional<std::string>("tool_result"));
+    EXPECT_EQ(rt::getString(results.at(index), "tool_use_id"), std::optional<std::string>(expectedIds[index]));
+  }
+  EXPECT_EQ(rt::getString(results.at(0), "content"), std::optional<std::string>("shell-ok"));
+  const std::vector<std::string> expectedImages{redBase64, greenBase64};
+  for (std::size_t index = 0; index < expectedImages.size(); ++index) {
+    const json::object& preparedImage = results.at(index + 1).at("content").as_array().at(0).as_object();
+    EXPECT_EQ(rt::getString(preparedImage, "type"), std::optional<std::string>("image"));
+    const json::object& source = preparedImage.at("source").as_object();
+    EXPECT_EQ(rt::getString(source, "type"), std::optional<std::string>("base64"));
+    EXPECT_EQ(rt::getString(source, "media_type"), std::optional<std::string>("image/png"));
+    EXPECT_EQ(rt::getString(source, "data"), std::optional<std::string>(expectedImages[index]));
+    EXPECT(!preparedImage.contains("detail"));
+  }
+  EXPECT_EQ(rt::getString(messages.at(3), "role"), std::optional<std::string>("system"));
+  EXPECT_EQ(rt::getString(messages.at(3).at("content").as_array().at(0), "text"),
+            std::optional<std::string>("Finish the task after both images."));
+
+  AWAIT(retried, directCapture(std::move(retryBody)));
+  EXPECT(!retried.threw);
+  EXPECT_EQ(retried.status, 200.0);
+  ASSERT_EQ(retried.calls, 1u);
+  ASSERT_EQ(retried.captured.size(), 1u);
+  const std::string retryWire = rt::jsonStringify(retried.captured.front());
+  EXPECT(retryWire.find(redBase64) != std::string::npos);
+  EXPECT(retryWire.find(greenBase64) != std::string::npos);
+  EXPECT(retryWire.find("\"detail\"") == std::string::npos);
+
+  auto directBody = codexBody(json::array{
+    json::object{{"type", "message"}, {"role", "user"},
+                 {"content", json::array{json::object{{"type", "input_image"}, {"image_url", redUrl}, {"detail", "high"}}}}},
+  });
+  AWAIT(directRejected, directFailure(std::move(directBody)));
+  EXPECT(directRejected.threw);
+  EXPECT_EQ(directRejected.code, "claude_code_request_invalid");
+  EXPECT_EQ(directRejected.status, 400.0);
+  EXPECT_EQ(directRejected.calls, 0u);
+
+  const json::object unknownImage{{"type", "input_image"}, {"image_url", redUrl}, {"detail", "unknown"}};
+  const json::object unknownOutput{{"type", "function_call_output"}, {"call_id", "call_image_1"},
+                                   {"output", json::array{unknownImage}}};
+  auto unknownBody = codexBody(json::array{firstCall, unknownOutput});
+  unknownBody["tools"] = json::array{imageTool};
+  AWAIT(unknownRejected, directFailure(std::move(unknownBody)));
+  EXPECT(unknownRejected.threw);
+  EXPECT_EQ(unknownRejected.code, "claude_code_request_invalid");
+  EXPECT_EQ(unknownRejected.status, 400.0);
+  EXPECT_EQ(unknownRejected.calls, 0u);
+}
+
+ASYNC_TEST("direct Claude preserves high-detail images in withdrawn historical tool results") {
+  const std::string pngBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP4z8DwHwAFAAH/VscvDQAAAABJRU5ErkJggg==";
+  const std::string imageUrl = "data:image/png;base64," + pngBase64;
+  const json::object call{{"type", "function_call"}, {"namespace", "legacy_tools"}, {"name", "view_image"},
+                          {"call_id", "call_legacy"}, {"arguments", "{\"path\":\"/tmp/legacy.png\"}"}, {"status", "completed"}};
+  const json::object output{{"type", "function_call_output"}, {"call_id", "call_legacy"},
+                            {"output", json::array{
+                              json::object{{"type", "input_text"}, {"text", "before image"}},
+                              json::object{{"type", "input_image"}, {"image_url", imageUrl}, {"detail", "high"}},
+                              json::object{{"type", "input_text"}, {"text", "after image"}},
+                            }}};
+  const json::object followup{{"type", "message"}, {"role", "user"}, {"content", "Continue with the reviewed image."}};
+  json::object body = codexBody(json::array{
+    json::object{{"type", "message"}, {"role", "user"}, {"content", "Inspect the old image."}},
+    call, output, followup,
+  });
+  body["tools"] = json::array{};
+  AWAIT(outcome, directCapture(std::move(body)));
+  EXPECT(!outcome.threw);
+  EXPECT_EQ(outcome.status, 200.0);
+  ASSERT_EQ(outcome.calls, 1u);
+  ASSERT_EQ(outcome.captured.size(), 1u);
+  const std::string wire = rt::jsonStringify(outcome.captured.front());
+  EXPECT(wire.find("historical unavailable tool call; display only") != std::string::npos);
+  EXPECT(wire.find("historical unavailable tool result; display only") != std::string::npos);
+  EXPECT(wire.find(pngBase64) != std::string::npos);
+  EXPECT(wire.find("\"detail\"") == std::string::npos);
+  const std::size_t beforeImage = wire.find("before image");
+  const std::size_t image = wire.find(pngBase64);
+  const std::size_t afterImage = wire.find("after image");
+  EXPECT(beforeImage != std::string::npos);
+  EXPECT(image != std::string::npos);
+  EXPECT(afterImage != std::string::npos);
+  EXPECT(beforeImage < image);
+  EXPECT(image < afterImage);
+
+  json::object badImage{{"type", "input_image"}, {"image_url", imageUrl}, {"detail", "low"}};
+  json::object badOutput{{"type", "function_call_output"}, {"call_id", "call_legacy"},
+                         {"output", json::array{std::move(badImage)}}};
+  json::object badBody = codexBody(json::array{
+    json::object{{"type", "message"}, {"role", "user"}, {"content", "Inspect the old image."}},
+    call, badOutput, followup,
+  });
+  badBody["tools"] = json::array{};
+  AWAIT(rejected, directFailure(std::move(badBody)));
+  EXPECT(rejected.threw);
+  EXPECT_EQ(rejected.code, "claude_code_request_invalid");
+  EXPECT_EQ(rejected.status, 400.0);
+  EXPECT_EQ(rejected.calls, 0u);
+}
+
 ASYNC_TEST("direct Claude accepts real post-switch ctco UUID output history through the native Messages mock") {
   AWAIT(outcome, directCapture(codexBody(realForeignHistory())));
   EXPECT(!outcome.threw);
@@ -450,22 +609,32 @@ ASYNC_TEST("the direct route proves codexBody reaches the native Messages adapte
   expectPreparedHistory(fixture.captured.front());
 }
 
-ASYNC_TEST("native signed replay and malformed foreign history still fail closed before transport") {
+ASYNC_TEST("missing native receipts degrade while malformed foreign history still fails closed before transport") {
   auto nativeReasoning = foreignReasoning();
   nativeReasoning["id"] = "rs_resp_fixture_1";
-  auto nativeOutcome = co_await directFailure(codexBody(json::array{nativeReasoning}));
-  EXPECT(nativeOutcome.threw);
-  EXPECT_EQ(nativeOutcome.code, "claude_code_request_invalid");
-  EXPECT_EQ(nativeOutcome.status, 400);
-  EXPECT_EQ(nativeOutcome.calls, 0u);
+  const json::object firstUser{{"type", "message"}, {"role", "user"}, {"content", "synthetic question"}};
+  const json::object secondUser{{"type", "message"}, {"role", "user"}, {"content", "synthetic follow-up"}};
+  AWAIT(nativeOutcome, directCapture(codexBody(json::array{firstUser, nativeReasoning, secondUser})));
+  EXPECT(!nativeOutcome.threw);
+  EXPECT_EQ(nativeOutcome.status, 200.0);
+  ASSERT_EQ(nativeOutcome.calls, 1u);
+  ASSERT_EQ(nativeOutcome.captured.size(), 1u);
+  const std::string nativeWire = rt::jsonStringify(json::value(nativeOutcome.captured.front()));
+  EXPECT(nativeWire.find("synthetic question") != std::string::npos);
+  EXPECT(nativeWire.find("synthetic follow-up") != std::string::npos);
+  EXPECT(nativeWire.find("synthetic-opaque-marker") == std::string::npos);
+  EXPECT(nativeWire.find("encrypted_content") == std::string::npos);
 
   auto nativeCall = foreignCall();
   nativeCall["id"] = "ctc_resp_fixture_1";
-  auto nativeCallOutcome = co_await directFailure(codexBody(json::array{nativeCall, foreignOutput()}));
-  EXPECT(nativeCallOutcome.threw);
-  EXPECT_EQ(nativeCallOutcome.code, "claude_code_request_invalid");
-  EXPECT_EQ(nativeCallOutcome.status, 400);
-  EXPECT_EQ(nativeCallOutcome.calls, 0u);
+  AWAIT(nativeCallOutcome, directCapture(codexBody(json::array{firstUser, nativeCall, foreignOutput(), secondUser})));
+  EXPECT(!nativeCallOutcome.threw);
+  EXPECT_EQ(nativeCallOutcome.status, 200.0);
+  ASSERT_EQ(nativeCallOutcome.captured.size(), 1u);
+  const std::string nativeCallWire = rt::jsonStringify(json::value(nativeCallOutcome.captured.front()));
+  EXPECT(nativeCallWire.find("synthetic freeform input") != std::string::npos);
+  EXPECT(nativeCallWire.find("synthetic output") != std::string::npos);
+  EXPECT(nativeCallWire.find("synthetic freeform input") < nativeCallWire.find("synthetic output"));
 
   auto badReasoning = foreignReasoning();
   badReasoning["summary"] = json::array{json::object{{"type", "output_text"}, {"text", "not a summary part"}}};

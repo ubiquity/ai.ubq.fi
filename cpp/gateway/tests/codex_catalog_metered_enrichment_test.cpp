@@ -44,7 +44,7 @@ ASYNC_TEST("metered-only Codex catalog fallback starts OpenRouter enrichment") {
   rt::Request request("https://ai.ubq.fi/v1/models?client_version=0.250.0"); const std::string version = "0.250.0"; AWAIT(response, uos::catalog::index::handleCodexCatalogModels(request, version)); EXPECT_EQ(response.status(), 200); AWAIT(payload, response.json()); const auto* models = rt::getArray(payload, "models"); ASSERT(models); bool found = false; for (const auto& model : *models) if (rt::getString(model, "slug") == "metered-only-model") found = true; EXPECT(found); EXPECT_EQ(openRouterFetches, 1);
 }
 
-TEST("the orchestrator Codex catalog record uses a decodable web search type") {
+TEST("the orchestrator Codex catalog record omits web_search_tool_type") {
   const auto row = uos::catalog::models::buildOrchestratorCodexRecord();
-  EXPECT_EQ(rt::getString(row, "web_search_tool_type"), std::optional<std::string>("text"));
+  EXPECT(!rt::get(row, "web_search_tool_type"));
 }

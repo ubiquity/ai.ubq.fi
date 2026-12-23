@@ -3,12 +3,13 @@
 #include "uos/codex/auth.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
-#include "uos/synthetic/orchestrator.hpp"
+#include "uos/synthetic/orchestrator_catalog.hpp"
 #include "uos/http.hpp"
 #include "uos/input_normalization.hpp"
 #include "uos/kv.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
+#include "uos/models/family_latest.hpp"
 #include "uos/models/metadata.hpp"
 #include "uos/models/openrouter_models.hpp"
 #include "uos/provider/cerebras.hpp"
@@ -199,6 +200,50 @@ namespace {
     return served + 1;
   }
   bool hasId(const json::array& rows, std::string_view id) { return std::any_of(rows.begin(), rows.end(), [id](const auto& row) { return rt::getString(row, "id") == id; }); }
+  void appendFamilyLatestRows(json::array& rows, const std::optional<sel::ProviderSelection>& selection,
+                              const std::optional<codex_models_whitelist::CodexModelsWhitelist>& whitelist,
+                              const std::vector<std::string>& codexIds, const std::vector<std::string>& claudeIds) {
+    if (!sel::isProviderEnabled("ubiquity", selection)) return;
+    const auto contains = [&](std::string_view id) {
+      return std::any_of(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.is_object() && rt::getString(row, "id") == std::optional<std::string_view>(id);
+      });
+    };
+    for (const auto& definition : family_latest::ALIASES) {
+      if (!sel::isProviderEnabled(definition.provider, selection)) continue;
+      const auto& ids = definition.provider == "codex" ? codexIds : claudeIds;
+      const auto target = family_latest::latestStable(definition.family, ids);
+      if (!target || !family_latest::isAliasCatalogVisible(whitelist, definition.id) || contains(definition.id)) continue;
+      const auto exact = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.is_object() && rt::getString(row, "id") == std::optional<std::string_view>(*target);
+      });
+      if (exact == rows.end() || !exact->is_object()) continue;
+      rows.push_back(family_latest::cloneRecordWithModelId(exact->as_object(), definition.id));
+    }
+  }
+  void appendFamilyLatestCatalogEntries(std::vector<PublicModelCatalogEntry>& rows, const std::optional<sel::ProviderSelection>& selection,
+                                        const std::optional<codex_models_whitelist::CodexModelsWhitelist>& whitelist,
+                                        const std::vector<std::string>& visibleCodexIds) {
+    if (!sel::isProviderEnabled("ubiquity", selection)) return;
+    std::vector<std::string> claudeIds;
+    for (const auto& row : rows) {
+      if (std::any_of(row.providers.begin(), row.providers.end(), [](const auto& value) { return value.id == "claude_code"; })) claudeIds.push_back(row.id);
+    }
+    for (const auto& definition : family_latest::ALIASES) {
+      if (!sel::isProviderEnabled(definition.provider, selection)) continue;
+      const auto& ids = definition.provider == "codex" ? visibleCodexIds : claudeIds;
+      const auto target = family_latest::latestStable(definition.family, ids);
+      if (!target || !family_latest::isAliasCatalogVisible(whitelist, definition.id)) continue;
+      if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.id == definition.id; })) continue;
+      const auto exact = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
+        return row.id == *target && std::any_of(row.providers.begin(), row.providers.end(), [&](const auto& value) { return value.id == definition.provider; });
+      });
+      if (exact == rows.end()) continue;
+      auto alias = *exact; alias.id = std::string(definition.id);
+      alias.providers.erase(std::remove_if(alias.providers.begin(), alias.providers.end(), [&](const auto& value) { return value.id != definition.provider; }), alias.providers.end());
+      if (!alias.providers.empty()) rows.push_back(std::move(alias));
+    }
+  }
   void removeVeniceRows(json::array& rows) {
     const auto first = std::remove_if(rows.begin(), rows.end(), [](const auto& row) {
       return venice::isVeniceModel(rt::getString(row, "id").value_or(""));
@@ -269,6 +314,16 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
     }
   }
   auto kp = kv::getKv(); auto database = co_await kp.wait(); std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
+  std::vector<std::string> codexIds;
+  if (snapshot && sel::isProviderEnabled("codex", selection)) {
+    codexIds = family_latest::snapshotModelIds(*snapshot);
+    std::optional<codex_models::CodexModelsSnapshot> full;
+    try { full = co_await cm::loadFullCodexModelsSnapshot(); } catch (...) {}
+    if (full) family_latest::excludeModelIds(codexIds, family_latest::hiddenCodexModelIds(*full));
+  }
+  std::vector<std::string> claudeIds;
+  if (claude) for (const auto& model : claude->models) claudeIds.push_back(model.id);
+  appendFamilyLatestRows(merged, selection, wl, codexIds, claudeIds);
   auto data = codex_models_whitelist::filterWhitelistedModelList(merged, wl);
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModels() : json::array{};
   std::unordered_set<std::string> seen; for (const auto& row : data) seen.emplace(rt::getString(row, "id").value_or(""));
@@ -278,8 +333,9 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   }
   co_return http::json(200, json::object{{"object", "list"}, {"data", data}}, rt::Headers{{"x-uos-upstream", snapshotUpstreamSource(snapshot)}});
 }
-static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVenice) {
+static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVenice, const Selection& selection, std::vector<std::string>* visibleCodexIds = nullptr) {
   openrouter_models::warmOpenRouterModels(); (void)co_await provider::gemini::geminiSubscriptionReady(); auto snapshot = co_await fullOrRuntimeSnapshot();
+  if (visibleCodexIds) *visibleCodexIds = snapshot ? family_latest::snapshotModelIds(*snapshot) : std::vector<std::string>{};
   std::optional<json::object> normalized; if (snapshot) if (const auto* rows = rt::getArray(*snapshot, "models"); rows && !rows->empty()) normalized = norm::normalizeModelList(json::value(*snapshot));
   rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>> m(provider::metered::fetchMeteredModels());
   provider::surplus::FetchSurplusModelsOptions options; options.requireApiKey = false;
@@ -302,6 +358,7 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
     metadata::ModelMetadataHint hint; hint.context_window_tokens = rt::orUndefined(model.context_window_tokens); hint.max_context_window_tokens = rt::orUndefined(model.context_window_tokens); metadata::ModelMetadataSources sources; sources.provider = hint;
     addPublicModelCatalogEntry(models, model.id, {"claude_code", "anthropic", {"/v1/responses", "/v1/chat/completions"}}, model.created, sources);
   }
+  if (synthetic::orchestrator::catalogEnabled(selection)) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
   const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models); const auto openrouter = addOpenRouterCatalogEntries(models);
   const auto& discovered = std::get<4>(all);
   if (discovered) {
@@ -339,7 +396,10 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
   }
   co_return result;
 }
-rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot() { return buildModelCatalogSnapshot(true); }
+rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot() {
+  auto selection = co_await sel::loadProviderSelectionCached();
+  co_return co_await buildModelCatalogSnapshot(true, selection);
+}
 authority::contracts::Record<ModelCatalogSource> selectedCatalogSources(const authority::contracts::Record<ModelCatalogSource>& sources, const Selection& selection) {
   auto adjusted = sources; if (!selection || selection->provider_ids.empty()) return adjusted;
   for (auto id : sel::SELECTABLE_PROVIDER_IDS) if (!sel::isProviderEnabled(id, selection) && adjusted.has(id)) adjusted.set(std::string(id), {.status = "unavailable", .count = 0, .updated_at_ms = std::nullopt, .configured = false, .disabled = true});
@@ -347,10 +407,13 @@ authority::contracts::Record<ModelCatalogSource> selectedCatalogSources(const au
 }
 rt::Task<rt::Response> handlePublicModelCatalog() {
   const auto selection = co_await sel::loadProviderSelectionCached();
-  auto catalog = co_await buildModelCatalogSnapshot(sel::isProviderEnabled(venice::PROVIDER_ID, selection));
+  std::vector<std::string> visibleCodexIds;
+  auto catalog = co_await buildModelCatalogSnapshot(sel::isProviderEnabled(venice::PROVIDER_ID, selection), selection, &visibleCodexIds);
   auto kp = kv::getKv(); auto database = co_await kp.wait();
   std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
-  const auto selected = sel::filterCatalogEntriesByProviderSelection(catalog.models, selection); auto data = codex_models_whitelist::filterWhitelistedModelMap(selected, wl);
+  auto selected = sel::filterCatalogEntriesByProviderSelection(catalog.models, selection);
+  appendFamilyLatestCatalogEntries(selected, selection, wl, visibleCodexIds);
+  auto data = codex_models_whitelist::filterWhitelistedModelMap(selected, wl);
   std::stable_sort(data.begin(), data.end(), [](const auto& a, const auto& b) { return rt::localeCompare(a.id, b.id) < 0; });
   ModelCatalogSnapshot projected; projected.sources = selectedCatalogSources(catalog.sources, selection); auto encoded = json::value_from(projected);
   co_return http::json(200, json::object{{"object", "uos.model_catalog"}, {"data", json::value_from(data)}, {"sources", *rt::get(encoded, "sources")}});
@@ -370,6 +433,7 @@ rt::Task<rt::Response> handleModelCapabilities() {
   for (const auto& row : claudeCapabilities(claude ? claude->models : empty)) if (!seen.contains(std::string(rt::getString(row, "id").value_or("")))) data.push_back(row);
   for (const auto& row : discoveryRows(std::get<0>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "metered"));
   for (const auto& row : discoveryRows(std::get<1>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "surplus"));
+  if (synthetic::orchestrator::catalogEnabled(selection)) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
   data = norm::withConfiguredGeminiCapabilities(data, sel::isProviderEnabled("gemini", selection));
   data = norm::withConfiguredDeepSeekCapabilities(data, sel::isProviderEnabled("deepseek", selection)); data = norm::withConfiguredLithosCapabilities(data, sel::isProviderEnabled("lithos", selection)); data = norm::withConfiguredDeepSeekWaterfallCapabilities(data, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection)); data = norm::withConfiguredOrchestratorCapabilities(data, synthetic::orchestrator::catalogEnabled(selection));
   removeVeniceRows(data);
@@ -377,6 +441,11 @@ rt::Task<rt::Response> handleModelCapabilities() {
     for (const auto& model : discovered->models) data.push_back(veniceCapabilities(model));
   }
   auto kp = kv::getKv(); auto database = co_await kp.wait(); std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
+  std::vector<std::string> codexIds;
+  if (snapshot && sel::isProviderEnabled("codex", selection)) codexIds = family_latest::snapshotModelIds(*snapshot);
+  std::vector<std::string> claudeIds;
+  if (claude) for (const auto& model : claude->models) claudeIds.push_back(model.id);
+  appendFamilyLatestRows(data, selection, wl, codexIds, claudeIds);
   auto filtered = codex_models_whitelist::filterWhitelistedModelList(data, wl); seen.clear(); for (const auto& row : filtered) seen.emplace(rt::getString(row, "id").value_or(""));
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModelCapabilities() : json::array{};
   for (const auto& row : openrouter) {

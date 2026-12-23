@@ -134,10 +134,14 @@ namespace uos::provider::claude_code {
     const ClaudeCodeErrorCode code;
     const double status;
     const std::optional<double> upstream_status;  // number | null
+    // Content-free "<item_type>:<branch>" diagnostic for translation failures.
+    std::string translation_reason{};
 
     // `upstreamStatus: number | null = null`
-    ClaudeCodeError(std::string message_, ClaudeCodeErrorCode code_, double status_, std::optional<double> upstreamStatus = std::nullopt)
-      : rt::JsError(std::move(message_), "ClaudeCodeError"), code(std::move(code_)), status(status_), upstream_status(upstreamStatus) {
+    ClaudeCodeError(std::string message_, ClaudeCodeErrorCode code_, double status_, std::optional<double> upstreamStatus = std::nullopt,
+                    std::string translationReason = {})
+      : rt::JsError(std::move(message_), "ClaudeCodeError"), code(std::move(code_)), status(status_), upstream_status(upstreamStatus),
+        translation_reason(std::move(translationReason)) {
       rt::JsError::code = code;
     }
   };
@@ -217,6 +221,7 @@ namespace uos::provider::claude_code {
     std::optional<claude_code_credentials::ClaudeCodeResolvedWorkspace> workspace;  // ... | null
     std::optional<openai_telemetry::PromptCacheMode> prompt_cache_mode{};
     std::optional<double> explicit_breakpoint_count{};
+    json::array cache_breakpoints{};
     std::optional<claude_code_quota::ClaudeCodeQuotaObservation> quota;  // ... | null
     ClaudeCodeResponseClassification classification;
   };
@@ -258,7 +263,8 @@ namespace uos::provider::claude_code {
   // `body: Record<string, unknown>`; returns `ReturnType<typeof buildSurplusClaudeRequest>`
   // (std::nullopt is null).
   std::optional<surplus_claude_request::SurplusClaudeRequest> buildClaudeCodeRequest(const json::object& body);
-  std::optional<surplus_claude_request::SurplusClaudeRequest> buildClaudeCodeRequest(const json::object& body, const BuildClaudeCodeRequestOptions& options);
+  std::optional<surplus_claude_request::SurplusClaudeRequest> buildClaudeCodeRequest(const json::object& body, const BuildClaudeCodeRequestOptions& options,
+                                                                                            std::string* failureReason = nullptr);
 
   // `Readonly<{ ok: true; workspace; account_binding?: ClaudeCodeAccountBinding }> |
   // Readonly<{ ok: false; status: number | null; error: string | null }>`

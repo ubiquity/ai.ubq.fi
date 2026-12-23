@@ -30,6 +30,8 @@ namespace {
    * supported recovery, instead of mutating the input.
    */
   Failure oversizedPayloadFailure(const std::string& path, double bytes, const std::optional<std::string>& callId);
+  Failure oversizedImageFailure(const std::string& path, double bytes);
+  std::optional<Failure> oversizedImageInput(const json::value* input);
   R<json::value> boundedChatContent(const json::value& content, const std::string& path, const std::string& reduction, Elisions& elisions);
   R<std::string> boundedForwardedText(const std::string& value, const std::string& path, const std::string& reduction, Elisions& elisions,
     double limit = FORWARDED_PAYLOAD_POLICY.perMessageLimit, const std::string& kind = "message");
@@ -54,8 +56,8 @@ namespace {
     if (!url || url->empty()) return failure("input.content.image_url", "input_image requires image_url");
     const auto detail = stringField(part, "detail");
     const auto bytes = forwardedByteLength(*url);
-    if (bytes > FORWARDED_PAYLOAD_POLICY.perMessageLimit) {
-      if (reduction == "reject") return oversizedPayloadFailure(path, bytes, std::nullopt);
+    if (bytes > FORWARDED_PAYLOAD_POLICY.perImageLimit) {
+      if (reduction == "reject") return oversizedImageFailure(path, bytes);
       const auto marker = omittedImageMarker(bytes);
       elisions.push_back({path, std::nullopt, "image", bytes, forwardedByteLength(marker), bytes});
       return good(ChatPart{marker, std::nullopt});
@@ -102,16 +104,12 @@ namespace {
     return good(json::object{{"id", *callId}, {"type", "function"}, {"function", json::object{{"name", *name}, {"arguments", result(args)}}}});
   }
   double forwardedByteLength(const std::string& value) { return static_cast<double>(rt::utf8ByteLength(value)); }
-  std::optional<std::string> chatImageUrl(const json::value& part) {
-    if (stringField(part, "type") != "image_url" || !rt::getObject(part, "image_url")) return std::nullopt;
-    return stringField(*rt::getObject(part, "image_url"), "url");
-  }
-  double chatContentBytes(const json::value& content) {
+  /** The message text budget excludes native image parts; each image has its own limit. */
+  double chatContentTextBytes(const json::value& content) {
     if (content.is_string()) return forwardedByteLength(rt::toString(content));
     double bytes = 0;
     for (const auto& part : content.as_array()) {
-      if (stringField(part, "type") == "text") { if (auto text = stringField(part, "text")) { bytes += forwardedByteLength(*text); continue; } }
-      if (auto url = chatImageUrl(part)) bytes += forwardedByteLength(*url);
+      if (stringField(part, "type") == "text") { if (auto text = stringField(part, "text")) bytes += forwardedByteLength(*text); }
     }
     return bytes;
   }
@@ -127,7 +125,7 @@ namespace {
   }
   std::string omittedImageMarker(double bytes) {
     return "[gateway: " + std::string(FORWARDED_PAYLOAD_POLICY.version) + " image omitted (" + rt::numberToString(bytes) +
-      " bytes); the model did not receive this image; this route forwards at most " + rt::numberToString(FORWARDED_PAYLOAD_POLICY.perMessageLimit) + " bytes per message because the provider counts forwarded payloads as text tokens]";
+      " bytes); the model did not receive this image; this route forwards at most " + rt::numberToString(FORWARDED_PAYLOAD_POLICY.perImageLimit) + " bytes per image because the provider counts forwarded payloads as text tokens]";
   }
   /** Keeps every prefix cut at a complete UTF-16 code-point boundary. */
   std::string utf16Head(const std::string& value, double length) {
@@ -145,6 +143,31 @@ namespace {
     const auto note = callId ? " (tool call " + *callId + ")" : "";
     return failure(path, "input item " + path + note + " carries " + rt::numberToString(bytes) + " bytes; this route forwards at most " + rt::numberToString(FORWARDED_PAYLOAD_POLICY.perMessageLimit) +
       " bytes per message under " + std::string(FORWARDED_PAYLOAD_POLICY.version) + ", and the request set truncation 'disabled', so the gateway will not reduce it. Reduce the payload or send truncation 'auto' to allow the declared reduction.", "context_length_exceeded");
+  }
+  Failure oversizedImageFailure(const std::string& path, double bytes) {
+    return failure(path, "image item " + path + " carries " + rt::numberToString(bytes) + " bytes; this route forwards at most " + rt::numberToString(FORWARDED_PAYLOAD_POLICY.perImageLimit) +
+      " bytes per image under " + std::string(FORWARDED_PAYLOAD_POLICY.version) + ". The gateway fails closed on oversized images unless the request explicitly sets truncation 'auto'. Reduce the image, switch to a vision-capable model, or opt into omission explicitly.", "context_length_exceeded");
+  }
+  /** Fail closed on an oversized image unless the caller explicitly opted into omission. */
+  std::optional<Failure> oversizedImageInput(const json::value* input) {
+    if (!input || !input->is_array()) return std::nullopt;
+    for (std::size_t i = 0; i < input->as_array().size(); ++i) {
+      const auto& item = input->as_array()[i];
+      if (const auto type = stringField(item, "type"); type && *type != "message") continue;
+      const auto* content = rt::get(item, "content");
+      if (!content || !content->is_array()) continue;
+      for (std::size_t j = 0; j < content->as_array().size(); ++j) {
+        const auto& part = content->as_array()[j];
+        if (stringField(part, "type") != "input_image") continue;
+        auto url = stringField(part, "image_url");
+        if (!url) url = stringField(part, "file_url");
+        if (!url || url->empty()) continue;
+        const auto bytes = forwardedByteLength(*url);
+        if (bytes > FORWARDED_PAYLOAD_POLICY.perImageLimit) return oversizedImageFailure(
+          "input[" + rt::numberToString(static_cast<double>(i)) + "].content[" + rt::numberToString(static_cast<double>(j)) + "]", bytes);
+      }
+    }
+    return std::nullopt;
   }
   /**
    * Deterministic reduction: keep a byte prefix, append the marker, and stay at
@@ -173,34 +196,22 @@ namespace {
     return good(reduced.content);
   }
   R<json::value> boundedChatContent(const json::value& content, const std::string& path, const std::string& reduction, Elisions& elisions) {
-    const auto bytes = chatContentBytes(content);
-    if (bytes <= FORWARDED_PAYLOAD_POLICY.perMessageLimit) return good(content);
-    if (reduction == "reject") return oversizedPayloadFailure(path, bytes, std::nullopt);
+    const auto textBytes = chatContentTextBytes(content);
+    if (textBytes <= FORWARDED_PAYLOAD_POLICY.perMessageLimit) return good(content);
+    if (reduction == "reject") return oversizedPayloadFailure(path, textBytes, std::nullopt);
     if (content.is_string()) { auto bounded = boundedForwardedText(rt::toString(content), path, reduction, elisions); if (auto error = failed(bounded)) return *error; return good(json::value(result(bounded))); }
     json::array parts = content.as_array();
-    while (chatContentBytes(parts) > FORWARDED_PAYLOAD_POLICY.perMessageLimit) {
-      std::optional<std::size_t> index;
-      for (std::size_t i = 0; i < parts.size(); ++i) if (chatImageUrl(parts[i])) index = i;
-      if (!index) break;
-      const auto url = chatImageUrl(parts[*index]);
-      if (!url) break;
-      const auto marker = omittedImageMarker(forwardedByteLength(*url));
-      parts[*index] = json::object{{"type", "text"}, {"text", marker}};
-      elisions.push_back({path + "[" + rt::numberToString(static_cast<double>(*index)) + "]", std::nullopt, "image", forwardedByteLength(*url), forwardedByteLength(marker), forwardedByteLength(*url)});
+    for (auto& part : parts) if (stringField(part, "type") == "text" && stringField(part, "text")) {
+      const auto text = *stringField(part, "text");
+      const auto available = rt::Math::max(0.0, FORWARDED_PAYLOAD_POLICY.perMessageLimit - chatContentTextBytes(parts) + forwardedByteLength(text));
+      auto reduced = boundedForwardedText(text, path, reduction, elisions, available);
+      if (auto error = failed(reduced)) return *error;
+      part = json::object{{"type", "text"}, {"text", result(reduced)}};
+      break;
     }
-    if (chatContentBytes(parts) > FORWARDED_PAYLOAD_POLICY.perMessageLimit) {
-      for (auto& part : parts) if (stringField(part, "type") == "text" && stringField(part, "text")) {
-        const auto text = *stringField(part, "text");
-        const auto available = rt::Math::max(0.0, FORWARDED_PAYLOAD_POLICY.perMessageLimit - chatContentBytes(parts) + forwardedByteLength(text));
-        auto reduced = boundedForwardedText(text, path, reduction, elisions, available);
-        if (auto error = failed(reduced)) return *error;
-        part = json::object{{"type", "text"}, {"text", result(reduced)}};
-        break;
-      }
-    }
-    if (chatContentBytes(parts) > FORWARDED_PAYLOAD_POLICY.perMessageLimit) {
-      const auto marker = forwardedPayloadMarker(bytes);
-      elisions.push_back({path, std::nullopt, "message", bytes, forwardedByteLength(marker), bytes});
+    if (chatContentTextBytes(parts) > FORWARDED_PAYLOAD_POLICY.perMessageLimit) {
+      const auto marker = forwardedPayloadMarker(textBytes);
+      elisions.push_back({path, std::nullopt, "message", textBytes, forwardedByteLength(marker), textBytes});
       return good(json::value(marker));
     }
     return good(json::value(std::move(parts)));
@@ -616,6 +627,7 @@ R<DeepSeekResponsesChatBody> toDeepSeekResponsesChatBody(const json::object& raw
   const auto canonical = profile.upstreamModelFor(requestedModel);
   if (!canonical || canonical->empty()) return failure("model", "model '" + requestedModel + "' is not a " + std::string(profile.label) + " official model");
   auto reduction = reductionForTruncation(rt::get(raw, "truncation")); if (auto error = failed(reduction)) return *error;
+  if (stringField(raw, "truncation") != "auto") if (auto oversized = oversizedImageInput(rt::get(raw, "input"))) return *oversized;
   auto instructions = stringField(raw, "instructions"); if (instructions && rt::trim(*instructions).empty()) instructions.reset();
   Elisions elisions; Exemptions exemptions;
   auto messages = toDeepSeekChatMessages(rt::get(raw, "input"), instructions, result(reduction), elisions, exemptions);
@@ -627,6 +639,8 @@ R<DeepSeekResponsesChatBody> toDeepSeekResponsesChatBody(const json::object& raw
   auto limit = applyOutputLimit(body, raw); if (auto error = failed(limit)) return *error;
   auto reasoning = applyReasoning(body, raw, profile); if (auto error = failed(reasoning)) return *error;
   auto warnings = applySamplingControls(body, raw, profile);
+  if (!elisions.empty()) warnings.push_back("deepseek_forwarded_payload_elided");
+  if (std::any_of(elisions.begin(), elisions.end(), [](const auto& elision) { return elision.kind == "image"; })) warnings.push_back("deepseek_image_omitted");
   auto tools = applyTools(body, raw, profile); if (auto error = failed(tools)) return *error;
   if (auto error = prepareExecutableToolMessages(body, raw, result(messages), result(reduction), elisions)) return *error;
   body["messages"] = result(messages);
