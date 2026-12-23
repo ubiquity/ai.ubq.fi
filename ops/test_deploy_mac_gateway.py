@@ -4,8 +4,10 @@
 import json
 import os
 from pathlib import Path
+import plistlib
 import shutil
 import signal
+import sqlite3
 import subprocess
 import tempfile
 import time
@@ -32,7 +34,10 @@ FAKE_TOOLS = (
     "launchctl",
     "lsof",
     "otool",
+    "ps",
     "shasum",
+    "sleep",
+    "sysctl",
     "tar",
     "uname",
 )
@@ -135,6 +140,108 @@ EOF
   codesign|brew)
     exit 0
     ;;
+  curl)
+    output=
+    post=0
+    while [ "$#" -gt 0 ]; do
+      case "$1" in
+        -o) output=$2; shift 2 ;;
+        -X) [ "$2" = POST ] && post=1; shift 2 ;;
+        http://*) shift ;;
+        *) shift ;;
+      esac
+    done
+    if [ "$post" = 1 ]; then
+      [ -z "$output" ] || printf '{"data":{"codex":{"status":"unchanged"}}}\n' > "$output"
+      printf '200'
+    else
+      printf '{"git_sha":"%s"}\n' "$TEST_REPO_ID"
+    fi
+    exit 0
+    ;;
+  ps)
+    [ -n "${TEST_PS_FILE:-}" ] && [ -f "$TEST_PS_FILE" ] || exit 1
+    /usr/bin/python3 - "$@" <<'PY'
+import os
+import sys
+from pathlib import Path
+
+rows = []
+for line in Path(os.environ["TEST_PS_FILE"]).read_text(encoding="utf-8").splitlines():
+    if not line:
+        continue
+    pid, ppid, uid, started, command = line.split("|", 4)
+    rows.append((int(pid), int(ppid), int(uid), started, command))
+pid_file = os.environ.get("TEST_DEPLOY_PID_FILE")
+if rows and pid_file and Path(pid_file).is_file():
+    ancestor_uid = int(os.environ.get("TEST_PS_ANCESTOR_UID", "0"))
+    ancestor_command = os.environ.get("TEST_PS_ANCESTOR_COMMAND", "/bin/bash")
+    rows.append((int(Path(pid_file).read_text(encoding="utf-8").strip()), 0, ancestor_uid,
+                 "Wed Dec 23 08:00:00 2026", ancestor_command))
+args = sys.argv[1:]
+if "-p" in args and args.index("-p") + 1 < len(args):
+    wanted = int(args[args.index("-p") + 1])
+    matches = [row for row in rows if row[0] == wanted]
+    if len(matches) != 1:
+        raise SystemExit(1)
+    pid, ppid, uid, started, command = matches[0]
+    print(f"{uid} {ppid} {started} {command}")
+else:
+    for pid, ppid, uid, _started, command in rows:
+        print(f"{pid} {ppid} {uid} {command}")
+PY
+    exit $?
+    ;;
+  lsof)
+    if [ -n "${TEST_LSOF_LISTENER_FILE:-}" ]; then
+      case " $* " in
+        *" -iTCP:7999 "*) cat "$TEST_LSOF_LISTENER_FILE"; exit 0 ;;
+      esac
+    fi
+    [ -n "${TEST_LSOF_FILE:-}" ] && [ -f "$TEST_LSOF_FILE" ] || exit 1
+    cat "$TEST_LSOF_FILE"
+    exit 0
+    ;;
+  sysctl)
+    case " $* " in
+      *" kern.bootsessionuuid "*) printf '%s\n' "${TEST_BOOT_ID:-fixture-boot-id}"; exit 0 ;;
+    esac
+    exit 1
+    ;;
+  launchctl)
+    service=${2:-}
+    case "${1:-}" in
+      print)
+        case "$service" in
+          *com.openai.codex-remote-daemon*)
+            [ -n "${TEST_CODEX_LAUNCHCTL_FILE:-}" ] && [ -f "$TEST_CODEX_LAUNCHCTL_FILE" ] || exit 1
+            selected=$(sed -n 's/^fixture required selector = //p' "$TEST_CODEX_LAUNCHCTL_FILE")
+            if [ -n "$selected" ] && [ ! -f "$HOME/.codex-test/keepalive-started" ]; then
+              current=$(/usr/bin/readlink "$HOME/.codex/packages/standalone/current")
+              [ "$current" = "$selected" ] || exit 1
+              touch "$HOME/.codex-test/keepalive-started"
+            fi
+            cat "$TEST_CODEX_LAUNCHCTL_FILE"
+            ;;
+          *com.ubiquity.ai.local*)
+            [ -n "${TEST_GATEWAY_LAUNCHCTL_FILE:-}" ] && [ -f "$TEST_GATEWAY_LAUNCHCTL_FILE" ] || exit 1
+            cat "$TEST_GATEWAY_LAUNCHCTL_FILE"
+            ;;
+          *) exit 1 ;;
+        esac
+        ;;
+      kickstart)
+        [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ]
+        ;;
+      *)
+        [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ]
+        ;;
+    esac
+    exit $?
+    ;;
+  sleep)
+    exit 0
+    ;;
   otool)
     printf '%s\n' 'fixture-release/bin/uos-gateway:'
     printf '%s\n' '	/usr/lib/libSystem.B.dylib'
@@ -145,6 +252,89 @@ EOF
     exit 9
     ;;
 esac
+'''
+
+
+CODEX_WRAPPER = r'''#!/bin/sh
+{ printf '%s\0' codex wrapper "$@"; printf '\0'; } >> "$TEST_FAKE_LOG"
+current="$HOME/.codex/packages/standalone/current"
+target=$(/usr/bin/readlink "$current" 2>/dev/null || true)
+release=${target##*/}
+cli=${release%%-*}
+case "${1:-}" in
+  --version)
+    [ -n "$cli" ] || exit 1
+    printf 'codex-cli %s\n' "$cli"
+    exit 0
+    ;;
+  app-server)
+    if [ "${2:-}" = daemon ] && [ "${3:-}" = version ]; then
+      app=$(cat "$HOME/.codex/app-server-daemon/.fixture-app-server-version" 2>/dev/null) || exit 1
+      printf '{"status":"running","cliVersion":"%s","managedCodexVersion":"%s","appServerVersion":"%s"}\n' "$cli" "$cli" "$app"
+      exit 0
+    fi
+    ;;
+  update)
+    mode=$(cat "$HOME/.codex-test/update-mode" 2>/dev/null || printf 'success')
+    next=$(cat "$HOME/.codex-test/update-target" 2>/dev/null || true)
+    [ "$mode" = fail-before ] && exit 1
+    [ -n "$next" ] || exit 1
+    /usr/bin/python3 - "$current" "$next" <<'PY'
+import os
+import sys
+import time
+
+link, target = sys.argv[1:3]
+temp = f"{link}.fixture-{os.getpid()}-{time.time_ns()}"
+os.symlink(target, temp)
+os.replace(temp, link)
+PY
+    [ "$mode" = fail-after ] && exit 1
+    exit 0
+    ;;
+esac
+exit 64
+'''
+
+CODEX_RELEASE = r'''#!/bin/sh
+{ printf '%s\0' codex 'standalone-__VERSION__' "$@"; printf '\0'; } >> "$TEST_FAKE_LOG"
+if [ "${1:-}" = --version ]; then
+  printf 'codex-cli __VERSION__\n'
+  exit 0
+fi
+exit 64
+'''
+
+LAUNCHER_FIXTURE = r'''#!/usr/bin/python3
+import json
+import os
+from pathlib import Path
+import shutil
+import signal
+import subprocess
+import sys
+import time
+
+child = subprocess.Popen(["/bin/sleep", "60"])
+Path(sys.argv[1]).write_text(str(child.pid) + "\n", encoding="utf-8")
+updates_file = Path(sys.argv[2]) if len(sys.argv) > 2 else None
+
+def stop(_signum, _frame):
+    child.terminate()
+    try:
+        child.wait(timeout=2)
+    except subprocess.TimeoutExpired:
+        child.kill()
+    updates = json.loads(updates_file.read_text(encoding="utf-8")) if updates_file and updates_file.exists() else {}
+    for source, destination in updates.items():
+        temp = destination + ".fixture-" + str(os.getpid())
+        shutil.copyfile(source, temp)
+        os.replace(temp, destination)
+    raise SystemExit(0)
+
+signal.signal(signal.SIGTERM, stop)
+while True:
+    time.sleep(60)
 '''
 
 
@@ -230,6 +420,12 @@ raise SystemExit("network sandbox did not deny external connection")
         self.service = self.repo / ".data" / "cpp-gateway"
         self.lock = self.service / ".deploy.lock"
         self.deploy_root = self.service / ("deploy-" + IDENTITY)
+        self.codex_home = self.home / ".codex"
+        self.codex_state = self.codex_home / "app-server-daemon"
+        self.codex_test = self.home / ".codex-test"
+        self.ps_file = self.root / "ps-fixture"
+        self.lsof_file = self.root / "lsof-fixture"
+        self.codex_launchctl_file = self.root / "codex-launchctl-fixture"
         self.env = {
             "PATH": f"{self.bin}:/usr/bin:/bin:/usr/sbin:/sbin",
             "HOME": str(self.home),
@@ -241,9 +437,11 @@ raise SystemExit("network sandbox did not deny external connection")
             "TEST_REPO_ID": IDENTITY,
             "TEST_LOCK_PATH": str(self.lock),
             "TEST_LOCK_OBSERVED": str(self.observed_lock_pid),
+            "TEST_DEPLOY_PID_FILE": str(self.root / "deploy-pid"),
+            "TEST_BOOT_ID": "fixture-boot-id",
         }
 
-    def run_script(self, *args, overrides=None):
+    def run_script(self, *args, overrides=None, timeout=15):
         env = dict(self.env)
         for key, value in (overrides or {}).items():
             if value is None:
@@ -254,7 +452,9 @@ raise SystemExit("network sandbox did not deny external connection")
             str(SANDBOX_EXEC),
             "-p",
             SANDBOX_PROFILE,
-            "/bin/bash",
+            "/bin/sh",
+            "-c",
+            'printf "%s\n" "$$" > "$TEST_DEPLOY_PID_FILE"; exec /bin/bash "$0" "$@"',
             str(self.script),
             *map(str, args),
         ]
@@ -268,7 +468,7 @@ raise SystemExit("network sandbox did not deny external connection")
             start_new_session=True,
         )
         try:
-            stdout, stderr = process.communicate(timeout=15)
+            stdout, stderr = process.communicate(timeout=timeout)
         except subprocess.TimeoutExpired:
             os.killpg(process.pid, signal.SIGKILL)
             process.communicate()
@@ -319,6 +519,167 @@ raise SystemExit("network sandbox did not deny external connection")
         logs = sorted(self.service.glob("deploy-*.log"))
         self.assertTrue(logs, "deploy did not create a log")
         return logs[-1].read_text(encoding="utf-8")
+
+    def write_executable(self, path, content):
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(content, encoding="utf-8")
+        path.chmod(0o700)
+
+    def write_codex_cli(self, cli_version="0.180.0", target_version=None, daemon_version="0.180.0"):
+        target_version = target_version or cli_version
+        self.codex_test.mkdir(parents=True, exist_ok=True)
+        self.codex_state.mkdir(parents=True, exist_ok=True)
+        self.write_executable(self.codex_home / "bin" / "codex", CODEX_WRAPPER)
+        standalone = self.codex_home / "packages" / "standalone"
+        releases = standalone / "releases"
+        for version in {cli_version, target_version, daemon_version}:
+            release_bin = releases / f"{version}-aarch64-apple-darwin" / "bin" / "codex"
+            self.write_executable(
+                release_bin,
+                CODEX_RELEASE.replace("__VERSION__", version),
+            )
+        current = standalone / "current"
+        current.symlink_to(f"releases/{cli_version}-aarch64-apple-darwin")
+        (self.codex_state / "settings.json").write_text(
+            json.dumps({"remoteControlEnabled": True, "updater": {"autoUpdateEnabled": False}}) + "\n",
+            encoding="utf-8",
+        )
+        (self.codex_state / ".fixture-app-server-version").write_text(
+            daemon_version + "\n",
+            encoding="utf-8",
+        )
+        (self.codex_test / "update-mode").write_text("success\n", encoding="utf-8")
+        (self.codex_test / "update-target").write_text(
+            f"releases/{target_version}-aarch64-apple-darwin\n",
+            encoding="utf-8",
+        )
+
+    def codex_paths(self, version):
+        release = self.codex_home / "packages" / "standalone" / "releases" / f"{version}-aarch64-apple-darwin"
+        return release, release / "bin" / "codex"
+
+    def write_ps_rows(self, rows, path=None):
+        lines = []
+        for pid, ppid, command in rows:
+            lines.append(
+                f"{pid}|{ppid}|{os.getuid()}|Wed Dec 23 08:00:00 2026|{command}"
+            )
+        (path or self.ps_file).write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def write_daemon_fixture(self, launcher_pid, daemon_pid, daemon_version, cli_version):
+        deno = self.home / ".deno" / "bin" / "deno"
+        start = self.codex_home / "bin" / "codex-daemon-start.ts"
+        self.write_executable(deno, "#!/bin/sh\nexit 0\n")
+        start.parent.mkdir(parents=True, exist_ok=True)
+        start.write_text("// isolated launcher fixture\n", encoding="utf-8")
+        start.chmod(0o600)
+        plist = self.home / "Library" / "LaunchAgents" / "com.openai.codex-remote-daemon.plist"
+        plist.parent.mkdir(parents=True, exist_ok=True)
+        with plist.open("wb") as handle:
+            plistlib.dump({
+                "Label": "com.openai.codex-remote-daemon",
+                "KeepAlive": True,
+                "ProgramArguments": [str(deno), "run", "-A", str(start)],
+            }, handle)
+        self.codex_state.mkdir(parents=True, exist_ok=True)
+        (self.codex_state / "app-server.pid").write_text(
+            json.dumps({
+                "pid": daemon_pid,
+                "bootId": "fixture-boot-id",
+                "processStartTime": "Wed Dec 23 08:00:00 2026",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        (self.codex_state / "launcher-owner.json").write_text(
+            json.dumps({"pid": daemon_pid, "bootId": "fixture-boot-id"}) + "\n",
+            encoding="utf-8",
+        )
+        self.codex_launchctl_file.write_text(
+            f"state = running\npid = {launcher_pid}\n",
+            encoding="utf-8",
+        )
+        _, daemon_bin = self.codex_paths(daemon_version)
+        self.write_ps_rows([
+            (launcher_pid, os.getpid(), f"{deno} run -A {start}"),
+            (
+                daemon_pid,
+                launcher_pid,
+                f"{daemon_bin} app-server --remote-control --listen unix:// --managed-daemon",
+            ),
+        ])
+        return str(deno), str(start), str(daemon_bin)
+
+    def write_closed_codex_state(self):
+        rollout = self.codex_home / "sessions" / "closed.jsonl"
+        rollout.parent.mkdir(parents=True, exist_ok=True)
+        rollout.write_text(
+            json.dumps({"type": "event_msg", "payload": {"type": "task_started"}}) + "\n"
+            + json.dumps({"type": "event_msg", "payload": {"type": "task_complete"}}) + "\n",
+            encoding="utf-8",
+        )
+        timestamp = time.time() - 3600
+        os.utime(rollout, (timestamp, timestamp))
+        state_db = self.codex_home / "state_7.sqlite"
+        connection = sqlite3.connect(state_db)
+        try:
+            connection.execute(
+                "create table threads (archived integer, updated_at_ms integer, rollout_path text)"
+            )
+            connection.execute(
+                "insert into threads values (0, ?, ?)",
+                (int(timestamp * 1000), str(rollout)),
+            )
+            connection.commit()
+        finally:
+            connection.close()
+        queue_db = self.codex_home / "queue_7.sqlite"
+        connection = sqlite3.connect(queue_db)
+        try:
+            connection.execute("create table queued_items (updated_at_ms integer)")
+            connection.commit()
+        finally:
+            connection.close()
+
+    def write_lsof_unix(self, daemon_pid, clients=()):
+        socket_path = str(self.root / "codex-remote.sock")
+        lines = [f"p{daemon_pid}", f"c{daemon_pid}", "f3", f"n{socket_path}"]
+        for client in clients:
+            lines.extend([f"p{client}", f"c{client}", "f4", f"n{socket_path}"])
+        self.lsof_file.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    def codex_status(self):
+        return json.loads(
+            (self.service / "codex-sync-status.json").read_text(encoding="utf-8")
+        )
+
+    def start_fixture_launcher(self, pid_file, updates=None):
+        script = self.root / f"fixture-launcher-{pid_file.stem}.py"
+        self.write_executable(script, LAUNCHER_FIXTURE)
+        argv = [str(script), str(pid_file)]
+        if updates is not None:
+            updates_file = self.root / f"launcher-updates-{pid_file.stem}.json"
+            updates_file.write_text(json.dumps(updates), encoding="utf-8")
+            argv.append(str(updates_file))
+        process = subprocess.Popen(argv, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+
+        def stop_process():
+            if process.poll() is not None:
+                return
+            process.terminate()
+            try:
+                process.wait(timeout=3)
+            except subprocess.TimeoutExpired:
+                process.kill()
+                process.wait(timeout=3)
+
+        self.addCleanup(stop_process)
+        deadline = time.time() + 5
+        while time.time() < deadline:
+            if pid_file.exists() and pid_file.read_text(encoding="utf-8").strip().isdigit():
+                break
+            time.sleep(0.02)
+        self.assertTrue(pid_file.exists(), "fixture launcher did not record its child")
+        return process, int(pid_file.read_text(encoding="utf-8").strip())
 
     def test_caffeinate_preserves_original_argv_once_and_honors_dry_run(self):
         archive = self.root / "packages with spaces" / "gateway archive.tar.gz"
@@ -476,6 +837,305 @@ raise SystemExit("network sandbox did not deny external connection")
                 else:
                     self.assertTrue(self.lock.is_symlink())
                     self.assertEqual((target / "pid").read_text(encoding="utf-8"), f"{dead}\n")
+
+
+    def codex_sandbox_overrides(self, **extra):
+        values = {
+            "TEST_PS_FILE": str(self.ps_file),
+            "TEST_CODEX_LAUNCHCTL_FILE": str(self.codex_launchctl_file),
+            "TEST_LSOF_FILE": str(self.lsof_file),
+        }
+        values.update(extra)
+        return values
+
+    def test_codex_only_missing_standalone_defers_without_install(self):
+        result = self.run_script("--codex-only")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = self.codex_status()
+        self.assertEqual(status["status"], "deferred")
+        self.assertEqual(status["reason"], "standalone_missing")
+        self.assertEqual(status["exit_code"], 0)
+        self.assertEqual(self.events("codex"), [])
+        self.assertFalse(self.deploy_root.exists())
+        self.assertFalse(self.lock.exists())
+
+    def test_dry_run_never_touches_codex(self):
+        self.write_codex_cli("0.179.0", target_version="0.180.0", daemon_version="0.176.0")
+        archive = self.root / "dry-run archive.tar.gz"
+        archive.write_bytes(b"fixture archive\n")
+        result = self.run_script("--dry-run", "--archive", archive)
+        self.assertEqual(result.returncode, 0, result.stderr + "\n" + self.read_log())
+        self.assertEqual(self.events("codex"), [])
+        self.assertEqual(self.events("ps"), [])
+        self.assertFalse((self.service / "codex-sync-status.json").exists())
+        self.assertEqual(list(self.service.glob("codex-sync-*.log")), [])
+        self.assertFalse(self.lock.exists())
+
+    def test_codex_only_twice_aligned_preserves_daemon_pid(self):
+        self.write_codex_cli("0.180.0", daemon_version="0.180.0")
+        launcher_pid = self.live_pid()
+        daemon_pid = self.live_pid()
+        self.write_daemon_fixture(launcher_pid, daemon_pid, "0.180.0", "0.180.0")
+        overrides = self.codex_sandbox_overrides()
+        for _ in range(2):
+            result = self.run_script("--codex-only", overrides=overrides)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            status = self.codex_status()
+            self.assertEqual(status["status"], "aligned")
+            self.assertEqual(status["reason"], "daemon_already_current")
+            self.assertEqual(status["action"], "already_current")
+            self.assertEqual(status["cli_version_before"], "0.180.0")
+            self.assertEqual(status["cli_version_after"], "0.180.0")
+            self.assertEqual(status["daemon_pid_before"], daemon_pid)
+            self.assertEqual(status["daemon_pid_after"], daemon_pid)
+            os.kill(launcher_pid, 0)
+            os.kill(daemon_pid, 0)
+        updates = [
+            event for event in self.events("codex")
+            if event["args"][:2] == ["wrapper", "update"]
+        ]
+        self.assertEqual(len(updates), 2, "each rerun must remain idempotently aligned")
+        self.assertFalse(self.deploy_root.exists())
+        self.assertFalse(self.lock.exists())
+
+    def test_codex_only_from_codex_ancestor_defers_twice_without_daemon_disruption(self):
+        self.write_codex_cli("0.179.0", target_version="0.180.0", daemon_version="0.176.0")
+        launcher_pid = self.live_pid()
+        daemon_pid = self.live_pid()
+        self.write_daemon_fixture(launcher_pid, daemon_pid, "0.176.0", "0.179.0")
+        self.write_closed_codex_state()
+        self.write_lsof_unix(daemon_pid)
+        overrides = self.codex_sandbox_overrides(
+            TEST_PS_ANCESTOR_UID=str(os.getuid()),
+            TEST_PS_ANCESTOR_COMMAND="/usr/bin/codex",
+        )
+        for _ in range(2):
+            result = self.run_script("--codex-only", overrides=overrides)
+            self.assertEqual(result.returncode, 0, result.stderr)
+            status = self.codex_status()
+            self.assertEqual(status["status"], "deferred")
+            self.assertEqual(status["reason"], "not_independent")
+            self.assertEqual(status["daemon_pid_after"], daemon_pid)
+            self.assertEqual(status["daemon_version_after"], "0.176.0")
+            os.kill(launcher_pid, 0)
+            os.kill(daemon_pid, 0)
+        self.assertEqual(self.codex_status()["cli_version_after"], "0.180.0")
+        self.assertEqual(self.codex_status()["daemon_pid_after"], daemon_pid)
+
+    def test_stale_busy_daemon_defers_without_signal_or_version_change(self):
+        self.write_codex_cli("0.179.0", target_version="0.180.0", daemon_version="0.176.0")
+        launcher_pid = self.live_pid()
+        daemon_pid = self.live_pid()
+        client_pid = self.live_pid()
+        self.write_daemon_fixture(launcher_pid, daemon_pid, "0.176.0", "0.179.0")
+        self.write_closed_codex_state()
+        self.write_lsof_unix(daemon_pid, clients=(client_pid,))
+        result = self.run_script("--codex-only", overrides=self.codex_sandbox_overrides())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = self.codex_status()
+        self.assertEqual(status["status"], "deferred")
+        self.assertEqual(status["reason"], "daemon_busy")
+        self.assertEqual(status["cli_version_after"], "0.180.0")
+        self.assertEqual(status["daemon_pid_after"], daemon_pid)
+        self.assertEqual(status["daemon_version_after"], "0.176.0")
+        os.kill(launcher_pid, 0)
+        os.kill(daemon_pid, 0)
+
+    def test_updater_failure_rolls_back_and_retry_updates_cli_only(self):
+        self.write_codex_cli("0.179.0", target_version="0.180.0", daemon_version="0.176.0")
+        launcher_pid = self.live_pid()
+        daemon_pid = self.live_pid()
+        self.write_daemon_fixture(launcher_pid, daemon_pid, "0.176.0", "0.179.0")
+        self.write_closed_codex_state()
+        self.write_lsof_unix(daemon_pid)
+        (self.codex_test / "update-mode").write_text("fail-after\n", encoding="utf-8")
+        overrides = self.codex_sandbox_overrides(
+            TEST_PS_ANCESTOR_UID=str(os.getuid()),
+            TEST_PS_ANCESTOR_COMMAND="/usr/bin/codex",
+        )
+        failed = self.run_script("--codex-only", overrides=overrides)
+        self.assertEqual(failed.returncode, 1, failed.stderr)
+        status = self.codex_status()
+        self.assertEqual(status["status"], "failed")
+        self.assertEqual(status["reason"], "updater_failed")
+        self.assertEqual(status["action"], "rolled_back")
+        self.assertEqual(status["cli_version_after"], "0.179.0")
+        self.assertEqual(
+            os.readlink(self.codex_home / "packages/standalone/current"),
+            "releases/0.179.0-aarch64-apple-darwin",
+        )
+        os.kill(launcher_pid, 0)
+        os.kill(daemon_pid, 0)
+
+        (self.codex_test / "update-mode").write_text("success\n", encoding="utf-8")
+        retried = self.run_script("--codex-only", overrides=overrides)
+        self.assertEqual(retried.returncode, 0, retried.stderr)
+        status = self.codex_status()
+        self.assertEqual(status["status"], "deferred")
+        self.assertEqual(status["reason"], "not_independent")
+        self.assertEqual(status["cli_version_after"], "0.180.0")
+        self.assertEqual(status["daemon_pid_after"], daemon_pid)
+        self.assertEqual(
+            os.readlink(self.codex_home / "packages/standalone/current"),
+            "releases/0.180.0-aarch64-apple-darwin",
+        )
+        os.kill(launcher_pid, 0)
+        os.kill(daemon_pid, 0)
+
+    def test_independent_idle_daemon_is_gracefully_recovered(self):
+        old_process, old_daemon_pid, new_process, new_daemon_pid = self.configure_daemon_replacement("0.180.0")
+        result = self.run_script("--codex-only", overrides=self.codex_sandbox_overrides())
+        self.assertEqual(result.returncode, 0, result.stderr)
+        status = self.codex_status()
+        self.assertEqual(status["status"], "aligned")
+        self.assertEqual(status["reason"], "daemon_caught_up")
+        self.assertEqual(status["action"], "daemon_caught_up")
+        self.assertEqual(status["cli_version_before"], "0.180.0")
+        self.assertEqual(status["cli_version_after"], "0.180.0")
+        self.assertEqual(status["daemon_version_before"], "0.176.0")
+        self.assertEqual(status["daemon_version_after"], "0.180.0")
+        self.assertEqual(status["daemon_pid_before"], old_daemon_pid)
+        self.assertEqual(status["daemon_pid_after"], new_daemon_pid)
+        self.assertEqual(old_process.wait(timeout=3), 0)
+        with self.assertRaises(ProcessLookupError):
+            os.kill(old_daemon_pid, 0)
+        os.kill(new_process.pid, 0)
+        os.kill(new_daemon_pid, 0)
+
+    def test_failed_daemon_upgrade_recovers_previously_running_release(self):
+        old_process, old_daemon_pid, recovered_process, recovered_pid = self.configure_daemon_replacement(
+            "0.176.0", require_selected_release=True,
+        )
+        result = self.run_script("--codex-only", overrides=self.codex_sandbox_overrides(), timeout=55)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        status = self.codex_status()
+        self.assertEqual(status["status"], "failed")
+        self.assertEqual(status["reason"], "daemon_catchup_failed")
+        self.assertEqual(status["action"], "rolled_back")
+        self.assertEqual(status["daemon_pid_before"], old_daemon_pid)
+        self.assertEqual(status["daemon_pid_after"], recovered_pid)
+        self.assertEqual(status["daemon_version_after"], "0.176.0")
+        self.assertEqual(status["cli_version_after"], "0.180.0")
+        self.assertEqual(os.readlink(self.codex_home / "packages/standalone/current"), "releases/0.180.0-aarch64-apple-darwin")
+        self.assertEqual(old_process.wait(timeout=3), 0)
+        os.kill(recovered_process.pid, 0)
+        os.kill(recovered_pid, 0)
+
+    def configure_daemon_replacement(self, replacement_version, require_selected_release=False):
+        self.write_codex_cli("0.180.0", target_version="0.180.0", daemon_version="0.176.0")
+        new_pid_file = self.root / "new-launcher-child.pid"
+        new_process, new_daemon_pid = self.start_fixture_launcher(new_pid_file)
+        old_pid_file = self.root / "old-launcher-child.pid"
+        old_updates_file = self.root / "launcher-updates-old-launcher-child.json"
+        old_process, old_daemon_pid = self.start_fixture_launcher(old_pid_file, updates={})
+        self.write_daemon_fixture(
+            old_process.pid,
+            old_daemon_pid,
+            "0.176.0",
+            "0.180.0",
+        )
+        self.write_closed_codex_state()
+        self.write_lsof_unix(old_daemon_pid)
+        after_ps = self.root / "ps-after"
+        _, replacement_bin = self.codex_paths(replacement_version)
+        self.write_ps_rows([
+            (new_process.pid, os.getpid(), f"{self.home}/.deno/bin/deno run -A {self.codex_home}/bin/codex-daemon-start.ts"),
+            (
+                new_daemon_pid,
+                new_process.pid,
+                f"{replacement_bin} app-server --remote-control --listen unix:// --managed-daemon",
+            ),
+        ], path=after_ps)
+        after_launchctl = self.root / "launchctl-after"
+        launch_state = f"state = running\npid = {new_process.pid}\n"
+        if require_selected_release:
+            launch_state += f"fixture required selector = releases/{replacement_version}-aarch64-apple-darwin\n"
+        after_launchctl.write_text(launch_state, encoding="utf-8")
+        after_pid = self.root / "pid-after"
+        after_pid.write_text(
+            json.dumps({
+                "pid": new_daemon_pid,
+                "bootId": "fixture-boot-id",
+                "processStartTime": "Wed Dec 23 08:00:00 2026",
+            }) + "\n",
+            encoding="utf-8",
+        )
+        after_owner = self.root / "owner-after"
+        after_owner.write_text(
+            json.dumps({"pid": new_daemon_pid, "bootId": "fixture-boot-id"}) + "\n",
+            encoding="utf-8",
+        )
+        after_version = self.root / "daemon-version-after"
+        after_version.write_text(replacement_version + "\n", encoding="utf-8")
+        old_updates_file.write_text(
+            json.dumps({
+                str(after_ps): str(self.ps_file),
+                str(after_launchctl): str(self.codex_launchctl_file),
+                str(after_pid): str(self.codex_state / "app-server.pid"),
+                str(after_owner): str(self.codex_state / "launcher-owner.json"),
+                str(after_version): str(self.codex_state / ".fixture-app-server-version"),
+            }),
+            encoding="utf-8",
+        )
+        return old_process, old_daemon_pid, new_process, new_daemon_pid
+
+    def test_ordinary_already_healthy_deploy_still_syncs_codex(self):
+        self.write_codex_cli("0.180.0", daemon_version="0.180.0")
+        codex_launcher_pid = self.live_pid()
+        codex_daemon_pid = self.live_pid()
+        self.write_daemon_fixture(
+            codex_launcher_pid,
+            codex_daemon_pid,
+            "0.180.0",
+            "0.180.0",
+        )
+        release = self.service / "releases" / IDENTITY
+        self.write_executable(
+            release / "bin" / "uos-gateway",
+            "#!/bin/sh\n"
+            "if [ \"${1:-}\" = \"--version\" ]; then printf 'uos-gateway %s\\n' \"$TEST_REPO_ID\"; "
+            "else printf 'Native macOS service refused\\n' >&2; fi\n",
+        )
+        (release / "VERSION").write_text(
+            json.dumps({"gitCommit": IDENTITY}) + "\n",
+            encoding="utf-8",
+        )
+        (self.service / "current").symlink_to("releases/" + IDENTITY)
+        archive = self.root / "gateway archive.tar.gz"
+        archive.write_bytes(b"fixture archive\n")
+        gateway_pid = self.live_pid()
+        listener = self.root / "lsof-listener"
+        listener.write_text(
+            "COMMAND PID USER FD TYPE DEVICE SIZE/OFF NODE NAME\n"
+            f"uos-gateway {gateway_pid} nv 5u IPv4 0x0 0t0 TCP 127.0.0.1:7999 (LISTEN)\n",
+            encoding="utf-8",
+        )
+        gateway_launchctl = self.root / "gateway-launchctl"
+        gateway_launchctl.write_text(
+            f"state = running\npid = {gateway_pid}\n",
+            encoding="utf-8",
+        )
+        result = self.run_script(
+            "--archive",
+            archive,
+            overrides=self.codex_sandbox_overrides(
+                TEST_LSOF_LISTENER_FILE=str(listener),
+                TEST_GATEWAY_LAUNCHCTL_FILE=str(gateway_launchctl),
+            ),
+        )
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(self.codex_status()["status"], "aligned")
+        status = json.loads((self.deploy_root / "status.json").read_text(encoding="utf-8"))
+        self.assertEqual(status["stage"], "success")
+        updates = [
+            event for event in self.events("codex")
+            if event["args"][:2] == ["wrapper", "update"]
+        ]
+        self.assertEqual(len(updates), 1, "already-healthy deploy must still sync Codex")
+        os.kill(gateway_pid, 0)
+        os.kill(codex_launcher_pid, 0)
+        os.kill(codex_daemon_pid, 0)
+        self.assertFalse(self.lock.exists())
 
 
 if __name__ == "__main__":

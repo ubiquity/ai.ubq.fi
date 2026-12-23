@@ -1,5 +1,13 @@
 # Gateway decisions
 
+## 2026-12-23 — Mac gateway deploys sync the owner-local Codex runtime
+
+Every non-dry owner-local macOS gateway deployment now runs an idempotent Codex sync after gateway health is verified, including the already-healthy and restarted-release branches, and before the admin version lookup. `--codex-only` reuses the same lock and sync path without building, extracting, or restarting the gateway; dry-run never touches Codex. Gateway status, activation data, and deployment rollback receipts remain distinct from `$SERVICE/codex-sync-status.json` and its separate log. A missing standalone installation records an explicit deferral without installing anything. When Codex sync fails after a healthy gateway deployment, gateway success remains recorded and the command exits 21 so the outstanding retry is visible.
+
+Before invoking the official updater, the script requires owner-matched, version-aligned `~/.codex/bin/codex` and `~/.codex/packages/standalone/current` targets and an explicit boolean `updater.autoUpdateEnabled: false` in `app-server-daemon/settings.json`. It snapshots the prior standalone target, verifies wrapper and standalone versions before and after `codex update`, and atomically restores and verifies the previous release on updater, target-validation, or unexpected daemon-state failure.
+
+The shared daemon catch-up uses the existing `gui/<uid>/com.openai.codex-remote-daemon` KeepAlive service and signed Deno `codex-daemon-start.ts` launcher. A TERM is sent only to the verified launcher, only from a process independent of every Codex session or daemon descendant, and only after bounded evidence proves no connected client, queued work, recent state mutation, or unfinished turn. Self-descended, busy, or ambiguous state records `deferred` with the daemon untouched. After TERM, bounded polling verifies the replacement launcher and daemon ownership, preconditions, and matching versions. Failure restores the previous release and, only when independently idle and owned, lets the existing supervisor return to it without force kills, new jobs or timers, or unconditional restart nudges. The check runs on every deployment even when the gateway SHA is unchanged.
+
 ## 2026-12-23 — Direct Claude preserves full-detail image tool results
 
 The direct Claude Code Messages lane accepts `input_image` blocks with `detail: "high"` inside completed `function_call` results and maps them to native image blocks without retaining the unsupported OpenAI detail field or changing the image source bytes or URL. Direct caller image content remains strict and accepts only absent, null, or `auto` detail selection; `low`, `original`, unknown, and non-string detail values still fail closed before transport.
