@@ -16,7 +16,7 @@
 # Additional link dependencies shared by the tests that link these production sources.
 src/decisions/handlers.cpp: src/provider/liquid.cpp
 src/provider/liquid.cpp: src/kv.cpp src/utils.cpp
-src/catalog/index.cpp: src/provider/venice.cpp src/provider/gemini.cpp
+src/catalog/index.cpp: src/catalog/models.cpp src/catalog/store.cpp src/catalog/types.cpp src/models/codex_models_whitelist.cpp src/provider/venice.cpp src/provider/gemini.cpp
 src/provider/gemini.cpp: src/subscription/gemini.cpp src/admin/gemini_quota.cpp src/api_key_policy.cpp src/chat/stream_translation.cpp src/codex/banked_reset_claim.cpp src/codex/banked_reset_pool.cpp src/codex/banked_reset_submission.cpp src/codex/responses_operations.cpp src/codex/responses_runners.cpp src/codex/responses_state.cpp src/deepseek/responses.cpp src/deepseek/responses_payload.cpp src/deepseek/responses_stream.cpp src/input_normalization.cpp src/openai.cpp src/provider/lithos_models.cpp src/responses_request.cpp src/sentinel/upstream_capture.cpp src/upstream_wire.cpp
 src/openai.cpp: src/inference_deadline.cpp src/openai_schema.cpp
 src/responses_request.cpp: src/codex/index.cpp src/deepseek/flash_aliases.cpp src/input_normalization.cpp src/paid_fallback/health.cpp src/provider/openrouter_request_controls.cpp src/request.cpp
@@ -34,7 +34,7 @@ src/chat/envelope.cpp: src/provider/venice_handlers.cpp src/provider/metered_acc
 src/health.cpp: src/provider/gemini.cpp src/provider/venice.cpp src/subscription/gemini.cpp src/subscription/types.cpp
 src/models/catalog.cpp: src/provider/venice.cpp
 src/models/family_latest.cpp: src/kv.cpp src/models/codex_models_fetch.cpp src/models/codex_models_whitelist.cpp src/provider/claude_code_models.cpp src/provider/selection.cpp
-src/responses_handler.cpp: src/provider/venice_handlers.cpp src/provider/metered_access.cpp src/models/codex_models_whitelist.cpp src/models/family_latest.cpp
+src/responses_handler.cpp: src/catalog/index.cpp src/provider/venice_handlers.cpp src/provider/metered_access.cpp src/models/codex_models_whitelist.cpp src/models/family_latest.cpp
 src/provider/metered_access.cpp: src/api_keys.cpp src/kv.cpp src/utils.cpp
 src/admin/metered_access.cpp: src/provider/metered_access.cpp src/api_keys.cpp src/http.cpp src/kv.cpp src/request.cpp src/utils.cpp
 src/deepseek/waterfall_handler.cpp: src/provider/metered_access.cpp
