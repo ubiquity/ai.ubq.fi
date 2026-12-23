@@ -156,8 +156,8 @@ PYX
 token_valid_secs() { local e; e=$(token_expiry_ms) || return 0; [ -n "$e" ] && [ "$e" != 0 ] && echo $(( (e - $(now_ms)) / 1000 )) || echo 0; }
 
 # LaunchServices is unreliable on this host (open/kLSNoExecutableErr), so try a
-# direct executable launch first and only then `open`. A direct launch can be
-# handed the CLI's own profile dir to avoid the ProcessSingleton clash.
+# direct executable launch in the background when available, otherwise `open`.
+# A direct launch can use the CLI's profile dir to avoid the ProcessSingleton clash.
 maybe_open() {
   [ -n "${NO_OPEN:-}" ] && return 0
   local b
@@ -165,10 +165,10 @@ maybe_open() {
            "/Applications/Google Chrome.app/Contents/MacOS/Google Chrome" \
            "/Applications/Brave Browser.app/Contents/MacOS/Brave Browser"; do
     [ -x "$b" ] || continue
-    if "$b" --user-data-dir="${BROWSER_PROFILE:-/tmp/agy-login-profile}" "$1" >/dev/null 2>&1; then
-      log "opened in $(basename "$(dirname "$(dirname "$b")")")"
-      return 0
-    fi
+    "$b" --user-data-dir="${BROWSER_PROFILE:-/tmp/agy-login-profile}" "$1" </dev/null >/dev/null 2>&1 &
+    disown "$!"
+    log "launched $(basename "$(dirname "$(dirname "$b")")")"
+    return 0
   done
   if command -v open >/dev/null 2>&1 && open "$1" 2>/dev/null; then return 0; fi
   log "no browser launched automatically; open the URL below by hand"
@@ -211,6 +211,7 @@ phase_login() {
   : > "$TOKEN_FILE.code"
   : > "$url_file"
   log "starting Antigravity CLI sign-in"
+  local started; started=$(python3 -c 'import time; print(time.time_ns())')
   python3 "$helper" "$agy" "$TOKEN_FILE" "$CLI_DIR/.login-raw.log" "$LOGIN_WAIT" >"$url_file" &
   local pid=$! i=0 url=""
   while [ "$i" -lt 30 ]; do
@@ -224,13 +225,15 @@ phase_login() {
   else
     log "no URL captured; run '$0 url' in another shell and open it by hand"
   fi
-  wait "$pid" 2>/dev/null || true
-  if import_from_keychain || [ -f "$TOKEN_FILE" ]; then
+  local helper_status=0
+  wait "$pid" 2>/dev/null || helper_status=$?
+  # Check freshness before a keychain import can update the file's timestamp.
+  if [ "$helper_status" -eq 0 ] ||
+     python3 -c 'import os, sys; sys.exit(not (os.path.isfile(sys.argv[1]) and os.stat(sys.argv[1]).st_mtime_ns > int(sys.argv[2])))' "$TOKEN_FILE" "$started" ||
+     { import_from_keychain && [ "$(token_valid_secs)" -gt 0 ]; }; then
     [ -f "$TOKEN_FILE" ] && chmod 600 "$TOKEN_FILE"
-    if [ "$(token_valid_secs)" -gt 0 ] || [ -f "$TOKEN_FILE" ]; then
-      log "session available"
-      return
-    fi
+    log "session available"
+    return
   fi
   die "sign-in did not complete; re-run '$0 login'"
 }
@@ -243,7 +246,10 @@ phase_code() {
   local value="${1:-}"
   [ -n "$value" ] || die "usage: $0 code <code or callback URL>"
   case "$value" in
-    *code=*) value="${value#*code=}"; value="${value%%&*}" ;;
+    *code=*)
+      value="${value#*code=}"; value="${value%%&*}"
+      value=$(python3 -c 'import sys; from urllib.parse import unquote; print(unquote(sys.argv[1]))' "$value")
+      ;;
     *://*) die "no code= parameter in that URL" ;;
   esac
   [ -n "$value" ] || die "no code given"

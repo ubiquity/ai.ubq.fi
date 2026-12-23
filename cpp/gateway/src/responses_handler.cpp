@@ -1072,18 +1072,13 @@ namespace {
   rt::Response decorate(rt::Response response, std::string_view requested, std::string_view served,
                         const std::vector<std::string>& attempts, std::string_view provider) {
     const std::string attempted = rt::join(attempts, ",");
-    if (deepseek::context_admission_failure::isLocalContextAdmissionFailure(response)) {
-      response.headers().set("x-uos-orchestrator-requested", std::string(requested));
-      response.headers().set("x-uos-orchestrator-attempts", attempted);
-      if (!served.empty()) response.headers().set("x-uos-orchestrator-served", std::string(served));
-      return response;
-    }
-    auto headers = response.headers();
+    // Keep the response identity used by upstream error diagnostics and native compaction.
+    auto& headers = response.headers();
     headers.set("x-uos-orchestrator-requested", std::string(requested));
     headers.set("x-uos-orchestrator-attempts", attempted);
     if (!served.empty()) headers.set("x-uos-orchestrator-served", std::string(served));
     if (!provider.empty() && !headers.get("x-uos-upstream")) headers.set("x-uos-upstream", std::string(provider));
-    return rt::Response(rt::bodyInit(response.body()), {.status = response.status(), .statusText = response.statusText(), .headers = std::move(headers)});
+    return response;
   }
 
   rt::Task<std::string> responseErrorCode(const rt::Response& response) {
@@ -1579,7 +1574,13 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     return candidates.size();
   };
   std::optional<std::size_t> highestRequestFailureRank;
-  struct RankedRejection { std::size_t rank; std::string provider; rt::Response response; };
+  struct RankedRejection {
+    std::size_t rank;
+    std::string provider;
+    rt::Response response;
+    responses_request::ResponsesFailureCorrelation correlation;
+    std::optional<std::string> translationFailure;
+  };
   std::optional<RankedRejection> highestRejection;
   std::size_t context_misses = 0;
   bool pinned_context_miss = false;
@@ -1697,8 +1698,15 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     if (!fallback_reason) fallback_reason = "orchestrator:" + token;
     if (isRequestFailure(attempt.failure_class)) {
       const auto rank = candidateRank(model);
-      if (!attempt.response.ok() && (!highestRejection || rank < highestRejection->rank))
-        highestRejection = RankedRejection{rank, providerRoute(candidate_value->provider), std::move(attempt.response)};
+      if (!attempt.response.ok() && (!highestRejection || rank < highestRejection->rank)) {
+        responses_request::ResponsesFailureCorrelation correlation{};
+        if (telemetry && candidate_value->provider == "codex") {
+          correlation = {telemetry->provider, telemetry->accountSlot, telemetry->accountCohortId,
+                         telemetry->activeGeneration, telemetry->activeTransitionReason, telemetry->providerRequestId};
+        }
+        highestRejection = RankedRejection{rank, providerRoute(candidate_value->provider), std::move(attempt.response),
+          std::move(correlation), telemetry && attempt.failure_class == FailureClass::translation ? telemetry->translationFailureReason : std::nullopt};
+      }
     } else {
       if (attempt.recordSharedCooldown) {
         std::optional<std::string> generation;
@@ -1723,7 +1731,19 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     co_return decorate(std::move(response), MODEL_ID, "", attempts, "");
   }
   if (final_response) co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, "");
-  if (highestRejection) co_return decorate(std::move(highestRejection->response), MODEL_ID, "", attempts, highestRejection->provider);
+  if (highestRejection) {
+    if (telemetry) {
+      const auto& correlation = highestRejection->correlation;
+      telemetry->provider = highestRejection->provider;
+      telemetry->accountSlot = correlation.accountSlot;
+      telemetry->accountCohortId = correlation.accountCohortId;
+      telemetry->activeGeneration = correlation.activeGeneration;
+      telemetry->activeTransitionReason = correlation.activeTransitionReason;
+      telemetry->providerRequestId = correlation.providerRequestId;
+      telemetry->translationFailureReason = highestRejection->translationFailure;
+    }
+    co_return decorate(std::move(highestRejection->response), MODEL_ID, "", attempts, highestRejection->provider);
+  }
   if (earliest_retry_ms > rt::dateNow()) co_return coolingDownResponse(earliest_retry_ms);
   co_return decorate(unavailableResponse(), MODEL_ID, "", attempts, "");
 }

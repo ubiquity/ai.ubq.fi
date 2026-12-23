@@ -659,7 +659,7 @@ TEST("Claude cache anchors skip empty instructions and keep unplaceable reminder
   const auto empty = cc::buildClaudeCodeRequest(requestBody(
     R"({"model":"claude-opus-5-5","instructions":"","input":"hello"})"));
   ASSERT(empty);
-  EXPECT(!rt::get(empty->body.at("system").at(0), "cache_control"));
+  EXPECT(!rt::get(empty->body, "system"));
   EXPECT(rt::get(empty->body.at("messages").at(0).at("content").at(0), "cache_control"));
   const auto mixed = cc::buildClaudeCodeRequest(requestBody(R"({
     "model":"claude-fable-5-2","input":[

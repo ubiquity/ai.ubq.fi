@@ -3878,3 +3878,37 @@ ASYNC_TEST("Claude Chat omits empty system blocks for direct and orchestrated re
   EXPECT(upstream.models.empty());
   EXPECT(upstream.paid.empty());
 }
+
+ASYNC_TEST("direct Claude Chat rejects an unsupported configured none effort before transport") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  auto reading = fixture.store->get(uos::runtime_config::RUNTIME_CONFIG_V2_KEY);
+  auto runtime = (co_await std::move(reading)).value.toJson();
+  runtime.as_object()["default_reasoning_effort"] = "none";
+  co_await fixture.put(uos::runtime_config::RUNTIME_CONFIG_V2_KEY, runtime);
+  uos::runtime_config::resetRuntimeConfigCacheForTest();
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-opus-5-6"};
+  int claudeDispatches = 0;
+  upstream.claude_handler = [&](const json::object&) {
+    ++claudeDispatches;
+    return claudeServedSse("claude-opus-5-6", "UNEXPECTED_DISPATCH");
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const json::object body{{"model", "claude-opus-5-6"},
+                          {"messages", json::array{json::object{{"role", "user"}, {"content", "hello"}}}}};
+  const rt::Request req("https://ai.ubq.fi/v1/chat/completions",
+    {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  auto context = paid_context("claude-chat-default-none");
+  const auto response = co_await uos::chat::envelope::handleChatCompletions(req, &context);
+  EXPECT_EQ(response.status(), 400);
+  const auto payload = co_await response.json();
+  ASSERT(rt::getObject(payload, "error"));
+  EXPECT_EQ(rt::getString(*rt::getObject(payload, "error"), "code"), "claude_code_request_invalid");
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry);
+  EXPECT_EQ(telemetry->translationFailureReason, std::optional<std::string>("reasoning:unsupported_configuration"));
+  EXPECT_EQ(claudeDispatches, 0);
+  EXPECT(upstream.models.empty());
+  EXPECT(upstream.paid.empty());
+}

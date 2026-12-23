@@ -67,6 +67,7 @@ namespace uos::openai_telemetry {
       .streamTerminalType = std::nullopt,
       .failureKind = std::nullopt,
       .errorCode = std::nullopt,
+      .upstreamStatus = std::nullopt,
       .responseCreatedObserved = false,
       .syntheticTerminalType = std::nullopt,
       .stream = std::nullopt,
@@ -326,6 +327,7 @@ namespace uos::openai_telemetry {
                                                          : commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::streamTerminalType));
     aggregate->failureKind = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::failureKind));
     aggregate->errorCode = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::errorCode));
+    aggregate->upstreamStatus = commonTelemetryValue(telemetryValues(states, &ResponseTelemetryState::upstreamStatus));
     aggregate->upstreamAuthFollowerStale = std::any_of(states.begin(), states.end(), [](const auto& state) { return state->upstreamAuthFollowerStale; });
     aggregate->responseCreatedObserved =
       states.size() == sources.size() &&
@@ -394,6 +396,7 @@ namespace uos::openai_telemetry {
       .streamTerminalType = state.streamTerminalType,
       .failureKind = state.failureKind,
       .errorCode = state.errorCode,
+      .upstreamStatus = state.upstreamStatus,
       .responseCreatedObserved = state.responseCreatedObserved,
       .syntheticTerminalType = state.syntheticTerminalType,
       .stream = state.stream,
@@ -641,6 +644,21 @@ namespace uos::openai_telemetry {
     // A translation failure that was recovered by a later candidate is not a
     // terminal failure of the delivered response.
     if (response.ok()) state->translationFailureReason.reset();
+    // An error normalizer may be the only source of final-response diagnostics.
+    // Retain those fields before replacing its response attachment, without
+    // replacing dispatch/accounting state or borrowing another provider's ID.
+    if (!response.ok()) {
+      const auto* returned = responseTelemetry.find(response);
+      if (returned && *returned && *returned != state) {
+        const auto& errorState = **returned;
+        if (!state->provider || state->provider == errorState.provider) {
+          if (!state->provider) state->provider = errorState.provider;
+          if (!state->providerRequestId) state->providerRequestId = errorState.providerRequestId;
+          if (!state->failureKind) state->failureKind = errorState.failureKind;
+          if (!state->errorCode) state->errorCode = errorState.errorCode;
+        }
+      }
+    }
     // Attempt-level terminal types can be abandoned during failover. Record a
     // precommit terminal time only after the handler has selected the final
     // response, and only when an upstream SSE event was actually observed.
