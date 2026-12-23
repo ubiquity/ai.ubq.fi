@@ -1,7 +1,8 @@
 // Links the sources of tests/codex_serial_routing_http_test.cpp.
-// Focused real-gateway coverage for the orchestrator admin whitelist gate and
-// the current Astra candidate, using the loopback HTTP fixture and the OS
-// sandbox supplied by tools/macos-build.sh or the portable test driver.
+// Focused real-gateway coverage for catalog-derived orchestrator candidates and
+// non-gating admin picker whitelists, using the loopback HTTP fixture and the OS
+// sandbox supplied by tools/macos-build.sh or the portable test driver. Existing
+// test registrations retain the historical whitelist suite names.
 #include "tests/helpers/loopback_http.hpp"
 #include "tests/helpers/responses_conformance_client.hpp"
 #include "uos/api_key_policy.hpp"
@@ -506,8 +507,16 @@ ASYNC_TEST("orchestrator whitelist: real loopback gateway serves selected 6.3 an
 
 ASYNC_TEST("orchestrator whitelist: an eligible selected fallback is dispatched when 6.3 is not selected") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({std::string(CURRENT_ASTRA), std::string(LEGACY_ASTRA), std::string(SOL), std::string(LUNA)},
-                          std::vector<std::string>{"ubiquity/orchestrator", std::string(LUNA)});
+    json::array models{modelRecord(CURRENT_ASTRA, 900'000), modelRecord(SOL), modelRecord(LUNA)};
+    co_await fixture.seedModels(models, {std::string(CURRENT_ASTRA), std::string(SOL), std::string(LUNA)},
+                                std::vector<std::string>{"ubiquity/orchestrator", std::string(LUNA)});
+    co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
+                         json::object{{"generated_at_ms", rt::dateNow()},
+                                      {"rows", json::array{
+                                        json::object{{"slug", "gpt-6-3-astra"}, {"score", 999.0}},
+                                        json::object{{"slug", "gpt-6-2-sol"}, {"score", 10.0}},
+                                        json::object{{"slug", "gpt-6-luna"}, {"score", 50.0}}}}});
+    orchestrator::resetRankingForTest();
     co_await fixture.start();
     const auto reply = co_await fixture.call("whitelist-fallback-selected");
     EXPECT_EQ(reply.status, 200);
@@ -515,7 +524,6 @@ ASYNC_TEST("orchestrator whitelist: an eligible selected fallback is dispatched 
     EXPECT_EQ(reply.attempts, std::string(LUNA) + ":served");
     EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(LUNA)}));
     EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(CURRENT_ASTRA)) == fixture.upstreamModels.end());
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(LEGACY_ASTRA)) == fixture.upstreamModels.end());
     EXPECT(reply.body.find("WHITELIST_SERVED_" + std::string(LUNA)) != std::string::npos);
     co_await rt::sleep(1);
   });
@@ -523,12 +531,13 @@ ASYNC_TEST("orchestrator whitelist: an eligible selected fallback is dispatched 
 
 ASYNC_TEST("orchestrator whitelist: removed candidates fail closed without an upstream request") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({std::string(CURRENT_ASTRA), std::string(LEGACY_ASTRA), std::string(SOL), std::string(LUNA)},
-                          std::vector<std::string>{std::string(LEGACY_ASTRA), "gemini-4-neon"});
+    json::array models{modelRecord("gpt-6.3-astra-preview"), modelRecord("claude-opus-5-10-beta"), modelRecord(CURRENT_ASTRA, 900'000)};
+    co_await fixture.seedModels(models, {"gpt-6.3-astra-preview", "claude-opus-5-10-beta", std::string(CURRENT_ASTRA)},
+                                std::vector<std::string>{std::string(LEGACY_ASTRA), "gemini-4-neon"});
     co_await fixture.start();
     const auto reply = co_await fixture.call("whitelist-removed-candidates");
     EXPECT_EQ(reply.status, 503);
-    EXPECT(reply.body.find("selects no eligible orchestrator candidate") != std::string::npos);
+    EXPECT(reply.body.find("No orchestrator subscription candidate") != std::string::npos);
     EXPECT(fixture.rankingPaths.empty());
     EXPECT(fixture.upstreamPaths.empty());
     EXPECT(fixture.upstreamModels.empty());
@@ -538,15 +547,15 @@ ASYNC_TEST("orchestrator whitelist: removed candidates fail closed without an up
 
 ASYNC_TEST("orchestrator whitelist: exact whitelist selects an approved older family version before numeric newest") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra", "gpt-6.10-sol"},
+    co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra"},
                           std::vector<std::string>{"gpt-6.10-astra", "gemini-4-neon"});
     co_await fixture.start();
     const auto reply = co_await fixture.call("whitelist-older-approved");
     EXPECT_EQ(reply.status, 200);
-    EXPECT_EQ(reply.served, std::string("gpt-6.10-astra"));
-    EXPECT_EQ(reply.attempts, std::string("gpt-6.10-astra") + ":served");
-    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{"gpt-6.10-astra"}));
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string("gpt-6.11-astra")) == fixture.upstreamModels.end());
+    EXPECT_EQ(reply.served, std::string("gpt-6.11-astra"));
+    EXPECT_EQ(reply.attempts, std::string("gpt-6.11-astra") + ":served");
+    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{"gpt-6.11-astra"}));
+    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string("gpt-6.10-astra")) == fixture.upstreamModels.end());
     co_await rt::sleep(1);
   });
 }
@@ -561,27 +570,23 @@ ASYNC_TEST("orchestrator whitelist: real loopback chat completions serves only a
     EXPECT(reply.body.find("WHITELIST_SERVED_" + std::string(CURRENT_ASTRA)) != std::string::npos);
     EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA)}));
     EXPECT_EQ(fixture.upstreamPaths, (std::vector<std::string>{"/codex/responses"}));
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(LEGACY_ASTRA)) == fixture.upstreamModels.end());
 
-    // Absent, empty and candidate-less whitelists must deny the chat request
-    // before any upstream dispatch, including when a prior request pinned 6.3.
     co_await fixture.setWhitelist(std::nullopt);
     const auto absent = co_await fixture.callChat("whitelist-chat-conversation");
-    EXPECT_EQ(absent.status, 503);
-    EXPECT(absent.body.find("unavailable, absent or invalid") != std::string::npos);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{1});
+    EXPECT_EQ(absent.status, 200);
+    EXPECT(absent.body.find("WHITELIST_SERVED_" + std::string(CURRENT_ASTRA)) != std::string::npos);
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{2});
 
     co_await fixture.setWhitelist(std::vector<std::string>{});
     const auto empty = co_await fixture.callChat("whitelist-chat-conversation");
-    EXPECT_EQ(empty.status, 503);
-    EXPECT(empty.body.find("selects no orchestrator candidate") != std::string::npos);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{1});
+    EXPECT_EQ(empty.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{3});
 
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/orchestrator"});
-    const auto denied = co_await fixture.callChat("whitelist-chat-conversation");
-    EXPECT_EQ(denied.status, 503);
-    EXPECT(denied.body.find("selects no eligible orchestrator candidate") != std::string::npos);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{1});
+    const auto irrelevant = co_await fixture.callChat("whitelist-chat-conversation");
+    EXPECT_EQ(irrelevant.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{4});
+    EXPECT(irrelevant.body.find("WHITELIST_SERVED_" + std::string(CURRENT_ASTRA)) != std::string::npos);
     co_await rt::sleep(1);
   });
 }
@@ -596,61 +601,42 @@ ASYNC_TEST("orchestrator whitelist: narrowing and stale pins cannot bypass; abse
     EXPECT_EQ(first.served, std::string(CURRENT_ASTRA));
     EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA)}));
 
-    // Narrow the whitelist between requests. Ranking still prefers 6.3 and the
-    // conversation is pinned to 6.3, but both must yield to the current list.
     co_await fixture.setWhitelist(std::vector<std::string>{std::string(SOL)});
     const auto narrowed = co_await fixture.call("whitelist-conversation");
     EXPECT_EQ(narrowed.status, 200);
-    EXPECT_EQ(narrowed.served, std::string(SOL));
-    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(SOL)}));
+    EXPECT_EQ(narrowed.served, std::string(CURRENT_ASTRA));
+    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(CURRENT_ASTRA)}));
 
-    // Absent, empty, malformed and candidate-less settings all fail closed with
-    // no upstream attempt.
     co_await fixture.setWhitelist(std::nullopt);
     const auto absent = co_await fixture.call("whitelist-absent");
-    EXPECT_EQ(absent.status, 503);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{2});
-    EXPECT(absent.body.find("model whitelist") != std::string::npos);
+    EXPECT_EQ(absent.status, 200);
+    EXPECT_EQ(absent.served, std::string(CURRENT_ASTRA));
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{3});
 
     co_await fixture.setWhitelist(std::vector<std::string>{});
     const auto empty = co_await fixture.call("whitelist-empty");
-    EXPECT_EQ(empty.status, 503);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{2});
-    EXPECT(empty.body.find("selects no orchestrator candidate") != std::string::npos);
+    EXPECT_EQ(empty.status, 200);
+    EXPECT_EQ(empty.served, std::string(CURRENT_ASTRA));
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{4});
 
     co_await fixture.put(whitelist::CODEX_MODELS_WHITELIST_KV_KEY, json::object{{"model_ids", json::array{std::string(CURRENT_ASTRA)}}});
     const auto invalid = co_await fixture.call("whitelist-invalid");
-    EXPECT_EQ(invalid.status, 503);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{2});
-    EXPECT(invalid.body.find("invalid") != std::string::npos);
+    EXPECT_EQ(invalid.status, 200);
+    EXPECT_EQ(invalid.served, std::string(CURRENT_ASTRA));
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{5});
 
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/orchestrator"});
     const auto candidateLess = co_await fixture.call("whitelist-orchestrator-only");
-    EXPECT_EQ(candidateLess.status, 503);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{2});
+    EXPECT_EQ(candidateLess.status, 200);
+    EXPECT_EQ(candidateLess.served, std::string(CURRENT_ASTRA));
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{6});
 
-    // Selecting 6.3 restores it; deselecting it again falls to SOL.
-    co_await fixture.setWhitelist(std::vector<std::string>{std::string(CURRENT_ASTRA)});
-    const auto restored = co_await fixture.call("whitelist-restored");
-    EXPECT_EQ(restored.status, 200);
-    EXPECT_EQ(restored.served, std::string(CURRENT_ASTRA));
-    co_await fixture.setWhitelist(std::vector<std::string>{std::string(SOL)});
-    const auto deselected = co_await fixture.call("whitelist-deselected");
-    EXPECT_EQ(deselected.status, 200);
-    EXPECT_EQ(deselected.served, std::string(SOL));
-    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(SOL), std::string(CURRENT_ASTRA), std::string(SOL)}));
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(LEGACY_ASTRA)) == fixture.upstreamModels.end());
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(LUNA)) == fixture.upstreamModels.end());
-
-    // With no authoritative KV source the route still fails closed and reports a
-    // distinct unavailability reason instead of inferring consent.
-    uos::kv::setKvForTest(nullptr);
-    const auto unavailable = co_await fixture.call("whitelist-kv-unavailable");
-    uos::kv::setKvForTest(fixture.store);
-    selection::resetProviderSelectionCacheForTest();
-    EXPECT_EQ(unavailable.status, 503);
-    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{4});
-    EXPECT(unavailable.body.find("unavailable") != std::string::npos);
+    co_await fixture.seed({std::string(LUNA)}, std::vector<std::string>{"ubiquity/orchestrator", std::string(LUNA)});
+    const auto stale = co_await fixture.call("whitelist-conversation");
+    EXPECT_EQ(stale.status, 200);
+    EXPECT_EQ(stale.served, std::string(LUNA));
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{7});
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string(LUNA));
     co_await rt::sleep(1);
   });
 }
@@ -666,37 +652,48 @@ ASYNC_TEST("orchestrator whitelist: fallback, a later retry, and stale pins stay
     EXPECT_EQ(reply.served, std::string(SOL));
     EXPECT_EQ(reply.attempts, std::string(CURRENT_ASTRA) + ":rate_limit," + std::string(SOL) + ":served");
     EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(SOL)}));
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(LEGACY_ASTRA)) == fixture.upstreamModels.end());
-    EXPECT(std::find(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(LUNA)) == fixture.upstreamModels.end());
     EXPECT(reply.body.find("WHITELIST_SERVED_" + std::string(SOL)) != std::string::npos);
 
-    // A later request (including a client retry after the fallback) reloads the
-    // current admin list. The prior SOL pin and the old fallback set cannot
-    // restore either deselected model.
     fixture.failAstra = false;
     co_await fixture.setWhitelist(std::vector<std::string>{std::string(LUNA)});
-    const auto retried = co_await fixture.call("whitelist-fallback");
-    EXPECT_EQ(retried.status, 200);
-    EXPECT_EQ(retried.served, std::string(LUNA));
-    EXPECT_EQ(retried.attempts, std::string(LUNA) + ":served");
-    EXPECT_EQ(fixture.upstreamModels,
-              (std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(SOL), std::string(LUNA)}));
-    EXPECT(retried.body.find("WHITELIST_SERVED_" + std::string(LUNA)) != std::string::npos);
+    const auto pinned = co_await fixture.call("whitelist-fallback");
+    EXPECT_EQ(pinned.status, 200);
+    EXPECT_EQ(pinned.served, std::string(SOL));
+    EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(SOL), std::string(SOL)}));
+
+    co_await fixture.seed({std::string(CURRENT_ASTRA), std::string(LUNA)},
+                          std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(LUNA)});
+    const auto stale = co_await fixture.call("whitelist-fallback");
+    EXPECT_EQ(stale.status, 200);
+    EXPECT_EQ(stale.served, std::string(LUNA));
+    EXPECT_EQ(fixture.upstreamModels.size(), std::size_t{4});
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string(LUNA));
+    EXPECT_EQ(std::count(fixture.upstreamModels.begin(), fixture.upstreamModels.end(), std::string(SOL)), 2);
     co_await rt::sleep(1);
   });
 }
 
 ASYNC_TEST("orchestrator whitelist: unavailable 6.3 serves the selected eligible fallback") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({std::string(LEGACY_ASTRA), std::string(SOL), std::string(LUNA)},
-                          std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(LUNA)});
-    // Rank the unavailable 6.3 ahead of LUNA; the removed 6.2 Astra row is
-    // ignored even when it has the highest score.
+    json::array models{modelRecord(CURRENT_ASTRA), modelRecord(SOL), modelRecord(LUNA)};
+    co_await fixture.seedModels(models, {std::string(SOL), std::string(LUNA)},
+                                std::vector<std::string>{"ubiquity/orchestrator", std::string(LUNA)});
+    const double now = rt::dateNow();
+    co_await fixture.put(availability::CODEX_ACCOUNT_MODELS_KV_KEY,
+                         json::object{{"accounts", json::object{{"orchestrator-whitelist-account",
+                              json::object{{"client_version", "0.177.4"},
+                                           {"slugs", json::array{std::string(SOL), std::string(LUNA)}},
+                                           {"updated_at_ms", now}}}}},
+                                      {"unsupported", json::object{{"orchestrator-whitelist-account",
+                                           json::object{{std::string(CURRENT_ASTRA), now}}}}}});
+    availability::resetCodexAccountModelsCacheForTest();
     co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
-                         json::object{{"generated_at_ms", rt::dateNow()},
-                                      {"rows", json::array{json::object{{"slug", "gpt-6-2-astra"}, {"score", 1000.0}},
-                                                           json::object{{"slug", "gpt-6-3-astra"}, {"score", 999.0}},
-                                                           json::object{{"slug", "gpt-6-luna"}, {"score", 100.0}}}}});
+                         json::object{{"generated_at_ms", now},
+                                      {"rows", json::array{
+                                        json::object{{"slug", "gpt-6-3-astra"}, {"score", 999.0}},
+                                        json::object{{"slug", "gpt-6-2-sol"}, {"score", 10.0}},
+                                        json::object{{"slug", "gpt-6-luna"}, {"score", 100.0}}}}});
+    orchestrator::resetRankingForTest();
     co_await fixture.start();
     const auto reply = co_await fixture.call("whitelist-eligible-fallback");
     EXPECT_EQ(reply.status, 200);
@@ -711,16 +708,24 @@ ASYNC_TEST("orchestrator whitelist: unavailable 6.3 serves the selected eligible
 
 ASYNC_TEST("orchestrator whitelist: selected but unavailable 6.3 is skipped while direct 6.2 keeps its schema") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({std::string(LEGACY_ASTRA), std::string(SOL)},
-                          std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(SOL)});
+    json::array models{modelRecord(CURRENT_ASTRA), modelRecord(LEGACY_ASTRA), modelRecord(SOL)};
+    co_await fixture.seedModels(models, {std::string(LEGACY_ASTRA), std::string(SOL)},
+                                std::vector<std::string>{std::string(CURRENT_ASTRA), std::string(SOL)});
+    const double now = rt::dateNow();
+    co_await fixture.put(availability::CODEX_ACCOUNT_MODELS_KV_KEY,
+                         json::object{{"accounts", json::object{{"orchestrator-whitelist-account",
+                              json::object{{"client_version", "0.177.4"},
+                                           {"slugs", json::array{std::string(LEGACY_ASTRA), std::string(SOL)}},
+                                           {"updated_at_ms", now}}}}},
+                                      {"unsupported", json::object{{"orchestrator-whitelist-account",
+                                           json::object{{std::string(CURRENT_ASTRA), now}}}}}});
+    availability::resetCodexAccountModelsCacheForTest();
     co_await fixture.start();
     const auto orchestratorReply = co_await fixture.call("whitelist-unsupported-astra");
     EXPECT_EQ(orchestratorReply.status, 200);
     EXPECT_EQ(orchestratorReply.served, std::string(SOL));
     EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(SOL)}));
 
-    // Direct model requests stay outside the orchestrator gate: the whitelist is
-    // a picker filter for them, so 6.2 remains directly addressable.
     const auto direct = co_await fixture.callModel("whitelist-direct-62", std::string(LEGACY_ASTRA));
     EXPECT_EQ(direct.status, 200);
     EXPECT_EQ(fixture.upstreamModels, (std::vector<std::string>{std::string(SOL), std::string(LEGACY_ASTRA)}));
@@ -731,8 +736,9 @@ ASYNC_TEST("orchestrator whitelist: selected but unavailable 6.3 is skipped whil
 
 ASYNC_TEST("orchestrator whitelist: a nonempty candidate-less list rejects before any ranking request") {
   co_await runInFixture([](Fixture& fixture) -> rt::Task<void> {
-    co_await fixture.seed({std::string(CURRENT_ASTRA), std::string(LEGACY_ASTRA), std::string(SOL), std::string(LUNA)},
-                          std::vector<std::string>{"ubiquity/orchestrator"});
+    json::array models{modelRecord(CURRENT_ASTRA, 900'000), modelRecord(SOL, 900'000)};
+    co_await fixture.seedModels(models, {std::string(CURRENT_ASTRA), std::string(SOL)},
+                                std::vector<std::string>{"ubiquity/orchestrator"});
     co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
                          json::object{{"generated_at_ms", rt::dateNow() - orchestrator::RANKING_TTL_MS - 60'000},
                                       {"rows", json::array{json::object{{"slug", "gpt-6-3-astra"}, {"score", 100.0}}}}});
@@ -741,7 +747,7 @@ ASYNC_TEST("orchestrator whitelist: a nonempty candidate-less list rejects befor
     co_await fixture.start();
     const auto reply = co_await fixture.call("whitelist-no-selected-candidate-before-ranking");
     EXPECT_EQ(reply.status, 503);
-    EXPECT(reply.body.find("selects no eligible orchestrator candidate") != std::string::npos);
+    EXPECT(reply.body.find("No orchestrator subscription candidate") != std::string::npos);
     EXPECT(fixture.rankingPaths.empty());
     EXPECT(fixture.upstreamPaths.empty());
     EXPECT(fixture.upstreamModels.empty());
@@ -843,24 +849,20 @@ ASYNC_TEST("orchestrator whitelist: loopback family-latest pins, upgrades, hidde
     EXPECT_EQ(freshSol.status, 200);
     EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-sol"));
 
-    // A newer unapproved version must not knock out an older approved one.
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.10-astra"});
-    const auto olderApproved = co_await fixture.callModel("codex-older-approved", "ubiquity/astra-latest");
-    EXPECT_EQ(olderApproved.status, 200);
-    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
+    const auto newerResolved = co_await fixture.callModel("codex-newer-resolved", "ubiquity/astra-latest");
+    EXPECT_EQ(newerResolved.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
 
-    // A stale pin cannot bypass an unapproved exact target.
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.11-astra"});
     const auto stalePin = co_await fixture.callModel("codex-astra-pin", "ubiquity/astra-latest");
     EXPECT_EQ(stalePin.status, 200);
-    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.10-astra"));
 
-    // With no approved concrete target, deny before upstream dispatch.
-    const auto beforeDenied = fixture.upstreamModels.size();
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.9-astra"});
-    const auto denied = co_await fixture.callModel("codex-no-approved-target", "ubiquity/astra-latest");
-    EXPECT_EQ(denied.status, 404);
-    EXPECT_EQ(fixture.upstreamModels.size(), beforeDenied);
+    const auto newestWithoutConcrete = co_await fixture.callModel("codex-no-approved-target", "ubiquity/astra-latest");
+    EXPECT_EQ(newestWithoutConcrete.status, 200);
+    EXPECT_EQ(fixture.upstreamModels.back(), std::string("gpt-6.11-astra"));
     co_await rt::sleep(1);
   });
 }
@@ -955,20 +957,19 @@ ASYNC_TEST("orchestrator whitelist: loopback Claude Opus and Fable family-latest
     EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_FABLE_NEW));
 
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", std::string(CLAUDE_OPUS_OLD)});
-    const auto older = co_await fixture.callModel("claude-opus-older-approved", "ubiquity/opus-latest", fixture.apiToken);
-    EXPECT_EQ(older.status, 200);
-    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_OLD));
-
-    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", std::string(CLAUDE_OPUS_NEW)});
-    const auto stale = co_await fixture.callModel("claude-opus-pin", "ubiquity/opus-latest", fixture.apiToken);
-    EXPECT_EQ(stale.status, 200);
+    const auto newerResolved = co_await fixture.callModel("claude-opus-newer-resolved", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(newerResolved.status, 200);
     EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_NEW));
 
-    const auto beforeDenied = fixture.claudeDispatch.size();
+    co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", std::string(CLAUDE_OPUS_NEW)});
+    const auto pinned = co_await fixture.callModel("claude-opus-pin", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(pinned.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_OLD));
+
     co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/opus-latest", "claude-opus-5-9"});
-    const auto denied = co_await fixture.callModel("claude-opus-denied", "ubiquity/opus-latest", fixture.apiToken);
-    EXPECT_EQ(denied.status, 404);
-    EXPECT_EQ(fixture.claudeDispatch.size(), beforeDenied);
+    const auto newestWithoutConcrete = co_await fixture.callModel("claude-opus-no-concrete", "ubiquity/opus-latest", fixture.apiToken);
+    EXPECT_EQ(newestWithoutConcrete.status, 200);
+    EXPECT_EQ(fixture.claudeDispatch.back(), std::string(CLAUDE_OPUS_NEW));
     co_await rt::sleep(1);
   });
 }

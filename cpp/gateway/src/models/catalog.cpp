@@ -212,8 +212,8 @@ namespace {
     for (const auto& definition : family_latest::ALIASES) {
       if (!sel::isProviderEnabled(definition.provider, selection)) continue;
       const auto& ids = definition.provider == "codex" ? codexIds : claudeIds;
-      const auto target = family_latest::latestStableApproved(definition.family, ids, whitelist);
-      if (!target || !family_latest::isAliasCatalogVisible(whitelist, definition.id, *target) || contains(definition.id)) continue;
+      const auto target = family_latest::latestStable(definition.family, ids);
+      if (!target || !family_latest::isAliasCatalogVisible(whitelist, definition.id) || contains(definition.id)) continue;
       const auto exact = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
         return row.is_object() && rt::getString(row, "id") == std::optional<std::string_view>(*target);
       });
@@ -232,8 +232,8 @@ namespace {
     for (const auto& definition : family_latest::ALIASES) {
       if (!sel::isProviderEnabled(definition.provider, selection)) continue;
       const auto& ids = definition.provider == "codex" ? visibleCodexIds : claudeIds;
-      const auto target = family_latest::latestStableApproved(definition.family, ids, whitelist);
-      if (!target || !family_latest::isAliasCatalogVisible(whitelist, definition.id, *target)) continue;
+      const auto target = family_latest::latestStable(definition.family, ids);
+      if (!target || !family_latest::isAliasCatalogVisible(whitelist, definition.id)) continue;
       if (std::any_of(rows.begin(), rows.end(), [&](const auto& row) { return row.id == definition.id; })) continue;
       const auto exact = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
         return row.id == *target && std::any_of(row.providers.begin(), row.providers.end(), [&](const auto& value) { return value.id == definition.provider; });
@@ -358,6 +358,7 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
     metadata::ModelMetadataHint hint; hint.context_window_tokens = rt::orUndefined(model.context_window_tokens); hint.max_context_window_tokens = rt::orUndefined(model.context_window_tokens); metadata::ModelMetadataSources sources; sources.provider = hint;
     addPublicModelCatalogEntry(models, model.id, {"claude_code", "anthropic", {"/v1/responses", "/v1/chat/completions"}}, model.created, sources);
   }
+  if (synthetic::orchestrator::catalogConfigured()) co_await synthetic::orchestrator::restoreCatalogContract();
   const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models); const auto openrouter = addOpenRouterCatalogEntries(models);
   const auto& discovered = std::get<4>(all);
   if (discovered) {
@@ -429,6 +430,7 @@ rt::Task<rt::Response> handleModelCapabilities() {
   for (const auto& row : claudeCapabilities(claude ? claude->models : empty)) if (!seen.contains(std::string(rt::getString(row, "id").value_or("")))) data.push_back(row);
   for (const auto& row : discoveryRows(std::get<0>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "metered"));
   for (const auto& row : discoveryRows(std::get<1>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "surplus"));
+  if (synthetic::orchestrator::catalogConfigured()) co_await synthetic::orchestrator::restoreCatalogContract();
   data = norm::withConfiguredGeminiCapabilities(data, sel::isProviderEnabled("gemini", selection));
   data = norm::withConfiguredDeepSeekCapabilities(data, sel::isProviderEnabled("deepseek", selection)); data = norm::withConfiguredLithosCapabilities(data, sel::isProviderEnabled("lithos", selection)); data = norm::withConfiguredDeepSeekWaterfallCapabilities(data, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection)); data = norm::withConfiguredOrchestratorCapabilities(data, synthetic::orchestrator::catalogEnabled(selection));
   removeVeniceRows(data);

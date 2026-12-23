@@ -65,6 +65,17 @@ namespace {
     return std::get<rt::Request>(input).url();
   }
 
+  struct ScopedDateNow {
+    std::function<double()> previous;
+    double now_ms;
+    explicit ScopedDateNow(double value)
+        : previous(rt::globalDateNow()), now_ms(value) {
+      rt::globalDateNow() = [this] { return now_ms; };
+    }
+    ~ScopedDateNow() { rt::globalDateNow() = std::move(previous); }
+    void advance(double delta_ms) { now_ms += delta_ms; }
+  };
+
   rt::Response rateLimited() {
     return rt::Response(R"({"error":{"message":"rate limited","type":"rate_limit_exceeded"}})",
                         {.status = 429, .headers = rt::Headers{{"content-type", "application/json"}, {"retry-after", "60"}}});
@@ -190,14 +201,17 @@ namespace {
       co_await put(selection::PROVIDER_SELECTION_KV_KEY,
                    json::object{{"provider_ids", std::move(provider_ids)}, {"updated_at_ms", now}});
       co_await put(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY,
-                   json::object{{"accounts", json::array{json::object{{"access_token", "access-orchestrator"},
+                   json::object{{"accounts", json::array{json::object{{"access_token", "eyJhbGciOiJub25lIiwidHlwIjoiSldUIn0.eyJleHAiOjQxMDI0NDQ4MDB9.sig"},
                                                                    {"refresh_token", "refresh-orchestrator"},
                                                                    {"account_id", "orchestrator-account"},
                                                                    {"updated_at_ms", now}}}},
                                 {"updated_at_ms", now}});
       json::array models;
-      for (const auto& slug : catalog_models) {
-        models.push_back(json::object{{"slug", slug}, {"display_name", slug}, {"context_window", 1'000'000},
+      for (std::size_t index = 0; index < catalog_models.size(); ++index) {
+        const auto& slug = catalog_models[index];
+        models.push_back(json::object{{"slug", slug}, {"display_name", slug},
+                                      {"created", 1'735'689'600.0 - static_cast<double>(index)},
+                                      {"context_window", 1'000'000},
                                       {"max_context_window", 1'000'000}, {"auto_compact_token_limit", 900'000},
                                       {"default_reasoning_level", "medium"},
                                       {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max"}}});
@@ -261,9 +275,6 @@ namespace {
                                   {"active_transition_reason", "manual_activation"},
                                   {"updated_at_ms", now}});
       }
-      std::vector<std::string> all_candidates;
-      for (const auto& candidate : orchestrator::CANDIDATES) all_candidates.emplace_back(std::string(candidate.id));
-      co_await setWhitelist(std::move(all_candidates));
       if (cooling) {
         const double until = now + 60'000;
         co_await put(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"},
@@ -695,22 +706,10 @@ ASYNC_TEST("orchestrator handler: a model absent from the full catalog is skippe
   ASSERT(forwarded_input);
   EXPECT(std::none_of(forwarded_input->begin(), forwarded_input->end(),
                       [](const json::value& item) { return rt::getString(item, "type") == std::optional<std::string_view>("reasoning"); }));
-  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
-  const auto entry = co_await std::move(reading);
-  ASSERT(!entry.value.isNull());
-  const auto payload = entry.value.toJson();
-  const auto* rows = rt::getArray(payload, "rows");
-  ASSERT(rows);
-  bool saw_astra = false;
-  for (const auto& row : *rows) {
-    if (rt::getString(row, "model") != std::optional<std::string_view>(ASTRA)) continue;
-    saw_astra = true;
-    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("model_not_found"));
-    const auto until = rt::getNumber(row, "until_ms");
-    ASSERT(until.has_value());
-    EXPECT(*until > rt::dateNow() + 23 * 60 * 60'000.0);
-  }
-  EXPECT(saw_astra);
+  const auto cooldowns = co_await orchestrator::loadCooldowns();
+  EXPECT(std::none_of(cooldowns.begin(), cooldowns.end(), [](const auto& row) {
+    return row.model == ASTRA;
+  }));
   co_await rt::sleep(1);
 }
 
@@ -758,6 +757,7 @@ ASYNC_TEST("orchestrator handler: a post-commit stream failure is not retried") 
 }
 
 TEST("orchestrator catalog: tool and reasoning contract stays conservative") {
+  orchestrator::resetRankingForTest();
   const auto row = uos::catalog::models::buildOrchestratorCodexRecord();
   EXPECT_EQ(rt::getNumber(row, "context_window"), std::optional<double>(1'000'000));
   EXPECT_EQ(rt::getNumber(row, "max_context_window"), std::optional<double>(1'000'000));
@@ -785,7 +785,7 @@ ASYNC_TEST("orchestrator handler: a dispatch 404 never becomes a model_not_found
     return rt::Response(R"({"error":{"message":"missing","code":"model_not_found","param":"model"}})",
                         {.status = 404, .headers = rt::Headers{{"content-type", "application/json"}}});
   });
-  upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
+  upstream.claude_models = {"claude-fable-5-2"};
   const rt::GlobalFetchOverride fetch(upstream.fetch);
 
   std::vector<std::string> dispatched;
@@ -862,19 +862,13 @@ ASYNC_TEST("orchestrator handler: a cold or failed Claude catalog does not erase
     auto context = paid_context("orchestrator-cold-catalog");
     const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
     EXPECT_EQ(response.status(), 200);
-    EXPECT_EQ(dispatched.front(), std::string("claude-fable-5-2"));
+    EXPECT_EQ(dispatched, (std::vector<std::string>{std::string(ASTRA)}));
     EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
-              std::optional<std::string>(std::string("claude-fable-5-2:upstream,") + std::string(ASTRA) + ":served"));
-
-    auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
-    const auto entry = co_await std::move(reading);
-    if (!entry.value.isNull()) {
-      const auto payload = entry.value.toJson();
-      if (const auto* rows = rt::getArray(payload, "rows"))
-        for (const auto& row : *rows)
-          if (rt::getString(row, "model") == std::optional<std::string_view>("claude-fable-5-2"))
-            EXPECT(rt::getString(row, "failure_class") != std::optional<std::string_view>("model_not_found"));
-    }
+              std::optional<std::string>(std::string(ASTRA) + ":served"));
+    const auto cooldowns = co_await orchestrator::loadCooldowns();
+    EXPECT(std::none_of(cooldowns.begin(), cooldowns.end(), [](const auto& row) {
+      return row.model == "claude-fable-5-2" && row.failure_class == "model_not_found";
+    }));
   }
 }
 
@@ -904,25 +898,16 @@ ASYNC_TEST("orchestrator handler: a definitive catalog miss records model_not_fo
   auto context = paid_context("orchestrator-definitive-miss");
   const auto response = co_await orchestrator::handleOrchestratorResponses(provider_request, body, &context, options);
   EXPECT_EQ(response.status(), 200);
-  EXPECT(!dispatched.empty());
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-attempts"),
+            std::optional<std::string>(std::string("claude-opus-5-5:upstream,") + std::string(ASTRA) + ":served"));
+  EXPECT_EQ(dispatched, (std::vector<std::string>{"claude-opus-5-5", std::string(ASTRA)}));
   EXPECT(std::find(dispatched.begin(), dispatched.end(), std::string("claude-fable-5-2")) == dispatched.end());
 
-  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
-  const auto entry = co_await std::move(reading);
-  ASSERT(!entry.value.isNull());
-  const auto payload = entry.value.toJson();
-  const auto* rows = rt::getArray(payload, "rows");
-  ASSERT(rows);
-  bool saw_fable = false;
-  for (const auto& row : *rows) {
-    if (rt::getString(row, "model") != std::optional<std::string_view>("claude-fable-5-2")) continue;
-    saw_fable = true;
-    EXPECT_EQ(rt::getString(row, "failure_class"), std::optional<std::string_view>("model_not_found"));
-    const auto until = rt::getNumber(row, "until_ms");
-    ASSERT(until.has_value());
-    EXPECT(*until > rt::dateNow() + 23 * 60 * 60'000.0);
-  }
-  EXPECT(saw_fable);
+  const auto cooldowns = co_await orchestrator::loadCooldowns();
+  EXPECT(std::none_of(cooldowns.begin(), cooldowns.end(), [](const auto& row) { return row.model == "claude-fable-5-2"; }));
+  const auto opus = std::find_if(cooldowns.begin(), cooldowns.end(), [](const auto& row) { return row.model == "claude-opus-5-5"; });
+  ASSERT(opus != cooldowns.end());
+  EXPECT_EQ(opus->failure_class, std::string("upstream"));
 }
 
 ASYNC_TEST("orchestrator handler: a durable Claude 429 retains the account proof without globally blocking Fable") {
@@ -933,7 +918,7 @@ ASYNC_TEST("orchestrator handler: a durable Claude 429 retains the account proof
     return rt::Response(R"({"error":{"message":"missing","code":"model_not_found"}})",
                         {.status = 404, .headers = rt::Headers{{"content-type", "application/json"}}});
   });
-  upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
+  upstream.claude_models = {"claude-fable-5-2"};
   upstream.claude_handler = [](const json::object&) {
     const auto reset = std::to_string(static_cast<long long>(rt::dateNow() / 1000.0) + 6 * 3600);
     rt::Headers headers{{"content-type", "application/json"},
@@ -975,7 +960,7 @@ ASYNC_TEST("orchestrator handler: a Claude principal denial cannot suppress the 
   const json::object legacy{{"model", "claude-fable-5-2"}, {"failure_class", "rate_limit"}, {"until_ms", rt::dateNow() + 86'400'000.0}};
   co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"}, json::object{{"rows", json::array{legacy}}});
   FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
-  upstream.claude_models = {"claude-fable-5-2", "claude-opus-5-5"};
+  upstream.claude_models = {"claude-fable-5-2"};
   int claudeCalls = 0;
   upstream.claude_handler = [&](const json::object& body) {
     ++claudeCalls;
@@ -1035,7 +1020,7 @@ ASYNC_TEST("orchestrator handler: Gemini and removed Astra never enter a plan, p
     const auto& decision = *telemetry->orchestratorDecision;
     EXPECT_EQ(decision.pinState, std::string("not_in_plan"));
     EXPECT_EQ(decision.pinModel, std::optional<std::string>("gemini-4-neon"));
-    ASSERT_EQ(decision.candidates.size(), std::size_t{5});
+    ASSERT_EQ(decision.candidates.size(), std::size_t{2});
     EXPECT(std::none_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
       return entry.model == "gemini-4-neon" || entry.model == "gpt-6.2-astra";
     }));
@@ -1060,14 +1045,14 @@ ASYNC_TEST("orchestrator handler: a whitelist naming only removed candidates fai
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA)}, false, false, true);
   co_await fixture.setWhitelist(std::vector<std::string>{"gemini-4-neon", "gpt-6.2-astra"});
-  co_await seedOrchestratorRanking(fixture, {{"gemini-4-neon", 99}, {"gpt-6-2-astra", 98}},
-                                   rt::dateNow() - orchestrator::RANKING_TTL_MS - 60'000);
+  co_await seedOrchestratorRanking(fixture, {{"gpt-6-3-astra", 99}}, rt::dateNow());
   rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
   orchestrator::resetRankingForTest();
   uos::provider::gemini::setGeminiSubscriptionAvailabilityForTest(false);
   int aa_calls = 0;
-  FakeUpstream upstream([](const std::string&, const json::object&) {
-    return rt::Response("must not dispatch", {.status = 500});
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == ASTRA) return servedSse(model);
+    return rt::Response("unexpected model", {.status = 400});
   });
   upstream.aa_handler = [&aa_calls](const std::string&) {
     ++aa_calls;
@@ -1075,19 +1060,24 @@ ASYNC_TEST("orchestrator handler: a whitelist naming only removed candidates fai
   };
   const rt::GlobalFetchOverride fetch(upstream.fetch);
 
+  // The orchestrator no longer treats the admin picker whitelist as an
+  // execution allowlist. Gemini and the absent legacy Astra still never enter
+  // the catalog-derived plan, while the fresh cached ranking avoids an AA call.
   auto context = paid_context("orchestrator-removed-candidates-only");
   auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-removed-candidates-only", "medium"), &context);
-  EXPECT_EQ(response.status(), 503);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
   EXPECT_EQ(aa_calls, 0);
-  EXPECT(upstream.models.empty());
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA)}));
   EXPECT(upstream.paid.empty());
   EXPECT(!uos::provider::gemini::geminiSubscriptionConfigured());
   const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
   ASSERT(telemetry && telemetry->orchestratorDecision);
   const auto& decision = *telemetry->orchestratorDecision;
-  EXPECT_EQ(decision.rankingScored, std::size_t{0});
-  EXPECT_EQ(decision.pinState, std::string("not_evaluated"));
-  ASSERT_EQ(decision.candidates.size(), std::size_t{5});
+  EXPECT_EQ(decision.rankingScored, std::size_t{1});
+  EXPECT_EQ(decision.pinState, std::string("none"));
+  ASSERT_EQ(decision.candidates.size(), std::size_t{1});
+  EXPECT_EQ(decision.candidates.front().model, std::string(ASTRA));
   EXPECT(std::none_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
     return entry.model == "gemini-4-neon" || entry.model == "gpt-6.2-astra";
   }));
@@ -1328,7 +1318,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry reports the actual ranking 
     ASSERT(telemetry && telemetry->orchestratorDecision);
     EXPECT_EQ(telemetry->orchestratorDecision->rankingSource, std::string("builtin"));
     EXPECT_EQ(telemetry->orchestratorDecision->rankingScored, std::size_t{0});
-    ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{5});
+    ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{2});
     EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().model, std::string(ASTRA));
     EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().outcome, std::string("served"));
   }
@@ -1345,7 +1335,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry reports the actual ranking 
     ASSERT(telemetry && telemetry->orchestratorDecision);
     EXPECT_EQ(telemetry->orchestratorDecision->rankingSource, std::string("kv"));
     EXPECT_EQ(telemetry->orchestratorDecision->rankingScored, std::size_t{2});
-    ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{5});
+    ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{2});
     EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().model, std::string(SOL));
   }
   co_await kv_response.text();
@@ -1374,8 +1364,8 @@ ASYNC_TEST("orchestrator handler: decision telemetry reports the actual ranking 
   const auto aa_telemetry = uos::openai_telemetry::getResponseTelemetry(aa_response);
   ASSERT(aa_telemetry && aa_telemetry->orchestratorDecision);
   EXPECT_EQ(aa_telemetry->orchestratorDecision->rankingSource, std::string("artificial_analysis"));
-  EXPECT_EQ(aa_telemetry->orchestratorDecision->rankingScored, std::size_t{5});
-  ASSERT_EQ(aa_telemetry->orchestratorDecision->candidates.size(), std::size_t{5});
+  EXPECT_EQ(aa_telemetry->orchestratorDecision->rankingScored, std::size_t{2});
+  ASSERT_EQ(aa_telemetry->orchestratorDecision->candidates.size(), std::size_t{2});
   EXPECT_EQ(aa_telemetry->orchestratorDecision->candidates.front().model, std::string(ASTRA));
   EXPECT_EQ(aa_telemetry->orchestratorDecision->servedModel, std::optional<std::string>(std::string(ASTRA)));
   co_await aa_response.text();
@@ -1416,7 +1406,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry ignores unprovided ranking 
   ASSERT(telemetry && telemetry->orchestratorDecision);
   EXPECT_EQ(telemetry->orchestratorDecision->rankingSource, std::string("artificial_analysis"));
   EXPECT_EQ(telemetry->orchestratorDecision->rankingScored, std::size_t{1});
-  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{5});
+  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{2});
   EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().model, std::string(SOL));
   EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().outcome, std::string("served"));
   EXPECT_EQ(telemetry->orchestratorDecision->servedModel, std::optional<std::string>(std::string(SOL)));
@@ -1455,7 +1445,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry stays builtin when AA suppl
   ASSERT(telemetry && telemetry->orchestratorDecision);
   EXPECT_EQ(telemetry->orchestratorDecision->rankingSource, std::string("builtin"));
   EXPECT_EQ(telemetry->orchestratorDecision->rankingScored, std::size_t{0});
-  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{5});
+  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{2});
   EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().model, std::string(ASTRA));
   EXPECT_EQ(aa_calls, 1);
   co_await response.text();
@@ -1487,7 +1477,7 @@ ASYNC_TEST("orchestrator handler: stored ranking counts valid zero and ignores i
   ASSERT(telemetry && telemetry->orchestratorDecision);
   EXPECT_EQ(telemetry->orchestratorDecision->rankingSource, std::string("kv"));
   EXPECT_EQ(telemetry->orchestratorDecision->rankingScored, std::size_t{1});
-  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{5});
+  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{2});
   EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().model, std::string(SOL));
   EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().outcome, std::string("served"));
   co_await response.text();
@@ -1590,7 +1580,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry exposes pin influence witho
     EXPECT_EQ(decision.pinState, std::string("applied"));
     EXPECT_EQ(decision.pinModel, std::optional<std::string>(std::string(SOL)));
     EXPECT_EQ(decision.pinPreviousIndex, std::optional<double>(1));
-    ASSERT_EQ(decision.candidates.size(), std::size_t{5});
+    ASSERT_EQ(decision.candidates.size(), std::size_t{2});
     EXPECT_EQ(decision.candidates[0].model, std::string(SOL));
     EXPECT_EQ(decision.candidates[0].outcome, std::string("served"));
     EXPECT_EQ(decision.candidates[1].model, std::string(ASTRA));
@@ -1615,14 +1605,11 @@ ASYNC_TEST("orchestrator handler: decision telemetry exposes pin influence witho
   EXPECT_EQ(third_decision.pinState, std::string("not_in_plan"));
   EXPECT_EQ(third_decision.pinModel, std::optional<std::string>(std::string(SOL)));
   EXPECT(!third_decision.pinPreviousIndex);
-  ASSERT_EQ(third_decision.candidates.size(), std::size_t{5});
+  ASSERT_EQ(third_decision.candidates.size(), std::size_t{1});
   EXPECT_EQ(third_decision.candidates[0].model, std::string(ASTRA));
   EXPECT_EQ(third_decision.candidates[0].outcome, std::string("served"));
-  const auto pinned_skipped = std::find_if(third_decision.candidates.begin(), third_decision.candidates.end(),
-                                           [](const auto& entry) { return entry.model == "gpt-6.2-sol"; });
-  ASSERT(pinned_skipped != third_decision.candidates.end());
-  EXPECT_EQ(pinned_skipped->outcome, std::string("skipped"));
-  EXPECT_EQ(pinned_skipped->reason, std::string("codex_catalog_missing"));
+  EXPECT(std::none_of(third_decision.candidates.begin(), third_decision.candidates.end(),
+                      [](const auto& entry) { return entry.model == "gpt-6.2-sol"; }));
   co_await third.text();
 }
 
@@ -1657,11 +1644,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry explains cooling-down and p
     ASSERT(sol);
     EXPECT_EQ(sol->outcome, std::string("skipped"));
     EXPECT_EQ(sol->reason, std::string("cooldown"));
-    const auto* luna = find("gpt-6-luna");
-    ASSERT(luna);
-    EXPECT_EQ(luna->outcome, std::string("skipped"));
-    EXPECT_EQ(luna->reason, std::string("codex_catalog_missing"));
-    EXPECT_EQ(decision.candidates.size(), std::size_t{5});
+    EXPECT_EQ(decision.candidates.size(), std::size_t{2});
     co_await response.text();
   }
   {
@@ -1682,10 +1665,7 @@ ASYNC_TEST("orchestrator handler: decision telemetry explains cooling-down and p
     const auto& decision = *telemetry->orchestratorDecision;
     EXPECT_EQ(decision.pinState, std::string("not_evaluated"));
     EXPECT(!decision.servedModel);
-    EXPECT_EQ(decision.candidates.size(), std::size_t{5});
-    EXPECT(std::all_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
-      return entry.outcome == "skipped" && entry.reason == "provider_disabled";
-    }));
+    EXPECT(decision.candidates.empty());
     EXPECT(upstream.models.empty());
     co_await response.text();
   }
@@ -1699,38 +1679,35 @@ ASYNC_TEST("orchestrator handler: whitelist exclusions and fail-closed denials r
     return rt::Response("unexpected model", {.status = 400});
   });
   const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const auto verify = [&](rt::Response& response, std::size_t expected_upstream) {
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-requested"), std::optional<std::string>(std::string(orchestrator::MODEL_ID)));
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
+    EXPECT_EQ(upstream.models.size(), expected_upstream);
+    EXPECT_EQ(upstream.models.back(), std::string(ASTRA));
+    for (const auto& [name, value] : response.headers().entries()) {
+      EXPECT(value.find("orchestrator-whitelist-") == std::string_view::npos);
+      if (rt::startsWith(name, "x-uos-orchestrator-")) {
+        EXPECT(name == "x-uos-orchestrator-requested" || name == "x-uos-orchestrator-attempts" || name == "x-uos-orchestrator-served");
+      }
+    }
+    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+    if (!telemetry || !telemetry->orchestratorDecision) return;
+    const auto& decision = *telemetry->orchestratorDecision;
+    EXPECT_EQ(decision.candidates.size(), std::size_t{2});
+    EXPECT_EQ(decision.candidates.front().model, std::string(ASTRA));
+    EXPECT_EQ(decision.candidates.front().outcome, std::string("served"));
+    EXPECT_EQ(decision.servedModel, std::optional<std::string>(std::string(ASTRA)));
+    EXPECT(std::none_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
+      return entry.reason.find("whitelist") != std::string::npos;
+    }));
+  };
 
   co_await fixture.setWhitelist(std::vector<std::string>{std::string(SOL)});
   {
     auto context = paid_context("orchestrator-whitelist-excluded");
     auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-whitelist-excluded", "medium"), &context);
-    EXPECT_EQ(response.status(), 200);
-    EXPECT_EQ(response.headers().get("x-uos-orchestrator-requested"), std::optional<std::string>(std::string(orchestrator::MODEL_ID)));
-    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
-    EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(SOL)}));
-    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
-    ASSERT(telemetry && telemetry->orchestratorDecision);
-    const auto& decision = *telemetry->orchestratorDecision;
-    ASSERT_EQ(decision.candidates.size(), std::size_t{5});
-    const auto find = [&decision](std::string_view model) -> const uos::openai_telemetry::OrchestratorCandidateTelemetry* {
-      for (const auto& entry : decision.candidates) if (entry.model == model) return &entry;
-      return nullptr;
-    };
-    const auto* astra = find(ASTRA);
-    ASSERT(astra);
-    EXPECT_EQ(astra->outcome, std::string("skipped"));
-    EXPECT_EQ(astra->reason, std::string("whitelist_excluded"));
-    const auto* sol = find(SOL);
-    ASSERT(sol);
-    EXPECT_EQ(sol->outcome, std::string("served"));
-    EXPECT(sol->reason.empty());
-    EXPECT_EQ(decision.servedModel, std::optional<std::string>(std::string(SOL)));
-    for (const auto& [name, value] : response.headers().entries()) {
-      EXPECT(value.find("orchestrator-whitelist-excluded") == std::string_view::npos);
-      if (rt::startsWith(name, "x-uos-orchestrator-")) {
-        EXPECT(name == "x-uos-orchestrator-requested" || name == "x-uos-orchestrator-attempts" || name == "x-uos-orchestrator-served");
-      }
-    }
+    verify(response, 1);
     co_await response.text();
   }
 
@@ -1738,19 +1715,7 @@ ASYNC_TEST("orchestrator handler: whitelist exclusions and fail-closed denials r
   {
     auto context = paid_context("orchestrator-whitelist-absent");
     auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-whitelist-absent", "medium"), &context);
-    EXPECT_EQ(response.status(), 503);
-    EXPECT_EQ(upstream.models.size(), std::size_t{1});
-    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
-    ASSERT(telemetry && telemetry->orchestratorDecision);
-    const auto& decision = *telemetry->orchestratorDecision;
-    EXPECT_EQ(decision.rankingSource, std::string("builtin"));
-    EXPECT_EQ(decision.rankingScored, std::size_t{0});
-    EXPECT_EQ(decision.pinState, std::string("not_evaluated"));
-    EXPECT(!decision.servedModel);
-    ASSERT_EQ(decision.candidates.size(), std::size_t{5});
-    EXPECT(std::all_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
-      return entry.outcome == "skipped" && entry.reason == "whitelist_unavailable";
-    }));
+    verify(response, 2);
     co_await response.text();
   }
 
@@ -1758,16 +1723,7 @@ ASYNC_TEST("orchestrator handler: whitelist exclusions and fail-closed denials r
   {
     auto context = paid_context("orchestrator-whitelist-empty");
     auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-whitelist-empty", "medium"), &context);
-    EXPECT_EQ(response.status(), 503);
-    EXPECT_EQ(upstream.models.size(), std::size_t{1});
-    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
-    ASSERT(telemetry && telemetry->orchestratorDecision);
-    const auto& decision = *telemetry->orchestratorDecision;
-    EXPECT_EQ(decision.pinState, std::string("not_evaluated"));
-    ASSERT_EQ(decision.candidates.size(), std::size_t{5});
-    EXPECT(std::all_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
-      return entry.outcome == "skipped" && entry.reason == "whitelist_empty";
-    }));
+    verify(response, 3);
     co_await response.text();
   }
 
@@ -1776,14 +1732,7 @@ ASYNC_TEST("orchestrator handler: whitelist exclusions and fail-closed denials r
   {
     auto context = paid_context("orchestrator-whitelist-invalid");
     auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-whitelist-invalid", "medium"), &context);
-    EXPECT_EQ(response.status(), 503);
-    EXPECT_EQ(upstream.models.size(), std::size_t{1});
-    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
-    ASSERT(telemetry && telemetry->orchestratorDecision);
-    EXPECT_EQ(telemetry->orchestratorDecision->pinState, std::string("not_evaluated"));
-    ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{5});
-    EXPECT(std::all_of(telemetry->orchestratorDecision->candidates.begin(), telemetry->orchestratorDecision->candidates.end(),
-                       [](const auto& entry) { return entry.outcome == "skipped" && entry.reason == "whitelist_unavailable"; }));
+    verify(response, 4);
     co_await response.text();
   }
 
@@ -1791,35 +1740,7 @@ ASYNC_TEST("orchestrator handler: whitelist exclusions and fail-closed denials r
   {
     auto context = paid_context("orchestrator-whitelist-no-candidate");
     auto response = co_await uos::responses_handler::handleResponses(request("orchestrator-whitelist-no-candidate", "medium"), &context);
-    EXPECT_EQ(response.status(), 503);
-    EXPECT_EQ(upstream.models.size(), std::size_t{1});
-    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
-    ASSERT(telemetry && telemetry->orchestratorDecision);
-    const auto& decision = *telemetry->orchestratorDecision;
-    EXPECT_EQ(decision.rankingSource, std::string("builtin"));
-    EXPECT_EQ(decision.rankingScored, std::size_t{0});
-    EXPECT_EQ(decision.pinState, std::string("not_evaluated"));
-    EXPECT(!decision.servedModel);
-    ASSERT_EQ(decision.candidates.size(), std::size_t{5});
-    EXPECT(std::all_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
-      return entry.outcome == "skipped" && (entry.reason == "whitelist_excluded" || entry.reason == "provider_disabled");
-    }));
-    const auto find = [&decision](std::string_view model) -> const uos::openai_telemetry::OrchestratorCandidateTelemetry* {
-      for (const auto& entry : decision.candidates) if (entry.model == model) return &entry;
-      return nullptr;
-    };
-    const auto* astra = find(ASTRA);
-    ASSERT(astra);
-    EXPECT_EQ(astra->outcome, std::string("skipped"));
-    EXPECT_EQ(astra->reason, std::string("whitelist_excluded"));
-    const auto* sol = find(SOL);
-    ASSERT(sol);
-    EXPECT_EQ(sol->outcome, std::string("skipped"));
-    EXPECT_EQ(sol->reason, std::string("whitelist_excluded"));
-    const auto* fable = find("claude-fable-5-2");
-    ASSERT(fable);
-    EXPECT_EQ(fable->outcome, std::string("skipped"));
-    EXPECT_EQ(fable->reason, std::string("provider_disabled"));
+    verify(response, 5);
     co_await response.text();
   }
 }
@@ -1850,7 +1771,8 @@ ASYNC_TEST("orchestrator handler: a Gemini whitelist entry never probes readines
   const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
   ASSERT(telemetry && telemetry->orchestratorDecision);
   const auto& decision = *telemetry->orchestratorDecision;
-  ASSERT_EQ(decision.candidates.size(), std::size_t{5});
+  ASSERT_EQ(decision.candidates.size(), std::size_t{1});
+  EXPECT_EQ(decision.candidates.front().model, std::string(ASTRA));
   EXPECT(std::none_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
     return entry.model == "gemini-4-neon" || entry.model == "gpt-6.2-astra";
   }));
@@ -1860,7 +1782,9 @@ ASYNC_TEST("orchestrator handler: a Gemini whitelist entry never probes readines
 ASYNC_TEST("orchestrator handler: disabled selected providers reject before any stale ranking request") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
-  co_await fixture.setWhitelist(std::vector<std::string>{"claude-fable-5-2", "gemini-4-neon"});
+  co_await fixture.put(selection::PROVIDER_SELECTION_KV_KEY,
+                       json::object{{"provider_ids", json::array{"ubiquity", "gemini"}}, {"updated_at_ms", rt::dateNow()}});
+  selection::resetProviderSelectionCacheForTest();
   co_await seedOrchestratorRanking(fixture, {{"gpt-6-3-astra", 99}, {"gpt-6-2-astra", 98}},
                                    rt::dateNow() - orchestrator::RANKING_TTL_MS - 60'000);
   rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
@@ -1888,19 +1812,7 @@ ASYNC_TEST("orchestrator handler: disabled selected providers reject before any 
   EXPECT_EQ(decision.rankingScored, std::size_t{0});
   EXPECT_EQ(decision.pinState, std::string("not_evaluated"));
   EXPECT(!decision.servedModel);
-  ASSERT_EQ(decision.candidates.size(), std::size_t{5});
-  const auto expect_reason = [&](std::string_view model, std::string_view reason) {
-    const auto entry = std::find_if(decision.candidates.begin(), decision.candidates.end(),
-                                    [&](const auto& candidate) { return candidate.model == model; });
-    ASSERT(entry != decision.candidates.end());
-    EXPECT_EQ(entry->outcome, std::string("skipped"));
-    EXPECT_EQ(entry->reason, std::string(reason));
-  };
-  expect_reason("claude-fable-5-2", "provider_disabled");
-  expect_reason("claude-opus-5-5", "provider_disabled");
-  expect_reason(ASTRA, "whitelist_excluded");
-  expect_reason(SOL, "whitelist_excluded");
-  expect_reason("gpt-6-luna", "whitelist_excluded");
+  EXPECT(decision.candidates.empty());
   co_await response.text();
 }
 
@@ -1944,10 +1856,7 @@ ASYNC_TEST("orchestrator handler: a disabled ubiquity route records a pre-rankin
   EXPECT_EQ(decision.rankingScored, std::size_t{0});
   EXPECT_EQ(decision.pinState, std::string("not_evaluated"));
   EXPECT(!decision.servedModel);
-  ASSERT_EQ(decision.candidates.size(), std::size_t{5});
-  EXPECT(std::all_of(decision.candidates.begin(), decision.candidates.end(), [](const auto& entry) {
-    return entry.outcome == "skipped" && entry.reason == "orchestrator_route_disabled";
-  }));
+  EXPECT(decision.candidates.empty());
   const auto body = co_await response.text();
   EXPECT(body.find("The ubiquity gateway identity is disabled.") != std::string::npos);
 }
@@ -2563,12 +2472,13 @@ ASYNC_TEST("orchestrator handler: family-latest aliases dispatch exact IDs and n
     const auto text = co_await response.text();
     EXPECT(text.find("SOL_SERVED") != std::string::npos);
   }
-  const auto beforeDenied = upstream.models.size();
+  const auto beforeResolved = upstream.models.size();
   co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.9-astra"});
   {
     auto response = co_await uos::responses_handler::handleResponses(makeResponseRequest("ubiquity/astra-latest"), &context);
-    EXPECT_EQ(response.status(), 404);
-    EXPECT_EQ(upstream.models.size(), beforeDenied);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(upstream.models.size(), beforeResolved + 1);
+    EXPECT_EQ(upstream.models.back(), std::string("gpt-6.10-astra"));
     EXPECT(upstream.paid.empty());
     co_await response.text();
   }
@@ -2642,15 +2552,18 @@ ASYNC_TEST("orchestrator handler: dynamic resolution keeps pins, update fallback
     EXPECT_EQ(context.responseTelemetry->orchestratorDecision->pinState, std::string("not_in_plan"));
     co_await response.text();
   }
-  const auto beforeDenied = dispatched.size();
+  auto deletingCooldowns = fixture.store->delete_(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"});
+  co_await std::move(deletingCooldowns);
+  failAstra = false;
+  failSol = false;
   co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/sol-latest", "gpt-6.10-sol"});
   {
-    auto body = bodyFor("dynamic-denied");
+    auto body = bodyFor("dynamic-whitelist-ignored");
     auto response = co_await orchestrator::handleOrchestratorResponses(requestFor(body), body, &context, options);
-    EXPECT_EQ(response.status(), 503);
-    const auto text = co_await response.text();
-    EXPECT(text.find("selects no eligible") != std::string::npos);
-    EXPECT_EQ(dispatched.size(), beforeDenied);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-astra"));
+    EXPECT_EQ(dispatched.back(), std::string("gpt-6.10-astra"));
+    co_await response.text();
   }
   co_await rt::sleep(1);
 }
@@ -2691,22 +2604,34 @@ ASYNC_TEST("orchestrator handler: dynamic candidates keep an eligible old pin an
   EXPECT_EQ(fresh.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
   co_await fresh.text();
 
-  // Newer unapproved version must not knock out the approved older one.
+  // A concrete-only whitelist no longer pins the picker to an older version;
+  // fresh conversations resolve the newest eligible live catalog version.
   co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.10-astra"});
-  auto olderContext = paid_context("orchestrator-family-pin-older");
-  auto older = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin-older", "high"), &olderContext);
-  EXPECT_EQ(older.status(), 200);
-  EXPECT_EQ(older.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-astra"));
-  co_await older.text();
+  auto newerContext = paid_context("orchestrator-family-pin-newer");
+  auto newer = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin-newer", "high"), &newerContext);
+  EXPECT_EQ(newer.status(), 200);
+  EXPECT_EQ(newer.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
+  co_await newer.text();
 
-  // A stale pin cannot bypass exact approval; with no approved concrete target, deny before dispatch.
-  co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/astra-latest", "gpt-6.9-astra"});
-  const auto beforeDenied = upstream.models.size();
-  auto deniedContext = paid_context("orchestrator-family-pin-denied");
-  auto denied = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin", "high"), &deniedContext);
-  EXPECT_EQ(denied.status(), 503);
-  EXPECT_EQ(upstream.models.size(), beforeDenied);
-  co_await denied.text();
+  // Once the pinned exact model disappears from the catalog, the stale pin
+  // cannot reintroduce it; the same conversation advances to the live newest.
+  co_await fixture.seed({"gpt-6.11-astra", "gpt-6.11-sol"});
+  uos::runtime_config::resetRuntimeConfigCacheForTest();
+  availability::resetCodexAccountModelsCacheForTest();
+  selection::resetProviderSelectionCacheForTest();
+  uos::codex::auth::resetCodexAuthCacheForTest();
+  upstream.models.clear();
+  auto staleContext = paid_context("orchestrator-family-pin-stale");
+  auto stale = co_await uos::responses_handler::handleResponses(request("orchestrator-family-pin", "high"), &staleContext);
+  EXPECT_EQ(stale.status(), 200);
+  EXPECT_EQ(stale.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.11-astra"}));
+  const auto staleTelemetry = uos::openai_telemetry::getResponseTelemetry(stale);
+  ASSERT(staleTelemetry && staleTelemetry->orchestratorDecision);
+  EXPECT_EQ(staleTelemetry->orchestratorDecision->pinState, std::string("not_in_plan"));
+  EXPECT_EQ(staleTelemetry->orchestratorDecision->pinModel, std::optional<std::string>("gpt-6.10-astra"));
+  EXPECT_EQ(staleTelemetry->orchestratorDecision->servedModel, std::optional<std::string>("gpt-6.11-astra"));
+  co_await stale.text();
   co_await rt::sleep(1);
 }
 
@@ -2729,7 +2654,7 @@ ASYNC_TEST("orchestrator handler: direct Claude family-latest alias failure neve
   auto context = paid_context("claude-alias-paid-off");
   auto response = co_await uos::responses_handler::handleResponses(req, &context);
   EXPECT_EQ(response.status(), 429);
-  EXPECT_EQ(claudeModels, (std::vector<std::string>{"claude-opus-5-10"}));
+  EXPECT_EQ(claudeModels, (std::vector<std::string>{"claude-opus-5-11"}));
   EXPECT(upstream.paid.empty());
   const auto body = co_await response.text();
   EXPECT(body.find("Claude fixture quota limited") != std::string::npos);
@@ -2884,7 +2809,13 @@ ASYNC_TEST("orchestrator handler: dynamic capacity requires a verified million-t
 ASYNC_TEST("orchestrator handler: a cold Codex catalog preserves the qualified static fallback") {
   Fixture fixture;
   co_await fixture.seed({"gpt-6.3-astra"});
-  co_await fixture.setWhitelist(std::vector<std::string>{"gpt-6.3-astra"});
+  co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
+                       json::object{{"generated_at_ms", rt::dateNow()},
+                                    {"rows", json::array{json::object{{"slug", "gpt-6-3-astra"}, {"score", 99}}}},
+                                    {"contract", json::object{{"context_window", 1'050'000.0},
+                                                              {"reasoning_levels", json::array{"high", "max"}},
+                                                              {"default_reasoning_level", "high"}}}});
+  orchestrator::resetRankingForTest();
   auto deletingModels = fixture.store->delete_(uos::codex::auth::CODEX_MODELS_KV_KEY);
   co_await std::move(deletingModels);
   auto deletingRuntime = fixture.store->delete_(uos::runtime_config::RUNTIME_CONFIG_V2_KEY);
@@ -2894,12 +2825,23 @@ ASYNC_TEST("orchestrator handler: a cold Codex catalog preserves the qualified s
   FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
   const rt::GlobalFetchOverride fetch(upstream.fetch);
 
+  EXPECT_EQ(orchestrator::catalogContract().context_window, 1'000'000.0);
+  co_await orchestrator::restoreCatalogContract();
+  const auto contract = orchestrator::catalogContract();
+  EXPECT_EQ(contract.context_window, 1'050'000.0);
+  EXPECT_EQ(contract.reasoning_levels, (std::vector<std::string>{"high", "max"}));
+  EXPECT_EQ(contract.default_reasoning_level, std::string("high"));
+  const auto coldRecord = uos::catalog::models::buildOrchestratorCodexRecord();
+  EXPECT_EQ(rt::getNumber(coldRecord, "context_window"), std::optional<double>(1'050'000.0));
+
   auto context = paid_context("cold-codex-fallback");
   auto response = co_await uos::responses_handler::handleResponses(request("cold-codex-fallback", "medium"), &context);
-  EXPECT_EQ(response.status(), 200);
-  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.3-astra"));
-  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.3-astra"}));
+  EXPECT_EQ(response.status(), 503);
+  EXPECT(upstream.models.empty());
   EXPECT(upstream.paid.empty());
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry && telemetry->orchestratorDecision);
+  EXPECT(telemetry->orchestratorDecision->candidates.empty());
   co_await response.text();
 }
 
@@ -2941,4 +2883,314 @@ ASYNC_TEST("orchestrator handler: sparse advertised reasoning tiers never dispat
   }
   EXPECT(upstream.paid.empty());
   co_await xhigh.text();
+}
+
+ASYNC_TEST("orchestrator handler: new catalog families compete by AA score across responses and chat") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-7.5-terra", "gpt-7.9-terra", "gpt-7.9-terra-preview"}, false, true);
+  bool failTerra = false;
+  FakeUpstream upstream([&](const std::string& model, const json::object&) {
+    if (model == "gpt-7.9-terra" && failTerra) return rateLimited();
+    if (model == "gpt-6.10-astra" || model == "gpt-7.9-terra") return servedSse(model, "TERRA_SERVED");
+    return rt::Response("unexpected model", {.status = 400});
+  });
+  upstream.claude_models = {"claude-sonnet-7-2", "claude-sonnet-7-10"};
+  int claudeCalls = 0;
+  upstream.claude_handler = [&](const json::object& body) {
+    const std::string model = std::string(rt::getString(body, "model").value_or(""));
+    EXPECT_EQ(model, std::string("claude-sonnet-7-10"));
+    ++claudeCalls;
+    return claudeServedSse(model, "SONNET_SERVED");
+  };
+  int aaCalls = 0;
+  upstream.aa_handler = [&](const std::string& url) {
+    ++aaCalls;
+    EXPECT(rt::includes(url, "page=1"));
+    return rt::Response::json(json::object{
+      {"data", json::array{
+        json::object{{"slug", "gpt-7-9-terra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 99}}}},
+        json::object{{"slug", "claude-sonnet-7-10"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 98}}}},
+        json::object{{"slug", "gpt-6-10-astra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 90}}}},
+        json::object{{"slug", "gpt-7-9-terra-preview"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 1000}}}},
+        json::object{{"slug", "gpt-7-5-terra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 97}}}},
+        json::object{{"slug", "claude-sonnet-7-2"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 96}}}}
+      }},
+      {"pagination", json::object{{"has_more", false}, {"total_pages", 1}}}});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
+  orchestrator::resetRankingForTest();
+
+  auto context = paid_context("new-family-responses");
+  auto response = co_await uos::responses_handler::handleResponses(request("new-family-responses", "high"), &context);
+  ASSERT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-7.9-terra"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-7.9-terra"}));
+  EXPECT(upstream.paid.empty());
+  EXPECT_EQ(aaCalls, 1);
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry && telemetry->orchestratorDecision);
+  EXPECT_EQ(telemetry->orchestratorDecision->rankingSource, std::string("artificial_analysis"));
+  EXPECT_EQ(telemetry->orchestratorDecision->rankingScored, std::size_t{3});
+  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{3});
+  EXPECT_EQ(telemetry->orchestratorDecision->candidates[0].model, std::string("gpt-7.9-terra"));
+  EXPECT_EQ(telemetry->orchestratorDecision->candidates[1].model, std::string("claude-sonnet-7-10"));
+  EXPECT_EQ(telemetry->orchestratorDecision->candidates[2].model, std::string("gpt-6.10-astra"));
+  co_await response.text();
+
+  failTerra = true;
+  const json::object chatBody{{"model", "ubiquity/orchestrator"},
+                              {"messages", json::array{json::object{{"role", "user"}, {"content", std::string(PROMPT_SENTINEL)}}}},
+                              {"stream", false}, {"prompt_cache_key", "new-family-chat"}, {"reasoning_effort", "high"}};
+  const rt::Request chatRequest("https://ai.ubq.fi/v1/chat/completions",
+                                {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(chatBody)});
+  auto chatContext = paid_context("new-family-chat");
+  auto chat = co_await uos::chat::envelope::handleChatCompletions(chatRequest, &chatContext);
+  EXPECT_EQ(chat.status(), 200);
+  EXPECT_EQ(claudeCalls, 1);
+  EXPECT_EQ(upstream.models.size(), std::size_t{2});
+  EXPECT_EQ(upstream.models.back(), std::string("gpt-7.9-terra"));
+  const auto chatText = co_await chat.text();
+  EXPECT(chatText.find("SONNET_SERVED") != std::string::npos);
+  EXPECT(upstream.paid.empty());
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: AA pagination stops at eight pages") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.10-sol"});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  int aaCalls = 0;
+  upstream.aa_handler = [&](const std::string& url) {
+    ++aaCalls;
+    const int page = aaCalls;
+    EXPECT(rt::includes(url, "page=" + std::to_string(page)));
+    json::array data;
+    if (page == 8) {
+      data.push_back(json::object{{"slug", "gpt-6-10-astra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 99}}}});
+      data.push_back(json::object{{"slug", "gpt-6-10-sol"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 88}}}});
+    } else {
+      data.push_back(json::object{{"slug", "gpt-6-10-astra-preview"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 1000}}}});
+    }
+    return rt::Response::json(json::object{
+      {"data", std::move(data)},
+      {"pagination", json::object{{"has_more", true}, {"total_pages", 9}}}});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
+  orchestrator::resetRankingForTest();
+
+  auto context = paid_context("aa-eight-pages");
+  auto response = co_await uos::responses_handler::handleResponses(request("aa-eight-pages", "medium"), &context);
+  ASSERT_EQ(response.status(), 200);
+  EXPECT_EQ(aaCalls, 8);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.10-astra"));
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry && telemetry->orchestratorDecision);
+  EXPECT_EQ(telemetry->orchestratorDecision->rankingSource, std::string("artificial_analysis"));
+  EXPECT_EQ(telemetry->orchestratorDecision->rankingScored, std::size_t{2});
+  EXPECT_EQ(telemetry->orchestratorDecision->candidates.front().model, std::string("gpt-6.10-astra"));
+  co_await response.text();
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"});
+  const auto entry = co_await std::move(reading);
+  const auto stored = entry.value.toJson();
+  const auto* rows = rt::getArray(stored, "rows");
+  ASSERT(rows);
+  EXPECT_EQ(rows->size(), std::size_t{2});
+  const auto hasSlug = [&](std::string_view slug) {
+    return std::any_of(rows->begin(), rows->end(), [&](const auto& row) {
+      return rt::getString(row, "slug") == std::optional<std::string_view>(slug);
+    });
+  };
+  EXPECT(hasSlug("gpt-6-10-astra"));
+  EXPECT(hasSlug("gpt-6-10-sol"));
+  EXPECT(!hasSlug("gpt-6-10-astra-preview"));
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: AA freshness refreshes new IDs after an hour and preserves last-good on failure") {
+  const double start_ms = 1'790'000'000'000.0;
+  ScopedDateNow clock(start_ms);
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.11-astra"});
+  co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
+                       json::object{{"generated_at_ms", start_ms - 30 * 60'000.0},
+                                    {"rows", json::array{json::object{{"slug", "gpt-6-10-astra"}, {"score", 90.0}}}}});
+  orchestrator::resetRankingForTest();
+  rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
+  int aaCalls = 0;
+  bool failSecondPage = true;
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.aa_handler = [&](const std::string& url) {
+    ++aaCalls;
+    if (rt::includes(url, "page=2")) {
+      if (failSecondPage) return rt::Response("AA page unavailable", {.status = 500});
+      return rt::Response::json(json::object{{"data", json::array{}}, {"pagination", json::object{{"has_more", false}}}});
+    }
+    EXPECT(rt::includes(url, "page=1"));
+    if (failSecondPage) {
+      return rt::Response::json(json::object{
+        {"data", json::array{
+          json::object{{"slug", "gpt-6-10-astra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 99}}}}
+        }},
+        {"pagination", json::object{{"has_more", true}, {"total_pages", 2}}}});
+    }
+    return rt::Response::json(json::object{
+      {"data", json::array{
+        json::object{{"slug", "gpt-6-10-astra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 100}}}},
+        json::object{{"slug", "gpt-6-11-astra"}, {"evaluations", json::object{{"artificial_analysis_intelligence_index", 120}}}}
+      }},
+      {"pagination", json::object{{"has_more", false}, {"total_pages", 1}}}});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto firstContext = paid_context("freshness-first");
+  auto first = co_await uos::responses_handler::handleResponses(request("freshness-first", "medium"), &firstContext);
+  EXPECT_EQ(first.status(), 200);
+  EXPECT_EQ(first.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
+  EXPECT_EQ(aaCalls, 0);
+  const auto firstTelemetry = uos::openai_telemetry::getResponseTelemetry(first);
+  ASSERT(firstTelemetry && firstTelemetry->orchestratorDecision);
+  EXPECT_EQ(firstTelemetry->orchestratorDecision->rankingSource, std::string("kv"));
+  co_await first.text();
+
+  clock.advance(40 * 60'000.0);
+  auto failedContext = paid_context("freshness-failed");
+  auto failed = co_await uos::responses_handler::handleResponses(request("freshness-failed", "medium"), &failedContext);
+  EXPECT_EQ(failed.status(), 200);
+  EXPECT_EQ(aaCalls, 2);
+  const auto failedTelemetry = uos::openai_telemetry::getResponseTelemetry(failed);
+  ASSERT(failedTelemetry && failedTelemetry->orchestratorDecision);
+  EXPECT_EQ(failedTelemetry->orchestratorDecision->rankingSource, std::string("kv"));
+  co_await failed.text();
+  {
+    auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"});
+    const auto entry = co_await std::move(reading);
+    const auto stored = entry.value.toJson();
+    const auto* rows = rt::getArray(stored, "rows");
+    ASSERT(rows);
+    ASSERT_EQ(rows->size(), std::size_t{1});
+    EXPECT_EQ(rt::getString((*rows)[0], "slug"), std::optional<std::string_view>("gpt-6-10-astra"));
+    EXPECT_EQ(rt::getNumber((*rows)[0], "score"), std::optional<double>(90.0));
+  }
+
+  clock.advance(10 * 60'000.0);
+  auto retryContext = paid_context("freshness-retry-within-hour");
+  auto retry = co_await uos::responses_handler::handleResponses(request("freshness-retry-within-hour", "medium"), &retryContext);
+  EXPECT_EQ(retry.status(), 200);
+  EXPECT_EQ(aaCalls, 2);
+  const auto retryTelemetry = uos::openai_telemetry::getResponseTelemetry(retry);
+  ASSERT(retryTelemetry && retryTelemetry->orchestratorDecision);
+  EXPECT_EQ(retryTelemetry->orchestratorDecision->rankingSource, std::string("kv"));
+  co_await retry.text();
+
+  failSecondPage = false;
+  clock.advance(55 * 60'000.0);
+  auto successContext = paid_context("freshness-refreshed");
+  auto success = co_await uos::responses_handler::handleResponses(request("freshness-refreshed", "medium"), &successContext);
+  EXPECT_EQ(success.status(), 200);
+  EXPECT_EQ(aaCalls, 3);
+  EXPECT_EQ(success.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6.11-astra"));
+  const auto successTelemetry = uos::openai_telemetry::getResponseTelemetry(success);
+  ASSERT(successTelemetry && successTelemetry->orchestratorDecision);
+  EXPECT_EQ(successTelemetry->orchestratorDecision->rankingSource, std::string("artificial_analysis"));
+  EXPECT_EQ(successTelemetry->orchestratorDecision->rankingScored, std::size_t{1});
+  co_await success.text();
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: pool-derived catalog contract uses minimum window and reasoning union") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.10-astra", "gpt-6.10-sol", "gpt-6.10-luna"});
+  co_await rewriteCodexSnapshot(fixture, [](json::array& models) {
+    for (auto& row : models) {
+      if (!row.is_object()) continue;
+      auto& record = row.as_object();
+      const std::string id(rt::getString(record, "slug").value_or(""));
+      if (id == "gpt-6.10-astra") {
+        record["context_window"] = 1'050'000.0;
+        record["max_context_window"] = 1'050'000.0;
+        record["supported_reasoning_levels"] = json::array{"medium", "max"};
+        record["default_reasoning_level"] = "medium";
+      } else if (id == "gpt-6.10-sol") {
+        record["context_window"] = 1'000'000.0;
+        record["max_context_window"] = 1'000'000.0;
+        record["supported_reasoning_levels"] = json::array{"high", "max"};
+        record["default_reasoning_level"] = "high";
+      } else if (id == "gpt-6.10-luna") {
+        record["context_window"] = 900'000.0;
+        record["max_context_window"] = 900'000.0;
+        record["supported_reasoning_levels"] = json::array{"low"};
+        record["default_reasoning_level"] = "low";
+      }
+    }
+  });
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("contract-resolution");
+  auto response = co_await uos::responses_handler::handleResponses(request("contract-resolution", "medium"), &context);
+  ASSERT_EQ(response.status(), 200);
+  co_await response.text();
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"});
+  const auto entry = co_await std::move(reading);
+  const auto stored = entry.value.toJson();
+  const auto* contract = rt::getObject(stored, "contract");
+  ASSERT(contract);
+  EXPECT_EQ(rt::getNumber(*contract, "context_window"), std::optional<double>(1'000'000.0));
+  const auto* savedLevels = rt::get(*contract, "reasoning_levels");
+  ASSERT(savedLevels);
+  EXPECT(rt::deepEqual(*savedLevels, json::value(json::array{"medium", "high", "max"})));
+  EXPECT_EQ(rt::getString(*contract, "default_reasoning_level"), std::optional<std::string_view>("medium"));
+
+  orchestrator::resetRankingForTest();
+  EXPECT_EQ(orchestrator::catalogContract().context_window, 1'000'000.0);
+  co_await orchestrator::restoreCatalogContract();
+  const auto restored = orchestrator::catalogContract();
+  EXPECT_EQ(restored.context_window, 1'000'000.0);
+  EXPECT_EQ(restored.reasoning_levels, (std::vector<std::string>{"medium", "high", "max"}));
+  EXPECT_EQ(restored.default_reasoning_level, std::string("medium"));
+  const auto record = uos::catalog::models::buildOrchestratorCodexRecord();
+  EXPECT_EQ(rt::getNumber(record, "context_window"), std::optional<double>(1'000'000.0));
+  EXPECT_EQ(rt::getString(record, "default_reasoning_level"), std::optional<std::string_view>("medium"));
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: gpt-6-luna uses the generic one-million-token family rule") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6-luna"});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("luna-generic");
+  auto response = co_await uos::responses_handler::handleResponses(request("luna-generic", "medium"), &context);
+  ASSERT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("gpt-6-luna"));
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6-luna"}));
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry && telemetry->orchestratorDecision);
+  ASSERT_EQ(telemetry->orchestratorDecision->candidates.size(), std::size_t{1});
+  EXPECT_EQ(telemetry->orchestratorDecision->candidates[0].provider, std::string("codex"));
+  co_await response.text();
+
+  co_await rewriteCodexSnapshot(fixture, [](json::array& models) {
+    for (auto& row : models) {
+      if (!row.is_object()) continue;
+      auto& record = row.as_object();
+      if (rt::getString(record, "slug") != std::optional<std::string_view>("gpt-6-luna")) continue;
+      record["context_window"] = 900'000.0;
+      record["max_context_window"] = 900'000.0;
+    }
+  });
+  orchestrator::resetPinsForTest();
+  auto smallContext = paid_context("luna-small");
+  auto small = co_await uos::responses_handler::handleResponses(request("luna-small", "medium"), &smallContext);
+  EXPECT_EQ(small.status(), 503);
+  EXPECT_EQ(upstream.models.size(), std::size_t{1});
+  const auto smallTelemetry = uos::openai_telemetry::getResponseTelemetry(small);
+  ASSERT(smallTelemetry && smallTelemetry->orchestratorDecision);
+  EXPECT(smallTelemetry->orchestratorDecision->candidates.empty());
+  co_await small.text();
 }

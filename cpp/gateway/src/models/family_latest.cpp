@@ -1,6 +1,5 @@
 #include "uos/models/family_latest.hpp"
 
-#include "uos/kv.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/provider/selection.hpp"
@@ -36,21 +35,15 @@ namespace uos::models::family_latest {
     std::optional<provider::selection::ProviderSelection> selection;
     try { selection = co_await provider::selection::loadProviderSelectionCached(); } catch (...) { co_return std::nullopt; }
     if (!isProviderEligible(definition->provider, selection)) co_return std::nullopt;
-    std::shared_ptr<rt::Kv> kv;
-    try { auto kvPromise = kv::getKv(); kv = co_await kvPromise.wait(); } catch (...) { co_return std::nullopt; }
-    if (!kv) co_return std::nullopt;
-    std::optional<codex_models_whitelist::CodexModelsWhitelist> whitelist;
-    try { whitelist = co_await codex_models_whitelist::loadCodexModelsWhitelist(kv); } catch (...) { co_return std::nullopt; }
-    if (!whitelist || whitelist->model_ids.empty()) co_return std::nullopt;
     const auto catalogs = co_await loadEnabledProviderCatalogIds(selection);
     const auto& models = definition->provider == "codex" ? catalogs.codex : catalogs.claudeCode;
     if (!conversationKey.empty()) {
       const auto pinned = ::uos::synthetic::orchestrator::conversationPin(
           conversationPinKey(definition->id, conversationKey), rt::dateNow());
-      if (pinned && isEligiblePinnedModel(definition->provider, definition->family, *pinned, models, whitelist))
+      if (pinned && isEligiblePinnedModel(definition->provider, definition->family, *pinned, models))
         co_return ResolvedAlias{*definition, *pinned};
     }
-    auto model = latestStableApproved(definition->family, models, whitelist);
+    auto model = latestStable(definition->family, models);
     if (!model) co_return std::nullopt;
     co_return ResolvedAlias{*definition, std::move(*model)};
   }

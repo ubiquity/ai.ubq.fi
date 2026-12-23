@@ -81,8 +81,8 @@ namespace {
     for (const auto& definition : ::uos::models::family_latest::ALIASES) {
       if (!selection::isProviderEnabled(definition.provider, selected)) continue;
       const auto& ids = definition.provider == "codex" ? codexIds : claudeIds;
-      const auto target = ::uos::models::family_latest::latestStableApproved(definition.family, ids, wl);
-      if (!target || !::uos::models::family_latest::isAliasCatalogVisible(wl, definition.id, *target) || contains(definition.id)) continue;
+      const auto target = ::uos::models::family_latest::latestStable(definition.family, ids);
+      if (!target || !::uos::models::family_latest::isAliasCatalogVisible(wl, definition.id) || contains(definition.id)) continue;
       const auto exact = std::find_if(rows.begin(), rows.end(), [&](const auto& row) {
         return row.is_object() && !::uos::models::family_latest::isHiddenCodexRecord(row.as_object()) &&
                ::uos::models::family_latest::modelIdFromRecord(row.as_object()) == *target;
@@ -160,7 +160,7 @@ namespace {
     if (gemini) rows = models::withGeminiModels(std::move(rows));
     if (deepseek) rows = models::withDeepSeekOfficialModels(std::move(rows));
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
-    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows));
+    if (orchestrator) { co_await synthetic::orchestrator::restoreCatalogContract(); rows = models::withOrchestratorModel(std::move(rows)); }
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
@@ -199,7 +199,7 @@ namespace {
     const std::vector<provider::claude_code_models::ClaudeCodeModel> empty;
     auto configured = models::claudeCodeCodexModels(claude ? claude->models : empty);
     if (waterfall) configured = models::withDeepSeekWaterfallModel(std::move(configured));
-    if (orchestrator) configured = models::withOrchestratorModel(std::move(configured));
+    if (orchestrator) { co_await synthetic::orchestrator::restoreCatalogContract(); configured = models::withOrchestratorModel(std::move(configured)); }
     if (gemini) configured = models::withGeminiModels(std::move(configured));
     auto append = [&](const json::array& more) { for (const auto& row : more) configured.push_back(row); };
     if (deepseek) append(models::deepSeekOfficialCodexModels());
@@ -212,7 +212,7 @@ namespace {
     for (const auto& model : paid) rows.push_back(models::meteredCodexModelRecord(model.as_object(), records.get(rt::getString(model, "id").value_or(""))));
     if (deepseek) rows = models::withDeepSeekOfficialModels(std::move(rows));
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
-    if (orchestrator) rows = models::withOrchestratorModel(std::move(rows));
+    if (orchestrator) { co_await synthetic::orchestrator::restoreCatalogContract(); rows = models::withOrchestratorModel(std::move(rows)); }
     if (gemini) rows = models::withGeminiModels(std::move(rows));
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));

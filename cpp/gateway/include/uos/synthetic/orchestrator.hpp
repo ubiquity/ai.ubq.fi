@@ -1,7 +1,7 @@
 #pragma once
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
-#include "uos/models/codex_models_whitelist.hpp"
+#include "uos/kv.hpp"
 #include "uos/models/family_latest.hpp"
 #include "uos/openai_telemetry.hpp"
 #include "uos/provider/selection.hpp"
@@ -10,6 +10,7 @@
 #include "uos/rt/env.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/kv_js.hpp"
 #include "uos/rt/number.hpp"
 #include "uos/rt/prelude.hpp"
 #include "uos/rt/string.hpp"
@@ -37,6 +38,7 @@ namespace uos::synthetic::orchestrator {
   inline constexpr double EFFECTIVE_CONTEXT_WINDOW_PERCENT = 95;
   inline constexpr double MINIMUM_VERIFIED_CONTEXT_WINDOW = 1'000'000;
   inline constexpr double RANKING_TTL_MS = 24 * 60 * 60'000;
+  inline constexpr double RANKING_REFRESH_MIN_AGE_MS = 60 * 60'000;
   inline constexpr std::size_t MAX_RANKING_ROWS = 64;
   inline constexpr std::size_t MAX_COOLDOWNS = 64;
   inline constexpr std::size_t MAX_PINS = 4096;
@@ -57,52 +59,17 @@ namespace uos::synthetic::orchestrator {
     double context_window;
     std::string_view max_reasoning_level;
     // Exact advertised tiers for a runtime-resolved candidate. Empty keeps the
-    // historical low..max clamp for static cold fallbacks and legacy callers.
+    // historical low..max clamp for legacy callers.
     std::span<const std::string_view> reasoning_levels{};
+    // Catalog release/created timestamp in epoch seconds when the provider
+    // publishes one; zero otherwise. Orders unscored candidates.
+    double released_at = 0;
   };
-
-  // Removed models stay out of both the orchestrator pool and its ranking.
-  inline constexpr std::array<std::string_view, 1> REMOVED_ORCHESTRATOR_FAMILY_MODELS{"gpt-6.2-astra"};
-
-  inline bool isRemovedOrchestratorFamilyModel(std::string_view id) {
-    return std::find(REMOVED_ORCHESTRATOR_FAMILY_MODELS.begin(), REMOVED_ORCHESTRATOR_FAMILY_MODELS.end(), id) !=
-           REMOVED_ORCHESTRATOR_FAMILY_MODELS.end();
-  }
-
-  // Context windows match the verified Codex model catalog. Gemini is excluded
-  // because the account is banned; gpt-6.2-astra is excluded because its
-  // capacity is unverified and it is deselected from the orchestrator pool.
-  // Only subscription candidates verified to support the one-million-token contract belong here.
-  inline constexpr std::array<CandidateDefinition, 5> CANDIDATES{{
-    {"claude-fable-5-2", "claude_code", 1'000'000, "max"},
-    {"gpt-6.3-astra", "codex", 1'050'000, "max"},
-    {"claude-opus-5-5", "claude_code", 1'000'000, "max"},
-    {"gpt-6.2-sol", "codex", 1'050'000, "max"},
-    {"gpt-6-luna", "codex", 1'050'000, "max"},
-  }};
 
   inline bool isOrchestratorModel(std::string_view model) { return rt::toLowerCase(rt::trim(model)) == MODEL_ID; }
 
-  inline const CandidateDefinition* candidate(std::string_view id) {
-    for (const auto& value : CANDIDATES) if (value.id == id) return &value;
-    return nullptr;
-  }
-
-  // The catalog whitelist treats absent and empty selections as "no filter".
-  // The orchestrator instead needs an explicit allowlist: membership is true
-  // only when a non-empty whitelist has engaged and names this exact model.
-  inline bool isStrictlySelectedModel(
-      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
-      std::string_view modelId) {
-    if (!whitelist || whitelist->model_ids.empty()) return false;
-    return std::find(whitelist->model_ids.begin(), whitelist->model_ids.end(), std::string(modelId)) !=
-           whitelist->model_ids.end();
-  }
-
   inline std::optional<std::string> aliasGatewayId(std::string_view aaSlug) {
-    auto mapped = models::family_latest::gatewayModelIdFromAaSlug(aaSlug);
-    if (!mapped || isRemovedOrchestratorFamilyModel(*mapped)) return std::nullopt;
-    return mapped;
+    return models::family_latest::gatewayModelIdFromAaSlug(aaSlug);
   }
 
   inline std::string requestedEffort(const json::object& rawRecord) {
@@ -123,6 +90,25 @@ namespace uos::synthetic::orchestrator {
     if (value == "ultra") return "max";
     if (value == "minimal" || value == "none") return "low";
     return value;
+  }
+
+  /** Closest advertised effort to the normal Codex default, preferring the lower tier on ties. */
+  inline std::string defaultReasoningLevelFor(const std::vector<std::string>& levels) {
+    const int target = reasoningLevelRank(DEFAULT_REASONING_LEVEL);
+    int best_distance = -1;
+    int best_rank = -1;
+    std::string best;
+    for (const auto& level : levels) {
+      const int rank = reasoningLevelRank(level);
+      if (rank < 0) continue;
+      const int distance = rank > target ? rank - target : target - rank;
+      if (best_rank < 0 || distance < best_distance || (distance == best_distance && rank < best_rank)) {
+        best = level;
+        best_rank = rank;
+        best_distance = distance;
+      }
+    }
+    return best.empty() ? std::string(DEFAULT_REASONING_LEVEL) : best;
   }
 
   inline bool isSupportedEffort(std::string_view effort) {
@@ -261,36 +247,32 @@ namespace uos::synthetic::orchestrator {
     return best;
   }
 
+  // Deterministic pool order without a named candidate list: scored candidates
+  // by Artificial Analysis intelligence index descending, then unscored
+  // candidates by newest catalog release/created timestamp descending and id.
   inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking,
                                                  const std::vector<const CandidateDefinition*>& candidates) {
-    std::vector<std::pair<std::size_t, double>> ranked;
-    std::vector<std::size_t> unranked;
-    for (std::size_t index = 0; index < candidates.size(); ++index) {
-      const auto* value = candidates[index];
-      if (!value) continue;
-      const auto found = rankingScoreFor(ranking, value->id);
-      if (!found) unranked.push_back(index);
-      else ranked.emplace_back(index, *found);
-    }
-    std::stable_sort(ranked.begin(), ranked.end(), [](const auto& left, const auto& right) {
-      if (left.second != right.second) return left.second > right.second;
-      return left.first < right.first;
+    std::vector<const CandidateDefinition*> ordered;
+    ordered.reserve(candidates.size());
+    for (const auto* value : candidates) if (value) ordered.push_back(value);
+    const auto timestamp_then_id = [](const CandidateDefinition* left, const CandidateDefinition* right) {
+      if (left->released_at != right->released_at) return left->released_at > right->released_at;
+      return left->id < right->id;
+    };
+    std::stable_sort(ordered.begin(), ordered.end(), [&](const CandidateDefinition* left, const CandidateDefinition* right) {
+      const auto left_score = rankingScoreFor(ranking, left->id);
+      const auto right_score = rankingScoreFor(ranking, right->id);
+      if (left_score && right_score) {
+        if (*left_score != *right_score) return *left_score > *right_score;
+        return timestamp_then_id(left, right);
+      }
+      if (left_score.has_value() != right_score.has_value()) return left_score.has_value();
+      return timestamp_then_id(left, right);
     });
     std::vector<std::string> result;
-    result.reserve(candidates.size());
-    for (const auto& [index, score] : ranked) {
-      (void)score;
-      result.emplace_back(candidates[index]->id);
-    }
-    for (const std::size_t index : unranked) result.emplace_back(candidates[index]->id);
+    result.reserve(ordered.size());
+    for (const auto* value : ordered) result.emplace_back(value->id);
     return result;
-  }
-
-  inline std::vector<std::string> candidateOrder(const std::map<std::string, double>& ranking) {
-    std::vector<const CandidateDefinition*> candidates;
-    candidates.reserve(CANDIDATES.size());
-    for (const auto& value : CANDIDATES) candidates.push_back(&value);
-    return candidateOrder(ranking, candidates);
   }
 
   enum class FailureClass { rate_limit, auth, model_not_found, upstream, translation, transport, stream, client };
@@ -462,17 +444,77 @@ namespace uos::synthetic::orchestrator {
   }
 
   struct CatalogContract {
-    double context_window = 0;
+    double context_window = MINIMUM_VERIFIED_CONTEXT_WINDOW;
     std::vector<std::string> reasoning_levels;
     std::string default_reasoning_level = std::string(DEFAULT_REASONING_LEVEL);
   };
 
-  inline CatalogContract catalogContract() {
+  inline std::optional<CatalogContract>& catalogContractMemoStorage() {
+    static std::optional<CatalogContract> value;
+    return value;
+  }
+
+  inline std::optional<CatalogContract> resolvedCatalogContract() { return catalogContractMemoStorage(); }
+  inline void rememberCatalogContract(const CatalogContract& contract) { catalogContractMemoStorage() = contract; }
+  inline void resetCatalogContractForTest() { catalogContractMemoStorage().reset(); }
+
+  inline std::optional<CatalogContract> parseCatalogContract(const json::value& raw) {
+    if (!raw.is_object()) return std::nullopt;
+    const auto window = rt::getNumber(raw, "context_window");
+    if (!window || !rt::Number::isFinite(*window) || *window < MINIMUM_VERIFIED_CONTEXT_WINDOW) return std::nullopt;
+    std::vector<std::string> levels;
+    if (const auto* rawLevels = rt::getArray(raw, "reasoning_levels")) {
+      for (const auto& row : *rawLevels) {
+        const auto level = rt::getString(row);
+        if (!level) continue;
+        const std::string normalized = rt::toLowerCase(rt::trim(*level));
+        if (reasoningLevelRank(normalized) < 0) continue;
+        if (std::find(levels.begin(), levels.end(), normalized) == levels.end()) levels.push_back(normalized);
+      }
+    }
+    if (levels.empty()) return std::nullopt;
+    std::sort(levels.begin(), levels.end(), [](const auto& left, const auto& right) { return reasoningLevelRank(left) < reasoningLevelRank(right); });
+    std::string defaultEffort = defaultReasoningLevelFor(levels);
+    if (const auto rawDefault = rt::getString(raw, "default_reasoning_level")) {
+      const std::string normalized = rt::toLowerCase(rt::trim(*rawDefault));
+      if (std::find(levels.begin(), levels.end(), normalized) != levels.end()) defaultEffort = normalized;
+    }
     CatalogContract result;
-    result.context_window = CANDIDATES.front().context_window;
-    for (const auto& value : CANDIDATES) result.context_window = std::min(result.context_window, value.context_window);
+    result.context_window = *window;
+    result.reasoning_levels = std::move(levels);
+    result.default_reasoning_level = std::move(defaultEffort);
+    return result;
+  }
+
+  /** Load the persisted contract from the ranking record when the process has none. */
+  inline rt::Task<void> restoreCatalogContract() {
+    if (catalogContractMemoStorage()) co_return;
+    try {
+      auto kvPromise = kv::getKv();
+      std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+      if (!kv) co_return;
+      const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+      auto reading = kv->get(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"}, options);
+      const auto entry = co_await std::move(reading);
+      const auto raw = rt::storedJsonView(entry.value);
+      if (!raw.is_object()) co_return;
+      if (const auto* contractRaw = rt::get(raw, "contract")) {
+        if (auto parsed = parseCatalogContract(*contractRaw)) rememberCatalogContract(*parsed);
+      }
+    } catch (...) {
+    }
+  }
+
+  inline CatalogContract defaultCatalogContract() {
+    CatalogContract result;
+    result.context_window = MINIMUM_VERIFIED_CONTEXT_WINDOW;
     for (const auto level : REASONING_LEVELS) result.reasoning_levels.emplace_back(level);
     return result;
+  }
+
+  inline CatalogContract catalogContract() {
+    if (const auto stored = resolvedCatalogContract()) return *stored;
+    return defaultCatalogContract();
   }
 
   inline bool catalogConfigured() {
@@ -496,9 +538,10 @@ namespace uos::synthetic::orchestrator {
     std::map<std::string, double> scores;
     /** Where the effective scores came from: "artificial_analysis", "kv" or "builtin". */
     std::string source = "builtin";
+    std::optional<CatalogContract> contract;
   };
 
-  rt::Task<Ranking> loadRanking();
+  rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds = {});
   /** Test seam: forget the process-local ranking memo so the next request re-reads KV. */
   void resetRankingForTest();
   rt::Task<std::vector<ModelCooldown>> loadCooldowns(const std::vector<const CandidateDefinition*>* candidates = nullptr);

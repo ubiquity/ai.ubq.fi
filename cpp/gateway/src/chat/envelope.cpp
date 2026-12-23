@@ -106,6 +106,7 @@ namespace {
   rt::Task<Step<Options>> validateChatCompletionsOptions(std::string model, std::string modelRaw, json::object raw) {
     policy::CodexModelMetadata metadata;
     if (synthetic::orchestrator::isOrchestratorModel(model)) {
+      co_await synthetic::orchestrator::restoreCatalogContract();
       const auto contract = synthetic::orchestrator::catalogContract();
       json::array levels;
       for (const auto& level : contract.reasoning_levels) levels.push_back(json::object{{"effort", level}, {"description", level}});

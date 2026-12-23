@@ -41,7 +41,6 @@
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/models/codex_models_fetch.hpp"
-#include "uos/models/codex_models_whitelist.hpp"
 #include "uos/models/family_latest.hpp"
 #include "uos/request_policy.hpp"
 #include "uos/kv.hpp"
@@ -563,12 +562,19 @@ rt::Task<rt::Response> handleResponses(rt::Request req, const tel::UsageContext*
 namespace uos::synthetic::orchestrator {
 namespace {
   constexpr std::string_view RANKING_API_KEY_HEADER = "x-api-key";
-  constexpr std::size_t MAX_AA_PAGES = 3;
+  constexpr std::size_t MAX_AA_PAGES = 8;
   constexpr double AA_PAGE_TIMEOUT_MS = 4'000;
   inline const rt::KvKey RANKING_KV_KEY{"uos_ai", "orchestrator_ranking", "v1"};
   inline const rt::KvKey HEALTH_KV_KEY{"uos_ai", "orchestrator_model_health", "v1"};
 
   std::optional<Ranking> rankingMemo;
+  double lastRankingRefreshAttemptMs = 0;
+
+  json::object catalogContractJson(const CatalogContract& contract) {
+    return json::object{{"context_window", contract.context_window},
+                        {"reasoning_levels", json::value_from(contract.reasoning_levels)},
+                        {"default_reasoning_level", contract.default_reasoning_level}};
+  }
 
   Ranking parseStoredRanking(const rt::KvValue& value) {
     Ranking result;
@@ -592,6 +598,7 @@ namespace {
         if (found == result.scores.end() || score > found->second) result.scores[*mapped] = score;
       }
     }
+    if (const auto* contractRaw = rt::get(raw, "contract")) result.contract = parseCatalogContract(*contractRaw);
     if (!result.scores.empty()) result.source = "kv";
     return result;
   }
@@ -615,8 +622,43 @@ namespace {
     }
     json::array rows;
     for (const auto& [slug, score] : slugScores) rows.push_back(json::object{{"slug", slug}, {"score", score}});
-    const rt::KvValue value(json::object{{"generated_at_ms", generated_at_ms}, {"rows", std::move(rows)}});
+    json::object stored{{"generated_at_ms", generated_at_ms}, {"rows", std::move(rows)}};
+    stored["contract"] = catalogContractJson(catalogContract());
+    const rt::KvValue value{json::object(stored)};
     (void)co_await kv->set(RANKING_KV_KEY, value);
+  }
+
+  rt::Task<void> persistCatalogContract(const CatalogContract& contract) {
+    try {
+      auto kvPromise = kv::getKv();
+      std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
+      if (!kv) co_return;
+      const rt::KvGetOptions options{.consistency = rt::KvConsistencyLevel::strong};
+      for (std::size_t attempt = 0; attempt < 4; ++attempt) {
+        auto reading = kv->get(RANKING_KV_KEY, options);
+        const auto entry = co_await std::move(reading);
+        json::object stored{{"generated_at_ms", 0.0}, {"rows", json::array{}}};
+        const auto raw = rt::storedJsonView(entry.value);
+        if (raw.is_object()) stored = raw.as_object();
+        if (!rt::hasOwn(stored, "generated_at_ms")) stored["generated_at_ms"] = 0.0;
+        if (!rt::hasOwn(stored, "rows")) stored["rows"] = json::array{};
+        if (const auto* existing = rt::get(stored, "contract")) {
+          const auto parsed = parseCatalogContract(*existing);
+          if (parsed && parsed->context_window == contract.context_window &&
+              parsed->reasoning_levels == contract.reasoning_levels &&
+              parsed->default_reasoning_level == contract.default_reasoning_level)
+            co_return;
+        }
+        stored["contract"] = catalogContractJson(contract);
+        auto operation = kv->atomic();
+        operation->check(entry).set(RANKING_KV_KEY, rt::KvValue(json::object(stored)));
+        const auto committed = co_await operation->commit();
+        if (committed.ok) co_return;
+      }
+    } catch (...) {
+      // The catalog contract is advisory; losing a persisted update must not
+      // cancel inference.
+    }
   }
 
   rt::Task<std::optional<json::value>> fetchAaPage(const std::string& key, int page) {
@@ -639,7 +681,9 @@ namespace {
     json::array pages;
     for (int page = 1; page <= static_cast<int>(MAX_AA_PAGES); ++page) {
       auto value = co_await fetchAaPage(key, page);
-      if (!value) break;
+      // Treat a failed page as a failed refresh so the last-good ranking is not
+      // replaced by a prefix of the paginated result.
+      if (!value) co_return previous;
       pages.push_back(*value);
       const auto* pagination = rt::getObject(*value, "pagination");
       if (pagination) {
@@ -654,32 +698,56 @@ namespace {
     if (scores.empty()) co_return previous;
     const double generated_at_ms = rt::dateNow();
     co_await storeRanking(kv, scores, generated_at_ms);
-    co_return Ranking{generated_at_ms, std::move(scores), std::string("artificial_analysis")};
+    co_return Ranking{generated_at_ms, std::move(scores), std::string("artificial_analysis"), resolvedCatalogContract()};
   }
 }
 
-rt::Task<Ranking> loadRanking() {
+bool hasUnscoredStableId(const Ranking& ranking, const std::vector<std::string>& stableIds) {
+  for (const auto& id : stableIds) {
+    const auto canonical = models::family_latest::canonicalGatewayModelId(id, true);
+    if (!canonical) continue;
+    if (!rankingScoreFor(ranking.scores, *canonical)) return true;
+  }
+  return false;
+}
+
+rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds) {
   auto kvPromise = kv::getKv();
   std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
-  if (!rankingMemo) rankingMemo = co_await readStoredRanking(kv);
+  if (!rankingMemo) {
+    rankingMemo = co_await readStoredRanking(kv);
+    if (rankingMemo->contract) rememberCatalogContract(*rankingMemo->contract);
+  }
   const double now_ms = rt::dateNow();
-  if (rankingMemo->generated_at_ms > 0 && now_ms - rankingMemo->generated_at_ms < RANKING_TTL_MS) co_return *rankingMemo;
+  const bool has_generated = rankingMemo->generated_at_ms > 0;
+  const double age_ms = has_generated ? now_ms - rankingMemo->generated_at_ms : RANKING_TTL_MS;
+  const bool cache_fresh = has_generated && age_ms < RANKING_TTL_MS;
+  const bool has_unscored = hasUnscoredStableId(*rankingMemo, knownStableIds);
+  // A newly released stable model can trigger an early live fetch when the
+  // cached ranking is over an hour old; otherwise the 24h cache stands. A
+  // failed fetch keeps the last-good ranking regardless of its age.
+  const bool due_for_new_model = has_unscored && (!has_generated || age_ms >= RANKING_REFRESH_MIN_AGE_MS);
+  if (cache_fresh && !due_for_new_model) co_return *rankingMemo;
+  if (lastRankingRefreshAttemptMs > 0 && now_ms >= lastRankingRefreshAttemptMs &&
+      now_ms - lastRankingRefreshAttemptMs < RANKING_REFRESH_MIN_AGE_MS)
+    co_return *rankingMemo;
   const auto key = rt::env::get(std::string(RANKING_ENV));
   if (!key || key->empty()) co_return *rankingMemo;
+  lastRankingRefreshAttemptMs = now_ms;
   try {
     Ranking refreshed = co_await refreshRanking(kv, *key, *rankingMemo);
     if (!refreshed.scores.empty()) rankingMemo = std::move(refreshed);
   } catch (...) {
-    // The last good ranking or the static order remains authoritative.
+    // A failed fetch keeps the cached scores and current order; the attempt
+    // timestamp above prevents another fetch for an hour.
   }
-  // Throttle the next attempt even when the fetch failed; the last good scores,
-  // if any, remain in use without turning every request into an AA fetch.
-  rankingMemo->generated_at_ms = now_ms;
   co_return *rankingMemo;
 }
 
 void resetRankingForTest() {
   rankingMemo.reset();
+  lastRankingRefreshAttemptMs = 0;
+  resetCatalogContractForTest();
 }
 
 bool isCooldownFailureClass(std::string_view value) {
@@ -688,10 +756,8 @@ bool isCooldownFailureClass(std::string_view value) {
   return std::find(classes.begin(), classes.end(), value) != classes.end();
 }
 
-std::optional<std::string_view> cooldownProvider(std::string_view model) {
-  if (const auto* definition = candidate(model)) return definition->provider;
-  if (models::family_latest::matchStableFamily("codex", model)) return "codex";
-  if (models::family_latest::matchStableFamily("claude_code", model)) return "claude_code";
+std::optional<std::string> cooldownProvider(std::string_view model) {
+  if (const auto parsed = models::family_latest::parseStableFamilyId(model)) return parsed->provider;
   return std::nullopt;
 }
 
@@ -1103,36 +1169,23 @@ namespace {
     co_await storeCooldown(ModelCooldown{std::string(candidate_value.id), failureClassName(failure_class), until_ms, std::move(generation)});
   }
 
-  // Load the admin selection once per orchestrator request. The catalog helper
-  // keeps its absent/empty-as-unfiltered semantics; isStrictlySelectedModel
-  // above turns this selection into explicit-only consent for the orchestrator.
-  rt::Task<std::optional<models::codex_models_whitelist::CodexModelsWhitelist>> loadRequestWhitelist() {
-    try {
-      auto kvPromise = kv::getKv();
-      std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
-      if (!kv) co_return std::nullopt;
-      co_return co_await models::codex_models_whitelist::loadCodexModelsWhitelist(kv);
-    } catch (...) {
-      co_return std::nullopt;
-    }
-  }
-
   struct RuntimeCandidate {
     std::string id;
     std::string provider;
+    double released_at = 0;
     std::string max_reasoning_level;
     std::vector<std::string> reasoning_levels;
     std::vector<std::string_view> reasoning_level_views;
     CandidateDefinition definition;
-    RuntimeCandidate(std::string id_value, std::string provider_value, double context_window, std::string max_level,
-                     std::vector<std::string> advertised_levels)
-        : id(std::move(id_value)), provider(std::move(provider_value)), max_reasoning_level(std::move(max_level)),
-          reasoning_levels(std::move(advertised_levels)) {
+    RuntimeCandidate(std::string id_value, std::string provider_value, double released_at_value, double context_window,
+                     std::string max_level, std::vector<std::string> advertised_levels)
+        : id(std::move(id_value)), provider(std::move(provider_value)), released_at(released_at_value),
+          max_reasoning_level(std::move(max_level)), reasoning_levels(std::move(advertised_levels)) {
       reasoning_level_views.reserve(reasoning_levels.size());
       for (const auto& level : reasoning_levels) reasoning_level_views.emplace_back(level);
       definition = CandidateDefinition{std::string_view(id), std::string_view(provider), context_window,
                                        std::string_view(max_reasoning_level),
-                                       std::span<const std::string_view>(reasoning_level_views)};
+                                       std::span<const std::string_view>(reasoning_level_views), released_at};
     }
   };
 
@@ -1140,6 +1193,7 @@ namespace {
     std::vector<std::unique_ptr<RuntimeCandidate>> owned;
     std::vector<const CandidateDefinition*> definitions;
     std::map<std::string, const CandidateDefinition*> byId;
+    std::vector<std::string> rankingIds;
   };
 
   std::vector<std::string> normalizedReasoningLevels(const std::vector<std::string>& levels) {
@@ -1206,9 +1260,68 @@ namespace {
     return nullptr;
   }
 
+  struct RuntimeModelDetails {
+    double context_window = 0;
+    std::vector<std::string> reasoning_levels;
+    std::string max_effort;
+  };
+
+  std::optional<RuntimeModelDetails> runtimeModelDetails(
+      std::string_view provider, std::string_view id,
+      const std::optional<models::codex_models::CodexModelsSnapshot>& codex,
+      const std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>& claude,
+      std::string fallback_effort) {
+    RuntimeModelDetails details;
+    if (provider == "codex") {
+      const auto* record = findCodexRuntimeRecord(codex, id);
+      const auto window = record ? verifiedContextWindow(*record) : std::nullopt;
+      if (!window) return std::nullopt;
+      details.context_window = *window;
+      const auto reasoning = request_policy::getCodexModelReasoning(std::optional<json::object>(*record));
+      details.reasoning_levels = normalizedReasoningLevels(reasoning.levels);
+      details.max_effort = highestCandidateEffort(details.reasoning_levels, std::move(fallback_effort));
+      return details;
+    }
+    if (provider == "claude_code") {
+      const auto* model = findClaudeRuntimeModel(claude, id);
+      const auto window = model ? verifiedClaudeContextWindow(*model) : std::nullopt;
+      if (!window) return std::nullopt;
+      details.context_window = *window;
+      details.reasoning_levels = normalizedReasoningLevels(provider::claude_code_models::claudeCodeReasoningLevels(*model));
+      details.max_effort = highestCandidateEffort(details.reasoning_levels, std::move(fallback_effort));
+      return details;
+    }
+    return std::nullopt;
+  }
+
+  std::optional<double> codexRecordTimestampSeconds(const json::object* record) {
+    if (!record) return std::nullopt;
+    for (const auto* key : {"created", "created_at", "released_at", "release_date"}) {
+      if (const auto number = rt::getNumber(*record, key); number && rt::Number::isFinite(*number) && *number > 0) {
+        return *number > 1e12 ? std::optional<double>(*number / 1000.0) : std::optional<double>(*number);
+      }
+      if (const auto text = rt::getString(*record, key); text && !text->empty()) {
+        const double parsed = rt::Date::parse(*text);
+        if (rt::Number::isFinite(parsed) && parsed > 0) return parsed / 1000.0;
+      }
+    }
+    return std::nullopt;
+  }
+
+  double releasedAtSeconds(std::string_view provider, std::string_view id,
+                           const std::optional<models::codex_models::CodexModelsSnapshot>& codex,
+                           const std::optional<provider::claude_code_models::ClaudeCodeModelsSnapshot>& claude) {
+    if (provider == "claude_code") {
+      if (const auto* model = findClaudeRuntimeModel(claude, id); model && rt::Number::isFinite(model->created) && model->created > 0)
+        return model->created;
+      return 0;
+    }
+    if (provider == "codex") return codexRecordTimestampSeconds(findCodexRuntimeRecord(codex, id)).value_or(0);
+    return 0;
+  }
+
   rt::Task<RuntimeCandidates> resolveRuntimeCandidates(
       const std::optional<provider::selection::ProviderSelection>& selection,
-      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
       const std::optional<std::string>& pinned) {
     RuntimeCandidates result;
     const auto catalogIds = co_await models::family_latest::loadEnabledProviderCatalogIds(selection);
@@ -1221,70 +1334,72 @@ namespace {
     if (provider::selection::isProviderEnabled("claude_code", selection)) {
       try { claude = co_await provider::claude_code_models::fetchClaudeCodeModels(); } catch (...) {}
     }
-    const auto add = [&](std::string_view fallbackId, std::optional<models::family_latest::Family> family) {
-      const auto* fallback = candidate(fallbackId);
-      if (!fallback) return;
-      std::string id(fallback->id), provider(fallback->provider), max_effort(fallback->max_reasoning_level);
-      double context_window = fallback->context_window;
-      std::vector<std::string> advertised_levels;
-      if (family && provider::selection::isProviderEnabled(provider, selection)) {
-        const auto& ids = provider == "codex" ? catalogIds.codex : catalogIds.claudeCode;
-        std::vector<std::string> eligibleIds;
-        eligibleIds.reserve(ids.size());
-        for (const auto& candidateId : ids) {
-          if (isRemovedOrchestratorFamilyModel(candidateId)) continue;
-          if (provider == "codex") {
-            const auto* record = findCodexRuntimeRecord(codex, candidateId);
-            if (!record || !verifiedContextWindow(*record)) continue;
-          } else {
-            const auto* model = findClaudeRuntimeModel(claude, candidateId);
-            if (!model || !verifiedClaudeContextWindow(*model)) continue;
-          }
-          eligibleIds.push_back(candidateId);
-        }
-        std::optional<std::string> resolved;
-        if (pinned && models::family_latest::isEligiblePinnedModel(provider, *family, *pinned, eligibleIds, whitelist)) {
-          resolved = *pinned;
+
+    // The pool is derived only from the live subscription provider catalogs:
+    // every visible strict stable family id that passes the million-token
+    // capacity rule competes, and each discovered family contributes only its
+    // newest verified stable version.
+    struct FamilyBest {
+      std::string provider;
+      std::string model;
+      std::vector<std::string> version;
+    };
+    std::map<std::string, FamilyBest> families;
+    std::unordered_map<std::string, std::vector<std::string>> eligibleByFamily;
+    const auto discover = [&](std::string_view provider, const std::vector<std::string>& ids) {
+      if (!provider::selection::isProviderEnabled(provider, selection)) return;
+      for (const auto& id : ids) {
+        const auto parsed = models::family_latest::parseStableFamilyId(id);
+        if (!parsed || parsed->provider != provider) continue;
+        if (!runtimeModelDetails(provider, id, codex, claude, "max")) continue;
+        eligibleByFamily[parsed->key].push_back(id);
+        auto found = families.find(parsed->key);
+        if (found == families.end()) {
+          families.emplace(parsed->key, FamilyBest{parsed->provider, id, parsed->version});
         } else {
-          resolved = models::family_latest::latestStableApproved(*family, eligibleIds, whitelist);
-        }
-        if (resolved) {
-          id = *resolved;
-          if (provider == "codex") {
-            const auto* record = findCodexRuntimeRecord(codex, id);
-            const auto window = record ? verifiedContextWindow(*record) : std::nullopt;
-            if (!window) return;
-            context_window = *window;
-            const auto reasoning = request_policy::getCodexModelReasoning(std::optional<json::object>(*record));
-            advertised_levels = normalizedReasoningLevels(reasoning.levels);
-            max_effort = highestCandidateEffort(advertised_levels, max_effort);
-          } else {
-            const auto* model = findClaudeRuntimeModel(claude, id);
-            const auto window = model ? verifiedClaudeContextWindow(*model) : std::nullopt;
-            if (!window) return;
-            context_window = *window;
-            advertised_levels = normalizedReasoningLevels(provider::claude_code_models::claudeCodeReasoningLevels(*model));
-            max_effort = highestCandidateEffort(advertised_levels, max_effort);
+          const int compared = models::family_latest::compareVersions(parsed->version, found->second.version);
+          if (compared > 0 || (compared == 0 && id < found->second.model)) {
+            found->second.model = id;
+            found->second.version = parsed->version;
           }
-        } else if (std::find(ids.begin(), ids.end(), fallback->id) != ids.end() &&
-                   std::find(eligibleIds.begin(), eligibleIds.end(), fallback->id) == eligibleIds.end()) {
-          // The catalog lists the static fallback id but it is removed or
-          // below the orchestrator capacity contract; do not revive it.
-          return;
         }
       }
-      result.owned.push_back(std::make_unique<RuntimeCandidate>(std::move(id), std::move(provider), context_window,
-                                                                std::move(max_effort), std::move(advertised_levels)));
     };
-    add("claude-fable-5-2", models::family_latest::Family::claude_fable);
-    add("gpt-6.3-astra", models::family_latest::Family::gpt_astra);
-    add("claude-opus-5-5", models::family_latest::Family::claude_opus);
-    add("gpt-6.2-sol", models::family_latest::Family::gpt_sol);
-    add("gpt-6-luna", std::nullopt);
-    for (auto& item : result.owned) {
+    discover("codex", catalogIds.codex);
+    discover("claude_code", catalogIds.claudeCode);
+
+    for (const auto& [familyKey, best] : families) {
+      std::string id = best.model;
+      const auto& eligible = eligibleByFamily[familyKey];
+      if (pinned) {
+        const auto pinnedParsed = models::family_latest::parseStableFamilyId(*pinned);
+        if (pinnedParsed && pinnedParsed->key == familyKey && pinnedParsed->provider == best.provider &&
+            std::find(eligible.begin(), eligible.end(), *pinned) != eligible.end())
+          id = *pinned;
+      }
+      const auto details = runtimeModelDetails(best.provider, id, codex, claude, "max");
+      if (!details) continue;
+      const double released_at = releasedAtSeconds(best.provider, id, codex, claude);
+      result.owned.push_back(std::make_unique<RuntimeCandidate>(id, best.provider, released_at, details->context_window,
+                                                                details->max_effort, details->reasoning_levels));
+    }
+
+    for (const auto& item : result.owned) {
       result.definitions.push_back(&item->definition);
       result.byId.emplace(item->id, &item->definition);
     }
+    // Every strict stable id in the resolved pool or subscription catalogs can
+    // trigger the one-hour ranking freshness refetch when it has no score.
+    const auto addRankingId = [&](std::string_view id) {
+      const auto canonical = models::family_latest::canonicalGatewayModelId(id, true);
+      if (!canonical) return;
+      result.rankingIds.push_back(*canonical);
+    };
+    for (const auto& id : catalogIds.codex) addRankingId(id);
+    for (const auto& id : catalogIds.claudeCode) addRankingId(id);
+    for (const auto* definition : result.definitions) if (definition) addRankingId(definition->id);
+    std::sort(result.rankingIds.begin(), result.rankingIds.end());
+    result.rankingIds.erase(std::unique(result.rankingIds.begin(), result.rankingIds.end()), result.rankingIds.end());
     co_return result;
   }
 }
@@ -1312,75 +1427,79 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     entry.reason = std::move(reason);
     return entry;
   };
-  const auto denied_decision = [&](auto&& reason_for) {
-    if (!telemetry) return;
-    openai_telemetry::OrchestratorDecisionTelemetry decision;
-    decision.rankingSource = "builtin";
-    decision.rankingScored = 0;
-    decision.pinState = "not_evaluated";
-    for (const auto& value : CANDIDATES) decision.candidates.push_back(candidate_entry(value, "skipped", reason_for(value)));
-    telemetry->orchestratorDecision = std::move(decision);
-  };
   if (!provider::selection::isProviderEnabled("ubiquity", selection)) {
-    denied_decision([](const CandidateDefinition&) { return std::string("orchestrator_route_disabled"); });
+    if (telemetry) {
+      openai_telemetry::OrchestratorDecisionTelemetry decision;
+      decision.rankingSource = "builtin";
+      decision.rankingScored = 0;
+      decision.pinState = "not_evaluated";
+      telemetry->orchestratorDecision = std::move(decision);
+    }
     co_return unavailableResponse("The ubiquity gateway identity is disabled.");
-  }
-  const auto whitelist = co_await loadRequestWhitelist();
-  if (!whitelist) {
-    denied_decision([](const CandidateDefinition&) { return std::string("whitelist_unavailable"); });
-    co_return unavailableResponse("The effective model whitelist is unavailable, absent or invalid; no orchestrator candidate is approved.");
-  }
-  if (whitelist->model_ids.empty()) {
-    denied_decision([](const CandidateDefinition&) { return std::string("whitelist_empty"); });
-    co_return unavailableResponse("The model whitelist selects no orchestrator candidate.");
   }
   const auto key = conversationKey(req, rawRecord);
   const auto pinned = conversationPin(key, rt::dateNow());
-  auto resolved_candidates = co_await resolveRuntimeCandidates(selection, whitelist, pinned);
-  const auto& candidates = resolved_candidates.definitions;
-  const auto denied_resolved_decision = [&](auto&& reason_for) {
-    if (!telemetry) return;
-    openai_telemetry::OrchestratorDecisionTelemetry decision;
-    decision.rankingSource = "builtin";
-    decision.rankingScored = 0;
-    decision.pinState = "not_evaluated";
-    for (const auto* value : candidates) if (value) decision.candidates.push_back(candidate_entry(*value, "skipped", reason_for(*value)));
-    telemetry->orchestratorDecision = std::move(decision);
-  };
-  bool selects_any_enabled_candidate = false;
-  for (const auto* value : candidates) {
-    if (!value) continue;
-    if (!isStrictlySelectedModel(whitelist, value->id)) continue;
-    if (!provider::selection::isProviderEnabled(value->provider, selection)) continue;
-    selects_any_enabled_candidate = true;
+  auto resolved_candidates = co_await resolveRuntimeCandidates(selection, pinned);
+  bool has_enabled_candidate = false;
+  for (const auto* value : resolved_candidates.definitions) {
+    if (value && provider::selection::isProviderEnabled(value->provider, selection)) { has_enabled_candidate = true; break; }
   }
-  // Deny before ranking, pin evaluation or any provider readiness probe when
-  // the effective whitelist cannot select an enabled candidate. The trace
-  // keeps each candidate's specific skip reason.
-  if (!selects_any_enabled_candidate) {
-    denied_resolved_decision([&](const CandidateDefinition& value) {
-      return provider::selection::isProviderEnabled(value.provider, selection) ? std::string("whitelist_excluded")
-                                                                              : std::string("provider_disabled");
-    });
-    co_return unavailableResponse("The model whitelist selects no eligible orchestrator candidate.");
+  if (!has_enabled_candidate) {
+    co_await restoreCatalogContract();
+    if (telemetry) {
+      openai_telemetry::OrchestratorDecisionTelemetry decision;
+      decision.rankingSource = "builtin";
+      decision.rankingScored = 0;
+      decision.pinState = "not_evaluated";
+      telemetry->orchestratorDecision = std::move(decision);
+    }
+    co_return unavailableResponse("No orchestrator subscription candidate is enabled and configured.");
   }
-  auto ranking = co_await loadRanking();
-  auto order = candidateOrder(ranking.scores, candidates);
-  // Only whitelisted, enabled candidates enter the plan. Pins can reorder
-  // this approved set, so retries and fallbacks cannot reintroduce an
-  // excluded model.
-  std::vector<const CandidateDefinition*> plan;
-  std::map<std::string, std::string> skipped_reasons;
+
+  // The advertised synthetic contract is the resolved pool minimum, never a
+  // static table. Persist it alongside the ranking so a cold catalog can keep
+  // advertising the last resolved pool.
+  {
+    bool first = true;
+    CatalogContract resolved_contract;
+    std::vector<std::string> levels;
+    for (const auto* value : resolved_candidates.definitions) {
+      if (!value) continue;
+      resolved_contract.context_window = first ? value->context_window : std::min(resolved_contract.context_window, value->context_window);
+      first = false;
+      for (const auto level : value->reasoning_levels) {
+        const std::string normalized = rt::toLowerCase(rt::trim(level));
+        if (reasoningLevelRank(normalized) < 0) continue;
+        if (std::find(levels.begin(), levels.end(), normalized) == levels.end()) levels.push_back(normalized);
+      }
+    }
+    if (!first) {
+      if (levels.empty()) for (const auto level : REASONING_LEVELS) levels.emplace_back(level);
+      std::sort(levels.begin(), levels.end(), [](const auto& left, const auto& right) { return reasoningLevelRank(left) < reasoningLevelRank(right); });
+      resolved_contract.reasoning_levels = std::move(levels);
+      resolved_contract.default_reasoning_level = defaultReasoningLevelFor(resolved_contract.reasoning_levels);
+      const auto previous_contract = resolvedCatalogContract();
+      const bool changed = !previous_contract || previous_contract->context_window != resolved_contract.context_window ||
+                           previous_contract->reasoning_levels != resolved_contract.reasoning_levels ||
+                           previous_contract->default_reasoning_level != resolved_contract.default_reasoning_level;
+      rememberCatalogContract(resolved_contract);
+      if (changed) co_await persistCatalogContract(resolved_contract);
+    }
+  }
+
+  auto ranking = co_await loadRanking(resolved_candidates.rankingIds);
+  auto order = candidateOrder(ranking.scores, resolved_candidates.definitions);
+  std::vector<const CandidateDefinition*> candidates;
+  candidates.reserve(order.size());
   for (const auto& id : order) {
     const auto found = resolved_candidates.byId.find(id);
-    if (found == resolved_candidates.byId.end()) continue;
-    const auto* value = found->second;
+    if (found != resolved_candidates.byId.end() && found->second) candidates.push_back(found->second);
+  }
+  std::vector<const CandidateDefinition*> plan;
+  std::map<std::string, std::string> skipped_reasons;
+  for (const auto* value : candidates) {
     if (!provider::selection::isProviderEnabled(value->provider, selection)) {
-      skipped_reasons[id] = "provider_disabled";
-      continue;
-    }
-    if (!isStrictlySelectedModel(whitelist, value->id)) {
-      skipped_reasons[id] = "whitelist_excluded";
+      skipped_reasons[std::string(value->id)] = "provider_disabled";
       continue;
     }
     plan.push_back(value);
@@ -1414,7 +1533,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       fill_decision(decision, "not_evaluated", std::nullopt, std::nullopt);
       telemetry->orchestratorDecision = std::move(decision);
     }
-    co_return unavailableResponse("The model whitelist selects no eligible orchestrator candidate.");
+    co_return unavailableResponse();
   }
   co_await filterUnavailableCandidates(plan, usageContext, &skipped_reasons);
   if (plan.empty()) {

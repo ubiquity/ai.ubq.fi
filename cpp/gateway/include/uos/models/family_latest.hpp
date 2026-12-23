@@ -83,38 +83,30 @@ namespace uos::models::family_latest {
     std::string model;
   };
 
-  // Only an exact numeric family id is eligible. Trailing tags such as
-  // `-preview`, `-beta`, `-pro` or other families never cross-match.
-  inline std::optional<VersionMatch> matchStableFamily(std::string_view provider, std::string_view modelId) {
-    const std::string model = rt::trim(modelId);
-    if (provider == "claude_code") {
-      static constexpr std::array<std::pair<std::string_view, Family>, 2> FAMILIES{{
-        {"claude-opus-", Family::claude_opus},
-        {"claude-fable-", Family::claude_fable},
-      }};
-      for (const auto& [prefix, family] : FAMILIES) {
-        if (!model.starts_with(prefix)) continue;
-        auto version = parseNumericVersion(std::string_view(model).substr(prefix.size()));
-        if (!version) return std::nullopt;
-        return VersionMatch{family, "claude_code", std::move(*version), model};
-      }
-      return std::nullopt;
-    }
-    if (provider == "codex") {
-      if (!model.starts_with("gpt-")) return std::nullopt;
-      static constexpr std::array<std::pair<std::string_view, Family>, 2> FAMILIES{{
-        {"-astra", Family::gpt_astra},
-        {"-sol", Family::gpt_sol},
-      }};
-      for (const auto& [suffix, family] : FAMILIES) {
-        if (!model.ends_with(suffix) || model.size() <= 4 + suffix.size()) continue;
-        auto version = parseNumericVersion(std::string_view(model).substr(4, model.size() - 4 - suffix.size()));
-        if (!version) return std::nullopt;
-        return VersionMatch{family, "codex", std::move(*version), model};
-      }
-      return std::nullopt;
-    }
-    return std::nullopt;
+  inline bool isLowerAlpha(std::string_view text) {
+    if (text.empty()) return false;
+    for (const char value : text) if (value < 'a' || value > 'z') return false;
+    return true;
+  }
+
+  // Anthropic dates stable snapshots with an eight-digit YYYYMMDD component
+  // (`claude-opus-4-5-20251101`). Those are dated variants, not stable family
+  // versions, so they never match a family id or an Artificial Analysis slug.
+  inline bool isDateLikeVersionPart(std::string_view part) {
+    if (part.size() != 8) return false;
+    for (const char value : part) if (value < '0' || value > '9') return false;
+    const auto number = [&](std::size_t offset, std::size_t length) {
+      int result = 0;
+      for (std::size_t index = 0; index < length; ++index) result = result * 10 + (part[offset + index] - '0');
+      return result;
+    };
+    const int year = number(0, 4), month = number(4, 2), day = number(6, 2);
+    return year >= 1900 && year <= 2999 && month >= 1 && month <= 12 && day >= 1 && day <= 31;
+  }
+
+  inline bool hasDateLikeVersionPart(const std::vector<std::string>& parts) {
+    for (const auto& part : parts) if (isDateLikeVersionPart(part)) return true;
+    return false;
   }
 
   // Exact numeric version components for canonical model-id and slug matching.
@@ -137,30 +129,78 @@ namespace uos::models::family_latest {
     return parts;
   }
 
-  // Canonical concrete gateway id for the four stable families and the exact
-  // legacy Luna row. `allow_dots` accepts gateway model ids such as
-  // `gpt-6.10-astra`; Artificial Analysis slugs only allow dash-separated
-  // numeric components.
-  inline std::optional<std::string> canonicalGatewayModelId(std::string_view modelId, bool allow_dots) {
+  struct StableFamilyId {
+    std::string provider;  // "claude_code" or "codex"
+    std::string family;    // "opus", "fable", "sonnet", "astra", "sol", "terra", ...
+    std::string key;       // "claude_code:opus" or "codex:astra"
+    std::string model;     // trimmed concrete id
+    std::vector<std::string> components;  // version components verbatim
+    std::vector<std::string> version;     // numeric comparison form
+  };
+
+  // Strict subscription family id:
+  //   claude_code: claude-<alpha family>-<numeric components with '-' or '.')
+  //   codex:       gpt-<numeric components with '-' or '.'>-<alpha family>
+  // Trailing tags (`-preview`, `-beta`, `-pro`, effort suffixes), non-numeric
+  // versions and dated variants (`-20251101`) never match. Every numeric
+  // component is preserved in `components` for exact ranking-key conversion.
+  inline std::optional<StableFamilyId> parseStableFamilyId(std::string_view modelId, bool allow_dots = true) {
     const std::string model = rt::trim(modelId);
-    if (model == "gpt-6-luna") return model;
-    if (model.starts_with("claude-opus-") || model.starts_with("claude-fable-")) {
-      const std::string_view prefix = model.starts_with("claude-opus-") ? "claude-opus-" : "claude-fable-";
-      auto components = exactNumericComponents(std::string_view(model).substr(prefix.size()), allow_dots);
-      if (!components) return std::nullopt;
-      return std::string(prefix) + rt::join(*components, "-");
+    if (model.starts_with("claude-")) {
+      const std::string_view rest = std::string_view(model).substr(7);
+      const auto separator = rest.find('-');
+      if (separator == std::string_view::npos) return std::nullopt;
+      const std::string_view family = rest.substr(0, separator);
+      if (!isLowerAlpha(family)) return std::nullopt;
+      const std::string_view versionText = rest.substr(separator + 1);
+      auto components = exactNumericComponents(versionText, allow_dots);
+      if (!components || components->empty() || hasDateLikeVersionPart(*components)) return std::nullopt;
+      auto version = parseNumericVersion(versionText);
+      if (!version) return std::nullopt;
+      return StableFamilyId{"claude_code", std::string(family), "claude_code:" + std::string(family), model,
+                            std::move(*components), std::move(*version)};
     }
     if (model.starts_with("gpt-")) {
-      std::string_view suffix;
-      if (model.ends_with("-astra")) suffix = "-astra";
-      else if (model.ends_with("-sol")) suffix = "-sol";
-      else return std::nullopt;
-      if (model.size() <= 4 + suffix.size()) return std::nullopt;
-      auto components = exactNumericComponents(std::string_view(model).substr(4, model.size() - 4 - suffix.size()), allow_dots);
-      if (!components) return std::nullopt;
-      return std::string("gpt-") + rt::join(*components, ".") + std::string(suffix);
+      const std::string_view rest = std::string_view(model).substr(4);
+      const auto separator = rest.rfind('-');
+      if (separator == std::string_view::npos) return std::nullopt;
+      const std::string_view family = rest.substr(separator + 1);
+      if (!isLowerAlpha(family)) return std::nullopt;
+      const std::string_view versionText = rest.substr(0, separator);
+      auto components = exactNumericComponents(versionText, allow_dots);
+      if (!components || components->empty() || hasDateLikeVersionPart(*components)) return std::nullopt;
+      auto version = parseNumericVersion(versionText);
+      if (!version) return std::nullopt;
+      return StableFamilyId{"codex", std::string(family), "codex:" + std::string(family), model,
+                            std::move(*components), std::move(*version)};
     }
     return std::nullopt;
+  }
+
+  // Only an exact numeric builtin-family id is eligible. Trailing tags such as
+  // `-preview`, `-beta`, `-pro`, dated variants or other families never match.
+  inline std::optional<VersionMatch> matchStableFamily(std::string_view provider, std::string_view modelId) {
+    if (provider != "claude_code" && provider != "codex") return std::nullopt;
+    const auto parsed = parseStableFamilyId(modelId, true);
+    if (!parsed || parsed->provider != provider) return std::nullopt;
+    std::optional<Family> family;
+    if (parsed->key == "claude_code:opus") family = Family::claude_opus;
+    else if (parsed->key == "claude_code:fable") family = Family::claude_fable;
+    else if (parsed->key == "codex:astra") family = Family::gpt_astra;
+    else if (parsed->key == "codex:sol") family = Family::gpt_sol;
+    if (!family) return std::nullopt;
+    return VersionMatch{*family, parsed->provider, parsed->version, parsed->model};
+  }
+
+  // Canonical concrete gateway id for every strict stable subscription family.
+  // `allow_dots` accepts gateway model ids such as `gpt-6.10-astra`; Artificial
+  // Analysis slugs only allow dash-separated numeric components.
+  inline std::optional<std::string> canonicalGatewayModelId(std::string_view modelId, bool allow_dots) {
+    const std::string model = rt::trim(modelId);
+    const auto parsed = parseStableFamilyId(model, allow_dots);
+    if (!parsed) return std::nullopt;
+    if (parsed->provider == "claude_code") return "claude-" + parsed->family + "-" + rt::join(parsed->components, "-");
+    return "gpt-" + rt::join(parsed->components, ".") + "-" + parsed->family;
   }
 
   // Artificial Analysis joins numeric version components with hyphens. Claude
@@ -173,19 +213,10 @@ namespace uos::models::family_latest {
 
   inline std::optional<std::string> aaSlugForGatewayModelId(std::string_view modelId) {
     const std::string model = rt::trim(modelId);
-    if (model == "gpt-6-luna") return model;
-    if (model.starts_with("claude-opus-") || model.starts_with("claude-fable-")) return canonicalGatewayModelId(model, true);
-    if (model.starts_with("gpt-")) {
-      std::string_view suffix;
-      if (model.ends_with("-astra")) suffix = "-astra";
-      else if (model.ends_with("-sol")) suffix = "-sol";
-      else return std::nullopt;
-      if (model.size() <= 4 + suffix.size()) return std::nullopt;
-      auto components = exactNumericComponents(std::string_view(model).substr(4, model.size() - 4 - suffix.size()), true);
-      if (!components) return std::nullopt;
-      return std::string("gpt-") + rt::join(*components, "-") + std::string(suffix);
-    }
-    return std::nullopt;
+    const auto parsed = parseStableFamilyId(model, true);
+    if (!parsed) return std::nullopt;
+    if (parsed->provider == "claude_code") return "claude-" + parsed->family + "-" + rt::join(parsed->components, "-");
+    return "gpt-" + rt::join(parsed->components, "-") + "-" + parsed->family;
   }
 
   inline std::optional<std::string> latestStable(Family family, const std::vector<std::string>& modelIds) {
@@ -194,15 +225,16 @@ namespace uos::models::family_latest {
     for (const auto& model : modelIds) {
       auto parsed = matchStableFamily(provider, model);
       if (!parsed || parsed->family != family) continue;
-      if (!best || compareVersions(parsed->version, best->version) > 0) best = std::move(parsed);
+      const int compared = best ? compareVersions(parsed->version, best->version) : 1;
+      if (!best || compared > 0 || (compared == 0 && parsed->model < best->model)) best = std::move(parsed);
     }
     if (!best) return std::nullopt;
     return best->model;
   }
 
-  // Dispatch approval is exact: the resolved stable version must be named in
-  // the non-empty admin whitelist. The alias row is independently filtered by
-  // catalog visibility below.
+  // Catalog visibility approval is exact: the alias row appears only when the
+  // alias's own id is named in the non-empty admin whitelist. Synthetic
+  // resolution no longer requires the resolved concrete version to be listed.
   inline bool isExactWhitelistApproved(
       const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
       std::string_view modelId) {
@@ -211,23 +243,10 @@ namespace uos::models::family_latest {
            whitelist->model_ids.end();
   }
 
-  // Catalog and dispatch resolution must filter exact approval before numeric
-  // ordering so a newer unapproved release cannot hide an older approved one.
-  inline std::optional<std::string> latestStableApproved(
-      Family family, const std::vector<std::string>& modelIds,
-      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist) {
-    std::vector<std::string> approved;
-    approved.reserve(modelIds.size());
-    for (const auto& model : modelIds) {
-      if (isExactWhitelistApproved(whitelist, model)) approved.push_back(model);
-    }
-    return latestStable(family, approved);
-  }
-
   inline bool isAliasCatalogVisible(
       const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist,
-      std::string_view aliasId, std::string_view resolvedModelId) {
-    return isExactWhitelistApproved(whitelist, resolvedModelId) && isExactWhitelistApproved(whitelist, aliasId);
+      std::string_view aliasId) {
+    return isExactWhitelistApproved(whitelist, aliasId);
   }
 
   // Codex may normalize a hide+supported_in_api row so direct exact requests
@@ -239,9 +258,7 @@ namespace uos::models::family_latest {
 
   inline bool isEligiblePinnedModel(
       std::string_view provider, Family family, std::string_view modelId,
-      const std::vector<std::string>& visibleModelIds,
-      const std::optional<models::codex_models_whitelist::CodexModelsWhitelist>& whitelist) {
-    if (!isExactWhitelistApproved(whitelist, modelId)) return false;
+      const std::vector<std::string>& visibleModelIds) {
     const auto parsed = matchStableFamily(provider, modelId);
     if (!parsed || parsed->family != family) return false;
     return std::find(visibleModelIds.begin(), visibleModelIds.end(), std::string(modelId)) != visibleModelIds.end();
