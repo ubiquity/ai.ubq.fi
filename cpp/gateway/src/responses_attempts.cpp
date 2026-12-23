@@ -213,6 +213,7 @@ rt::Task<PrimaryResponsesResult> fetchAndPreparePrimaryResponses(json::object bo
     routeOptions.allowedPaidProviders = options.allowedPaidProviders; routeOptions.deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop;
     routeOptions.codexStreamPreflight = codexPreflight;
     routeOptions.orchestratorCandidate = options.orchestratorCandidate;
+    routeOptions.defaultReasoningEffort = options.defaultReasoningEffort;
     auto task = paid_fallback::routing::fetchResponsesWithPaidFallback(body, routeOptions); routed = co_await std::move(task); co_await rt::microtask();
   } catch (...) { error = std::current_exception(); }
   if (error) {

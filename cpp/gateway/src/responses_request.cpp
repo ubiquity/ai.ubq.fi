@@ -152,8 +152,10 @@ rt::Task<ResponsesStep<ResponsesReasoning>> resolveResponsesReasoning(const json
   const auto label = policy::resolveReasoningLabelFromParam(parsed, defaultLabel);
   if (usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->reasoning = label;
   auto value = policy::normalizeReasoningParamForCodex(parsed, modelReasoning);
-  if (!value && !parsed) value = json::object{{"effort", policy::reasoningEffortForCodexRequest(defaultLabel, modelReasoning)}};
-  co_return ResponsesStepOk<ResponsesReasoning>{{label, std::move(instructions), std::move(value)}};
+  std::optional<std::string> defaultReasoningEffort;
+  if (!parsed || !parsed->contains("effort")) defaultReasoningEffort = policy::reasoningEffortForCodexRequest(defaultLabel, modelReasoning);
+  if (!parsed) value = json::object{{"effort", *defaultReasoningEffort}};
+  co_return ResponsesStepOk<ResponsesReasoning>{{label, std::move(instructions), std::move(value), std::move(defaultReasoningEffort)}};
 }
 ResponsesUpstreamBodies buildResponsesUpstreamBodies(const std::string& model, const std::vector<::uos::types::ResponseInputItem>& input,
   const std::optional<std::string>& instructions, const std::optional<json::object>& reasoning, const json::object& rawRecord) {

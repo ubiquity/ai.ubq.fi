@@ -5,6 +5,7 @@
  */
 #include "uos/paid_fallback/claude_code_route.hpp"
 #include "uos/api_key_policy.hpp"
+#include "uos/defaults.hpp"
 #include "uos/http.hpp"
 #include "uos/kv.hpp"
 #include "uos/paid_fallback/health.hpp"
@@ -68,10 +69,17 @@ namespace uos::paid_fallback::claude_code_route {
       const auto* reasoning = rt::get(body, "reasoning");
       return utils::isRecord(reasoning) ? rt::get(*reasoning, "effort") : nullptr;
     }
-    struct NativeCapabilities { bool supportsNativeDisabledThinking = false; std::vector<std::string> nativeReasoningEfforts; };
+    struct NativeCapabilities {
+      bool supportsNativeDisabledThinking = false;
+      std::vector<std::string> nativeReasoningEfforts;
+
+      bool supportsEffort(std::string_view effort) const {
+        if (effort == "none") return supportsNativeDisabledThinking;
+        return std::find(nativeReasoningEfforts.begin(), nativeReasoningEfforts.end(), effort) != nativeReasoningEfforts.end();
+      }
+    };
     rt::Task<NativeCapabilities> nativeCapabilities(std::shared_ptr<rt::Kv> store, accounts::ClaudeCodeAccountBinding account,
-      json::object body, SubscriptionOptions options) {
-      if (!requestedEffort(body)) co_return NativeCapabilities{};
+      SubscriptionOptions options) {
       models::CatalogOptions catalogOptions;
       catalogOptions.kv = store;
       catalogOptions.env = options.env;
@@ -84,6 +92,17 @@ namespace uos::paid_fallback::claude_code_route {
         co_return NativeCapabilities{model.supports_disabled_thinking == true, model.supported_reasoning_levels.value_or(std::vector<std::string>{})};
       co_return NativeCapabilities{};
     }
+    void applyNativeDefaultEffort(json::object& body, const std::string& configured, const NativeCapabilities& capabilities) {
+      const auto* original = rt::getObject(body, "reasoning");
+      auto reasoning = original ? *original : json::object{};
+      if (capabilities.supportsEffort(configured)) reasoning["effort"] = configured;
+      else if (capabilities.supportsEffort(defaults::DEFAULT_REASONING_EFFORT)) reasoning["effort"] = defaults::DEFAULT_REASONING_EFFORT;
+      else if (!capabilities.nativeReasoningEfforts.empty()) reasoning["effort"] = capabilities.nativeReasoningEfforts.front();
+      else if (capabilities.supportsNativeDisabledThinking) reasoning["effort"] = "none";
+      else reasoning.erase("effort");
+      if (reasoning.empty()) body.erase("reasoning");
+      else body["reasoning"] = std::move(reasoning);
+    }
     rt::Task<bool> reasoningProofCurrent(std::shared_ptr<rt::Kv> store, accounts::ClaudeCodeAccountBinding account,
       json::object body, SubscriptionOptions options) {
       rt::Promise<bool> checking(accounts::isClaudeCodeAccountCurrent(store, account));
@@ -91,10 +110,9 @@ namespace uos::paid_fallback::claude_code_route {
       if (!current) co_return false;
       const auto* effort = requestedEffort(body);
       if (!effort) co_return true;
-      rt::Promise<NativeCapabilities> loading(nativeCapabilities(store, account, body, options));
+      rt::Promise<NativeCapabilities> loading(nativeCapabilities(store, account, options));
       const auto capability = co_await loading.wait();
-      if (effort->is_string() && effort->as_string() == "none") co_return capability.supportsNativeDisabledThinking;
-      co_return effort->is_string() && std::find(capability.nativeReasoningEfforts.begin(), capability.nativeReasoningEfforts.end(), std::string(effort->as_string())) != capability.nativeReasoningEfforts.end();
+      co_return effort->is_string() && capability.supportsEffort(std::string_view(effort->as_string()));
     }
     rt::Task<void> recordQuotaOutcome(std::shared_ptr<rt::Kv> store, quota::QuotaOutcome outcome) {
       rt::Promise<std::optional<quota::ClaudeCodeQuotaState>> pending(quota::recordClaudeCodeQuotaOutcome(store, outcome));
@@ -202,8 +220,12 @@ namespace uos::paid_fallback::claude_code_route {
       std::optional<provider::selection::ProviderSelection> selection) {
       rt::Reason failure;
       try {
-        rt::Promise<NativeCapabilities> loading(nativeCapabilities(store, account, body, options));
-        const auto capabilities = co_await loading.wait();
+        NativeCapabilities capabilities;
+        if (options.defaultReasoningEffort || requestedEffort(body)) {
+          rt::Promise<NativeCapabilities> loading(nativeCapabilities(store, account, options));
+          capabilities = co_await loading.wait();
+        } else co_await rt::microtask();
+        if (options.defaultReasoningEffort) applyNativeDefaultEffort(body, *options.defaultReasoningEffort, capabilities);
         claude::ClaudeCodeAuthenticatedFetchOptions fetchOptions;
         fetchOptions.credential = account.credential;
         if (account.workspace) fetchOptions.workspace = provider::claude_code_credentials::ClaudeCodeResolvedWorkspace{

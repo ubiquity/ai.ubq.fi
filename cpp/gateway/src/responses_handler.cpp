@@ -132,7 +132,8 @@ namespace {
     reqs::ResponsesRequestState requestState{
       context ? std::optional(*context) : std::nullopt, std::move(rawRecord), std::move(settings.warnings),
       settings.clientWantsStream, std::move(model.modelRaw), std::move(model.model), std::move(model.modelMetadata),
-      breakpointCount, std::move(reasoning.reasoningLabel), std::move(bodies.codexBody), std::move(bodies.removedProviderBody)};
+      breakpointCount, std::move(reasoning.reasoningLabel), std::move(bodies.codexBody), std::move(bodies.removedProviderBody),
+      std::move(reasoning.defaultReasoningEffort)};
     auto state = std::make_shared<reqs::ResponsesHandlerState>(reqs::ResponsesHandlerState{std::move(requestState), std::move(routing)});
     co_return reqs::ResponsesStepOk<State>{std::move(state)};
   }
@@ -193,7 +194,7 @@ namespace {
       .requestSignal = state->requestInferenceSignal, .downstreamSignal = state->downstreamSignal, .warnings = state->warnings,
       .attemptDeadline = inference_deadline::createStreamSemanticDeadline(state->preHeaderDeadline.signal, rt::Math::ceil(budget)),
       .releaseOnProgress = state->clientWantsStream, .allowedPaidProviders = options.allowedPaidProviders, .deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop,
-      .orchestratorCandidate = static_cast<bool>(options.onOrchestratorSemanticOutput)};
+      .orchestratorCandidate = static_cast<bool>(options.onOrchestratorSemanticOutput), .defaultReasoningEffort = state->defaultReasoningEffort};
     return result;
   }
   rt::Task<std::optional<rt::Response>> runCodexPrimaryAttempt(State state, ResponsesTailOptions options) {

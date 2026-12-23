@@ -1,5 +1,9 @@
 # Gateway decisions
 
+## 2026-12-23 — Direct Claude resolves omitted effort from the selected account catalog
+
+Chat Completions and Responses carry the configured default separately when the caller omits effort. The native Claude route keeps that default if the selected account's current catalog supports it. Otherwise it prefers advertised medium, uses the first advertised adaptive effort when medium is absent, or uses none if disabled thinking is the only supported option. With no current proof for any effort, the native request leaves thinking selection to Anthropic. Explicit unsupported efforts, including none without disabled-thinking support, still fail before transport. The resolved Claude default applies only to the native Claude attempt.
+
 ## 2026-12-23 — Claude Chat instructions and request-local fallback
 
 Chat leaves omitted and empty system instructions out of the Responses projection. The Claude Messages adapter drops empty text from system and developer instructions before placing system blocks or applying cache controls. The orchestrator retries candidate HTTP 400, 413 and 422 rejections before semantic output without changing availability, quota or affinity. If the candidates reject the request, it returns the highest-ranked rejection with its original client status and error fields. Aggregate context exhaustion retains the Codex compaction contract. The gateway still rejects malformed requests before dispatch.
@@ -7,6 +11,14 @@ Chat leaves omitted and empty system instructions out of the Responses projectio
 ## 2026-12-23 — Orchestrator context follows the request
 
 The newest strict stable model in each enabled Claude Code and Codex catalog family competes in Artificial Analysis score order at its raw provider limit. This supersedes the December 22 million-token membership gate. Estimate text prompts before dispatch and skip only a candidate whose known window the estimate exceeds. Try candidates with unknown limits or prompts with opaque content or remote state. An upstream context rejection or candidate-specific translation or input rejection may advance the waterfall before semantic output, without marking the provider unavailable. If every available candidate exceeds context, return `context_length_exceeded` in the existing Codex compaction format for native streaming Responses and as an OpenAI HTTP error for other callers. Context misses preserve existing affinity and, like translation misses, cannot promote a lower-ranked fallback into a new pin. The advertised window is the largest known live pool limit capped at 1,000,000. Cold reads restore the same persisted contract shape and cap legacy values on read.
+
+## 2026-12-23 — Mac gateway deploys sync the owner-local Codex runtime
+
+Every non-dry owner-local macOS gateway deployment now runs an idempotent Codex sync after gateway health is verified, including the already-healthy and restarted-release branches, and before the admin version lookup. `--codex-only` reuses the same lock and sync path without building, extracting, or restarting the gateway; dry-run never touches Codex. Gateway status, activation data, and deployment rollback receipts remain distinct from `$SERVICE/codex-sync-status.json` and its separate log. A missing standalone installation records an explicit deferral without installing anything. When Codex sync fails after a healthy gateway deployment, gateway success remains recorded and the command exits 21 so the outstanding retry is visible.
+
+Before invoking the official updater, the script requires owner-matched, version-aligned `~/.codex/bin/codex` and `~/.codex/packages/standalone/current` targets and an explicit boolean `updater.autoUpdateEnabled: false` in `app-server-daemon/settings.json`. It snapshots the prior standalone target, verifies wrapper and standalone versions before and after `codex update`, and atomically restores and verifies the previous release on updater, target-validation, or unexpected daemon-state failure.
+
+The shared daemon catch-up uses the existing `gui/<uid>/com.openai.codex-remote-daemon` KeepAlive service and signed Deno `codex-daemon-start.ts` launcher. A TERM is sent only to the verified launcher, only from a process independent of every Codex session or daemon descendant, and only after bounded evidence proves no connected client, queued work, recent state mutation, or unfinished turn. Self-descended, busy, or ambiguous state records `deferred` with the daemon untouched. After TERM, bounded polling verifies the replacement launcher and daemon ownership, preconditions, and matching versions. Failure restores the previous release and, only when independently idle and owned, lets the existing supervisor return to it without force kills, new jobs or timers, or unconditional restart nudges. The check runs on every deployment even when the gateway SHA is unchanged.
 
 ## 2026-12-23 — Direct Claude preserves full-detail image tool results
 

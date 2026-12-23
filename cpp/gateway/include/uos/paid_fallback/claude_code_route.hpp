@@ -16,6 +16,8 @@ namespace uos::paid_fallback::claude_code_route {
     const openai_telemetry::UsageContext* usageContext = nullptr;
     provider::claude_code::ClaudeCodeEnvLookup env{};
     provider::claude_code::ClaudeCodeFetch fetcher{};
+    // Present only when the caller omitted an effort.
+    std::optional<std::string> defaultReasoningEffort{};
   };
   struct SubscriptionAttempt {
     openai_telemetry::RoutedResponsesUpstream routed;
