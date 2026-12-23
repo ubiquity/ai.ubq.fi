@@ -1,5 +1,9 @@
 # Gateway decisions
 
+## 2026-12-23 — Claude Chat instructions and request-local fallback
+
+Chat leaves omitted and empty system instructions out of the Responses projection. The Claude Messages adapter drops empty text from system and developer instructions before placing system blocks or applying cache controls. The orchestrator retries candidate HTTP 400, 413 and 422 rejections before semantic output without changing availability, quota or affinity. If the candidates reject the request, it returns the highest-ranked rejection with its original client status and error fields. Aggregate context exhaustion retains the Codex compaction contract. The gateway still rejects malformed requests before dispatch.
+
 ## 2026-12-23 — Orchestrator context follows the request
 
 The newest strict stable model in each enabled Claude Code and Codex catalog family competes in Artificial Analysis score order at its raw provider limit. This supersedes the December 22 million-token membership gate. Estimate text prompts before dispatch and skip only a candidate whose known window the estimate exceeds. Try candidates with unknown limits or prompts with opaque content or remote state. An upstream context rejection or candidate-specific translation or input rejection may advance the waterfall before semantic output, without marking the provider unavailable. If every available candidate exceeds context, return `context_length_exceeded` in the existing Codex compaction format for native streaming Responses and as an OpenAI HTTP error for other callers. Context misses preserve existing affinity and, like translation misses, cannot promote a lower-ranked fallback into a new pin. The advertised window is the largest known live pool limit capped at 1,000,000. Cold reads restore the same persisted contract shape and cap legacy values on read.

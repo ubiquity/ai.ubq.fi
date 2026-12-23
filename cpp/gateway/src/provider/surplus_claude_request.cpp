@@ -189,6 +189,7 @@ namespace uos::provider::surplus_claude_request {
       if (equals(role, "system") || equals(role, "developer")) {
         for (const JsonRecord& block : *blocks)
           if (!equals(rt::get(block, "type"), "text")) return false;
+        std::erase_if(*blocks, [](const JsonRecord& block) { return rt::getString(block, "text") == ""; });
         if (midConversationSystem && !messages.empty() && !blocks->empty()) {
           appendMessage(messages, "system", std::move(*blocks));
         } else {
@@ -1083,6 +1084,7 @@ namespace uos::provider::surplus_claude_request {
     if (!system) return fail("instructions:unsupported");
     for (const JsonRecord& block : *system)
       if (!equals(rt::get(block, "type"), "text")) return fail("instructions:unsupported");
+    std::erase_if(*system, [](const JsonRecord& block) { return rt::getString(block, "text") == ""; });
     std::optional<ToolProjection> projection = nativeTools(rt::get(body, "tools"), options.omitHostedWebSearch == true);
     if (!projection) return fail("tools:unsupported_declaration");
     projection->directClaude = options.provider == "claude_code";

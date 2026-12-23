@@ -36,6 +36,11 @@ namespace uos::codex::index {
       drivers.reselectionRequested = [context]() { return context->activeReselectionRequested; };
       drivers.advanceReselection = ctx->advanceActiveReselection;
       drivers.exhaustedResponse = ctx->exhaustedCodexDispatchResponse;
+      if (!ctx->options.learnModelUnavailable) {
+        drivers.classifyModelUnavailable = [](rt::Response) -> rt::Task<std::optional<dispatch::CodexModelUnavailableAttempt>> {
+          co_return std::nullopt;
+        };
+      }
       rt::Promise<rt::Response> running(dispatch::runCodexSerialAdmissionLoop(std::move(drivers)));
       rt::Response response = co_await running.wait();
       co_return response;

@@ -20,6 +20,7 @@ namespace uos::paid_fallback::routing {
     std::optional<std::vector<std::string>> allowedPaidProviders{};
     std::optional<std::string> deepSeekWaterfallPaidHop{};
     std::shared_ptr<CodexStreamPreflight> codexStreamPreflight{};
+    bool orchestratorCandidate = false;
   };
   rt::Task<openai_telemetry::RoutedResponsesUpstream> fetchResponsesWithPaidFallback(json::object body,
     FetchResponsesWithPaidFallbackOptions options);

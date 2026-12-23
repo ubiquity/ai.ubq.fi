@@ -276,7 +276,7 @@ namespace uos::synthetic::orchestrator {
     return result;
   }
 
-  enum class FailureClass { rate_limit, auth, model_not_found, upstream, context_window, translation, transport, stream, client };
+  enum class FailureClass { rate_limit, auth, model_not_found, upstream, context_window, translation, request_rejected, transport, stream, client };
 
   inline std::string failureClassName(FailureClass value) {
     switch (value) {
@@ -286,6 +286,7 @@ namespace uos::synthetic::orchestrator {
       case FailureClass::upstream: return "upstream";
       case FailureClass::context_window: return "context_window";
       case FailureClass::translation: return "translation";
+      case FailureClass::request_rejected: return "request_rejected";
       case FailureClass::transport: return "transport";
       case FailureClass::stream: return "stream";
       case FailureClass::client: return "client";
@@ -322,6 +323,22 @@ namespace uos::synthetic::orchestrator {
     return std::nullopt;
   }
 
+  inline bool isRequestRejectionStatus(double status) {
+    return status == 400 || status == 413 || status == 422;
+  }
+
+  inline std::optional<double> streamRequestRejectionStatus(const json::object& error, const json::object& event) {
+    for (const auto* record : {&error, &event}) {
+      for (const auto* field : {"status", "status_code"}) {
+        if (const auto status = rt::getNumber(*record, field))
+          return isRequestRejectionStatus(*status) ? status : std::nullopt;
+      }
+    }
+    if (requestFailureCode(error) || rt::getString(error, "code") == "invalid_request_error" ||
+        rt::getString(error, "type") == "invalid_request_error") return 400;
+    return std::nullopt;
+  }
+
   inline FailureClass failureClassForStatus(double status, std::string_view errorCode) {
     // The provider error code is authoritative when a provider maps a sign-in
     // or quota failure onto an HTTP status that would otherwise look generic.
@@ -336,11 +353,16 @@ namespace uos::synthetic::orchestrator {
     if (status == 404) return FailureClass::upstream;
     if (status == 402 || status == 429) return FailureClass::rate_limit;
     if (status == 408 || status >= 500) return FailureClass::upstream;
-    if (status == 400 || status == 413 || status == 422) {
+    if (isRequestRejectionStatus(status)) {
       if (errorCode == CONTEXT_LENGTH_EXCEEDED) return FailureClass::context_window;
       if (isTranslationErrorCode(errorCode)) return FailureClass::translation;
+      return FailureClass::request_rejected;
     }
     return FailureClass::client;
+  }
+
+  inline bool isRequestFailure(FailureClass failure) {
+    return failure == FailureClass::context_window || failure == FailureClass::translation || failure == FailureClass::request_rejected;
   }
 
   enum class AttemptDisposition { delivered, retry, client_error, committed_failure };

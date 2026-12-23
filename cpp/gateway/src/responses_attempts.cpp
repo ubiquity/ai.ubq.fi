@@ -74,12 +74,14 @@ bool isEligibleResponsesAttemptStatus(const rt::Response& response) { return res
 std::optional<rt::Response> orchestratorRequestRejection(const rs::ResponsesStreamEvent& event, const rt::Headers& headers) {
   const auto* error = rs::responsesFailurePayload(event);
   if (!error) return std::nullopt;
-  const auto code = synthetic::orchestrator::requestFailureCode(*error);
-  if (!code) return std::nullopt;
+  const auto status = synthetic::orchestrator::streamRequestRejectionStatus(*error, event.value);
+  if (!status) return std::nullopt;
+  const auto type = rt::getString(*error, "type").value_or("invalid_request_error");
+  const auto code = rt::getString(*error, "code").value_or(type);
   rt::Headers result;
   if (const auto provider = headers.get("x-uos-upstream")) result.set("x-uos-upstream", *provider);
-  return http::openaiError(400, std::string(rt::getString(*error, "message").value_or("The candidate rejected the request.")),
-                           std::string(*code), {.param = utils::getString(rt::get(*error, "param")), .headers = std::move(result)});
+  return http::openaiError(*status, std::string(rt::getString(*error, "message").value_or("The candidate rejected the request.")),
+                           std::string(code), {.type = std::string(type), .param = utils::getString(rt::get(*error, "param")), .headers = std::move(result)});
 }
 std::optional<rs::ResponsesStreamFailureKind> failureKindForResponsesAttemptTrigger(const ResponsesAttemptTrigger& trigger) {
   if (trigger == "http_4xx") return "upstream_http_4xx";
@@ -210,6 +212,7 @@ rt::Task<PrimaryResponsesResult> fetchAndPreparePrimaryResponses(json::object bo
     routeOptions.signal = deadline.signal; routeOptions.fallbackSignal = options.fallbackSignal;
     routeOptions.allowedPaidProviders = options.allowedPaidProviders; routeOptions.deepSeekWaterfallPaidHop = options.deepSeekWaterfallPaidHop;
     routeOptions.codexStreamPreflight = codexPreflight;
+    routeOptions.orchestratorCandidate = options.orchestratorCandidate;
     auto task = paid_fallback::routing::fetchResponsesWithPaidFallback(body, routeOptions); routed = co_await std::move(task); co_await rt::microtask();
   } catch (...) { error = std::current_exception(); }
   if (error) {

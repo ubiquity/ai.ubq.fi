@@ -148,7 +148,7 @@ namespace {
       result.input.insert(result.input.end(), message.input.begin(), message.input.end());
     }
     if (result.input.empty()) result.input.emplace_back(::uos::types::ResponseMessageItem{"user", {::uos::types::MessageContentItemInputText{""}}});
-    if (!preserve) result.instructions = rt::trim(rt::join(parts, "\n\n"));
+    if (!parts.empty()) result.instructions = rt::join(parts, "\n\n");
     const auto error = policy::validateKnownUnsupportedPromptCacheUse(model.modelRaw, options.modelMetadata, raw, result.input, "messages"); if (error) return NotOk{*error};
     return result;
   }

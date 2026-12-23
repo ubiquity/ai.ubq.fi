@@ -159,8 +159,9 @@ namespace {
     }
     if (preflight->prepared->semantic || !preflight->prepared->terminal) co_return std::nullopt;
     if (preflight->waitForSemanticOutput) {
-      const auto* failure = rs::responsesFailurePayload(*preflight->prepared->terminal);
-      if (failure && synthetic::orchestrator::requestFailureCode(*failure)) co_return std::nullopt;
+      const auto& terminal = *preflight->prepared->terminal;
+      const auto* failure = rs::responsesFailurePayload(terminal);
+      if (failure && synthetic::orchestrator::streamRequestRejectionStatus(*failure, terminal.value)) co_return std::nullopt;
       // Ordinary Codex would already have released the stream at progress.
       const auto& buffered = preflight->prepared->buffered;
       if (std::any_of(buffered.begin(), buffered.end(), fs::responsesEventReportsProgress)) co_return std::nullopt;
@@ -194,6 +195,7 @@ namespace {
       }
       fetchOptions.beforeDispatch = std::function<rt::Task<std::optional<api_key_policy::ApiKeyProviderDispatch>>()>([context = options.usageContext] { return beforeDispatch(context, "chatgpt_codex"); });
       fetchOptions.bankedReset = openai::codexBankedResetOptionsForTest; if (options.usageContext) fetchOptions.sentinelUpstreamRecorder = options.usageContext->sentinelUpstreamRecorder;
+      fetchOptions.learnModelUnavailable = !options.orchestratorCandidate;
       if (options.codexStreamPreflight) {
         const auto context = options.usageContext ? std::optional(*options.usageContext) : std::nullopt;
         fetchOptions.streamRetry = codex::dispatch::CodexStreamRetryHooks{

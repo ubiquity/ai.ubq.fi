@@ -86,9 +86,10 @@ namespace {
                         {.status = 429, .headers = rt::Headers{{"content-type", "application/json"}, {"retry-after", "60"}}});
   }
 
-  rt::Response clientError() {
-    return rt::Response(R"({"error":{"message":"invalid request","type":"invalid_request_error","code":"invalid_request_error"}})",
-                        {.status = 400, .headers = rt::Headers{{"content-type", "application/json"}}});
+  rt::Response providerRequestError(int status, std::string message, std::string code) {
+    return rt::Response::json(json::object{{"error", json::object{
+      {"message", std::move(message)}, {"type", "invalid_request_error"}, {"code", std::move(code)}, {"param", "input"}}}},
+      rt::ResponseInit{.status = status});
   }
 
   std::string event(std::string_view type, json::object body) {
@@ -663,23 +664,80 @@ ASYNC_TEST("orchestrator handler: 429 falls through and the second turn keeps th
   co_await rt::sleep(1);
 }
 
-ASYNC_TEST("orchestrator handler: a generic client error is returned once") {
+ASYNC_TEST("orchestrator handler: unrecognized request errors fall through on Responses and Chat") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
-  FakeUpstream upstream([](const std::string& model, const json::object&) {
-    if (model == ASTRA) return clientError();
-    if (model == SOL) return servedSse(model);
-    return rt::Response("unexpected model", {.status = 400});
+  int rejectionStatus = 400;
+  FakeUpstream upstream([&](const std::string& model, const json::object&) {
+    if (model == ASTRA) return providerRequestError(rejectionStatus, "fixture refusal", "unclassified_fixture");
+    return servedSse(model);
   });
   const rt::GlobalFetchOverride fetch(upstream.fetch);
 
-  auto context = paid_context("orchestrator-client-error");
-  auto task = uos::responses_handler::handleResponses(request("orchestrator-client-error", "medium"), &context);
-  const auto response = co_await std::move(task);
-  EXPECT_EQ(response.status(), 400);
-  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA)}));
+  for (const int status : {400, 413, 422}) {
+    rejectionStatus = status;
+    for (const bool chat : {false, true}) {
+      const auto key = std::string(chat ? "chat-" : "responses-") + std::to_string(status);
+      auto context = paid_context(key);
+      const json::object body{{"model", orchestrator::MODEL_ID}, {"prompt_cache_key", key},
+                              {"messages", json::array{json::object{{"role", "user"}, {"content", "hello"}}}}};
+      const rt::Request chatRequest("https://ai.ubq.fi/v1/chat/completions",
+        {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+      upstream.models.clear();
+      auto task = chat ? uos::chat::envelope::handleChatCompletions(chatRequest, &context)
+                       : uos::responses_handler::handleResponses(request(key, "medium"), &context);
+      const auto response = co_await std::move(task);
+      ASSERT_EQ(response.status(), 200);
+      EXPECT((co_await response.text()).find("SOL_SERVED") != std::string::npos);
+      EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA), std::string(SOL)}));
+      const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+      ASSERT(telemetry && telemetry->orchestratorDecision);
+      EXPECT_EQ(telemetry->orchestratorDecision->candidates[0].reason, "request_rejected");
+      EXPECT(!orchestrator::conversationPin(key, rt::dateNow()));
+    }
+  }
+  EXPECT((co_await orchestrator::loadCooldowns()).empty());
   EXPECT(upstream.paid.empty());
-  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("orchestrator handler: all client rejections return the original highest-ranked error") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    return model == ASTRA ? providerRequestError(413, "astra refusal", "astra_original")
+                          : providerRequestError(422, "sol refusal", "sol_original");
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  auto context = paid_context("all-client-errors");
+  orchestrator::recordConversationPin("all-client-errors", SOL, rt::dateNow());
+  const auto response = co_await uos::responses_handler::handleResponses(request("all-client-errors", "medium"), &context);
+  EXPECT_EQ(response.status(), 413);
+  const auto body = co_await response.json();
+  const auto* error = rt::getObject(body, "error");
+  ASSERT(error);
+  EXPECT_EQ(rt::getString(*error, "message"), "astra refusal");
+  EXPECT_EQ(rt::getString(*error, "code"), "astra_original");
+  EXPECT_EQ(rt::getString(*error, "type"), "invalid_request_error");
+  EXPECT_EQ(rt::getString(*error, "param"), "input");
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(SOL), std::string(ASTRA)}));
+  EXPECT_EQ(orchestrator::conversationPin("all-client-errors", rt::dateNow()), std::optional<std::string>(SOL));
+  EXPECT((co_await orchestrator::loadCooldowns()).empty());
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("orchestrator handler: malformed request input stops at gateway validation") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const json::object body{{"model", orchestrator::MODEL_ID}, {"input", false}, {"stream", true}};
+  const rt::Request req("https://ai.ubq.fi/v1/responses",
+    {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  auto context = paid_context("malformed");
+  const auto response = co_await uos::responses_handler::handleResponses(req, &context);
+  EXPECT_EQ(response.status(), 400);
+  EXPECT(!response.headers().get("x-uos-orchestrator-attempts"));
+  EXPECT(upstream.models.empty());
 }
 
 ASYNC_TEST("orchestrator handler: a model absent from the full catalog is skipped with a model_not_found cooldown") {
@@ -3776,5 +3834,47 @@ ASYNC_TEST("orchestrator handler: buffered Responses never retries a context fai
   EXPECT_EQ(response.status(), 502);
   EXPECT((co_await response.text()).find("context_length_exceeded") != std::string::npos);
   EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA)}));
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("Claude Chat omits empty system blocks for direct and orchestrated requests") {
+  static constexpr std::string_view MODEL = "claude-opus-5-6";
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  co_await seedOrchestratorRanking(fixture, {{"claude-opus-5-6", 65}, {"gpt-6-3-astra", 61}}, rt::dateNow());
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {std::string(MODEL)};
+  std::vector<json::object> nativeBodies;
+  upstream.claude_handler = [&](const json::object& body) {
+    nativeBodies.push_back(body);
+    if (const auto* system = rt::getArray(body, "system")) {
+      for (const auto& block : *system) if (rt::getString(block, "text") == "")
+        return providerRequestError(400, "system: text content blocks must be non-empty", "invalid_request_error");
+    }
+    return claudeServedSse(MODEL, "CLAUDE_CHAT_OK");
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  for (const auto model : {MODEL, orchestrator::MODEL_ID}) {
+    for (const bool emptySystem : {false, true}) {
+      json::array messages;
+      if (emptySystem) messages.push_back(json::object{{"role", "system"}, {"content", ""}});
+      messages.push_back(json::object{{"role", "user"}, {"content", "hello"}});
+      const json::object body{{"model", model}, {"messages", std::move(messages)}};
+      const rt::Request req("https://ai.ubq.fi/v1/chat/completions",
+        {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+      auto context = paid_context("claude-chat-no-system-text");
+      const auto response = co_await uos::chat::envelope::handleChatCompletions(req, &context);
+      ASSERT_EQ(response.status(), 200);
+      EXPECT((co_await response.text()).find("CLAUDE_CHAT_OK") != std::string::npos);
+      ASSERT(!nativeBodies.empty());
+      EXPECT_EQ(rt::getString(nativeBodies.back(), "model"), MODEL);
+      if (const auto* system = rt::getArray(nativeBodies.back(), "system")) {
+        EXPECT(!system->empty());
+        for (const auto& block : *system) EXPECT(!rt::getString(block, "text").value_or("").empty());
+      }
+    }
+  }
+  EXPECT_EQ(nativeBodies.size(), std::size_t{4});
+  EXPECT(upstream.models.empty());
   EXPECT(upstream.paid.empty());
 }

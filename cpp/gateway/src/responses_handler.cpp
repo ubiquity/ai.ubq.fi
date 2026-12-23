@@ -483,6 +483,17 @@ namespace {
     }
     const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
     if (synthetic::orchestrator::isOrchestratorModel(requested)) {
+      const auto stream = reqs::resolveResponsesStreamSettings(rawRecord, rawRecord);
+      if (const auto* error = std::get_if<reqs::ResponsesStepNotOk>(&stream)) co_return error->response;
+      if (const auto input = reqs::normalizeResponsesInput(rt::get(rawRecord, "input"));
+          std::holds_alternative<reqs::ResponsesStepNotOk>(input))
+        co_return std::get<reqs::ResponsesStepNotOk>(input).response;
+      const auto* instructions = rt::get(rawRecord, "instructions");
+      if (!rt::isNullish(instructions) && !instructions->is_string())
+        co_return http::openaiError(400, "instructions must be a string", "invalid_request_error", {.param = "instructions"});
+      const auto reasoning = request_policy::parseReasoningParam(rt::get(rawRecord, "reasoning"));
+      if (const auto* error = std::get_if<request_policy::ParseFieldNotOk>(&reasoning))
+        co_return http::openaiError(400, error->message, "invalid_request_error", {.param = "reasoning"});
       auto task = synthetic::orchestrator::handleOrchestratorResponses(req, std::move(rawRecord), dispatch);
       co_return co_await std::move(task);
     }
@@ -1082,7 +1093,7 @@ namespace {
       const auto text = co_await clone.text();
       const auto payload = rt::jsonParse(text);
       if (const auto* error = rt::getObject(payload, "error")) {
-        if (response.status() == 400 || response.status() == 413 || response.status() == 422) {
+        if (isRequestRejectionStatus(response.status())) {
           if (const auto code = requestFailureCode(*error)) co_return std::string(*code);
         }
         if (const auto code = rt::getString(*error, "code")) co_return std::string(*code);
@@ -1122,7 +1133,8 @@ namespace {
       co_await rt::microtask();
       if (rejection) {
         const auto code = co_await responseErrorCode(*rejection);
-        co_return Gated{false, std::move(*rejection), failureClassForStatus(400, code)};
+        const auto failure = failureClassForStatus(rejection->status(), code);
+        co_return Gated{false, std::move(*rejection), failure};
       }
       co_return Gated{false, std::move(response)};
     }
@@ -1567,6 +1579,8 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     return candidates.size();
   };
   std::optional<std::size_t> highestRequestFailureRank;
+  struct RankedRejection { std::size_t rank; std::string provider; rt::Response response; };
+  std::optional<RankedRejection> highestRejection;
   std::size_t context_misses = 0;
   bool pinned_context_miss = false;
   std::optional<double> unpinned_prompt_tokens;
@@ -1651,16 +1665,13 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       throw;
     }
     Attempt& attempt = *attempt_value;
-    if (attempt.failure_class != FailureClass::context_window || attempt.disposition == AttemptDisposition::committed_failure)
-      final_response = std::move(attempt.response);
-
     std::string token;
     if (attempt.disposition != AttemptDisposition::delivered) {
       token = model + ":" + failureClassName(attempt.failure_class);
       attempts.push_back(token);
       mark_candidate(plan_index, "attempted", failureClassName(attempt.failure_class));
       openai_telemetry::recordAttemptedProvider(usageContext, token);
-      if (attempt.failure_class == FailureClass::translation || attempt.failure_class == FailureClass::context_window)
+      if (isRequestFailure(attempt.failure_class) && attempt.disposition == AttemptDisposition::retry)
         rememberRequestFailure(model, attempt.failure_class);
     }
 
@@ -1678,17 +1689,23 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
         if (fallback_reason) telemetry->fallbackReason = fallback_reason;
         if (telemetry->orchestratorDecision) telemetry->orchestratorDecision->servedModel = model;
       }
-      co_return decorate(std::move(*final_response), MODEL_ID, model, attempts, providerRoute(candidate_value->provider));
+      co_return decorate(std::move(attempt.response), MODEL_ID, model, attempts, providerRoute(candidate_value->provider));
     }
     if (attempt.disposition == AttemptDisposition::client_error || attempt.disposition == AttemptDisposition::committed_failure) {
-      co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, providerRoute(candidate_value->provider));
+      co_return decorate(std::move(attempt.response), MODEL_ID, "", attempts, providerRoute(candidate_value->provider));
     }
     if (!fallback_reason) fallback_reason = "orchestrator:" + token;
-    if (attempt.recordSharedCooldown && attempt.failure_class != FailureClass::context_window && attempt.failure_class != FailureClass::translation) {
-      const auto headers = final_response ? final_response->headers() : rt::Headers{};
-      std::optional<std::string> generation;
-      if (attempt.failure_class == FailureClass::auth) generation = co_await providerGeneration(*candidate_value);
-      co_await suppressCandidate(*candidate_value, attempt.failure_class, headers, rt::dateNow(), std::move(generation));
+    if (isRequestFailure(attempt.failure_class)) {
+      const auto rank = candidateRank(model);
+      if (!attempt.response.ok() && (!highestRejection || rank < highestRejection->rank))
+        highestRejection = RankedRejection{rank, providerRoute(candidate_value->provider), std::move(attempt.response)};
+    } else {
+      if (attempt.recordSharedCooldown) {
+        std::optional<std::string> generation;
+        if (attempt.failure_class == FailureClass::auth) generation = co_await providerGeneration(*candidate_value);
+        co_await suppressCandidate(*candidate_value, attempt.failure_class, attempt.response.headers(), rt::dateNow(), std::move(generation));
+      }
+      final_response = std::move(attempt.response);
     }
     first_attempt = false;
   }
@@ -1706,6 +1723,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     co_return decorate(std::move(response), MODEL_ID, "", attempts, "");
   }
   if (final_response) co_return decorate(std::move(*final_response), MODEL_ID, "", attempts, "");
+  if (highestRejection) co_return decorate(std::move(highestRejection->response), MODEL_ID, "", attempts, highestRejection->provider);
   if (earliest_retry_ms > rt::dateNow()) co_return coolingDownResponse(earliest_retry_ms);
   co_return decorate(unavailableResponse(), MODEL_ID, "", attempts, "");
 }

@@ -212,7 +212,7 @@ TEST("orchestrator: provider codes outrank generic HTTP status classes") {
   EXPECT(orchestrator::failureClassForStatus(400, "context_length_exceeded") == FailureClass::context_window);
   EXPECT(orchestrator::failureClassForStatus(429, "context_length_exceeded") == FailureClass::rate_limit);
   EXPECT_EQ(orchestrator::cooldownDurationMs(FailureClass::context_window), 0.0);
-  EXPECT(orchestrator::failureClassForStatus(400, "invalid_request_error") == FailureClass::client);
+  EXPECT(orchestrator::failureClassForStatus(400, "invalid_request_error") == FailureClass::request_rejected);
   EXPECT_EQ(orchestrator::failureClassName(FailureClass::model_not_found), std::string("model_not_found"));
   EXPECT_EQ(orchestrator::failureClassName(FailureClass::rate_limit), std::string("rate_limit"));
   const rt::Headers headers{{"retry-after", "3600"}};
@@ -242,7 +242,11 @@ TEST("orchestrator: fallback classification stops at commitment and passes clien
   EXPECT(orchestrator::attemptDisposition(503, "", false) == D::retry);
   EXPECT(orchestrator::attemptDisposition(404, "", false) == D::retry);
   EXPECT(orchestrator::attemptDisposition(400, "claude_code_request_invalid", false) == D::retry);
-  EXPECT(orchestrator::attemptDisposition(400, "invalid_request_error", false) == D::client_error);
+  EXPECT(orchestrator::attemptDisposition(400, "invalid_request_error", false) == D::retry);
+  EXPECT(orchestrator::attemptDisposition(413, "opaque_error", false) == D::retry);
+  EXPECT(orchestrator::attemptDisposition(422, "opaque_error", false) == D::retry);
+  EXPECT(orchestrator::attemptDisposition(409, "", false) == D::client_error);
+  EXPECT(orchestrator::attemptDisposition(400, "opaque_error", true) == D::committed_failure);
   EXPECT(orchestrator::attemptDisposition(500, "", true) == D::committed_failure);
   EXPECT(orchestrator::attemptDisposition(200, "", true) == D::delivered);
 }
