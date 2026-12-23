@@ -978,7 +978,9 @@ namespace uos::provider::surplus_claude_request {
         .model = rt::toString(rt::get(body, "model")),
       };
       anthropic_replay::ReplayRestoreDiagnostic diagnostic;
-      const std::optional<std::vector<ClaudeNativeReplayEntry>> entries = anthropic_replay::restoreAnthropicReplayForRequest(input->get_array(), context, &diagnostic);
+      const std::optional<std::vector<ClaudeNativeReplayEntry>> entries = projection.directClaude
+        ? anthropic_replay::restoreAnthropicReplayForRequest(input->get_array(), context, &diagnostic)
+        : anthropic_replay::restoreAnthropicReplay(input->get_array(), context);
       if (!entries) {
         setFailure(failureReason, diagnostic.failure_reason.empty() ? "replay:restore_failed" : diagnostic.failure_reason);
         return std::nullopt;

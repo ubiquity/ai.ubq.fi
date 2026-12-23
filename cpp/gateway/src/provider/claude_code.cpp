@@ -154,7 +154,7 @@ namespace uos::provider::claude_code {
       };
       struct HistoricalFunctionOutput {
         std::optional<json::value> visible;
-        std::vector<json::value> ordered;
+        std::vector<json::value> ordered{};
         bool hasImages = false;
       };
       const auto historicalFunctionOutput = [&](const json::value* value) -> std::optional<HistoricalFunctionOutput> {
