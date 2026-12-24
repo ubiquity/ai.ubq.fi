@@ -581,13 +581,21 @@ ASYNC_TEST("/v1/models hides the models of a switched-off provider") {
   const auto database = std::make_shared<SelectionKv>(); Fixture fixture(database);
   rt::env::set("DEEPSEEK_API_KEY", "fixture-deepseek-key"); rt::env::set("CEREBRAS_API_KEY", "fixture-cerebras-key"); rt::env::set("LITHOSAI_API_KEY", "fixture-lithos-key"); rt::env::set("OPENROUTER_API_KEY", "fixture-openrouter-key");
   seedCodexSnapshot(*database, {"gpt-5.6-sol"});
-  std::vector<std::string> every{"gpt-5.6-sol", "gpt-oss-120b", "qwen-3.8-27b"}; appendIds(every, uos::deepseek::index::DEEPSEEK_OFFICIAL_MODEL_IDS); appendIds(every, uos::provider::lithos::LITHOS_MODEL_IDS); every.push_back(std::string(uos::deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID)); every.push_back("typesafe/jev-latest");
+  std::vector<std::string> every{"gpt-5.6-sol", "gpt-oss-120b", "qwen-3.8-27b"};
+  appendIds(every, uos::deepseek::index::DEEPSEEK_OFFICIAL_MODEL_IDS);
+  appendIds(every, uos::provider::lithos::LITHOS_MODEL_IDS);
+  every.emplace_back(uos::deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID);
+  every.emplace_back("ubiquity/worker");
+  every.emplace_back("typesafe/jev-latest");
   AWAIT(unfiltered, listModelIds()); EXPECT_EQ(unfiltered, every);
   database->seedSelection({"deepseek", "cerebras"}); sel::resetProviderSelectionCacheForTest();
   std::vector<std::string> direct{"gpt-oss-120b", "qwen-3.8-27b"}; appendIds(direct, uos::deepseek::index::DEEPSEEK_OFFICIAL_MODEL_IDS);
   AWAIT(narrowed, listModelIds()); EXPECT_EQ(narrowed, direct);
-  database->seedSelection({"deepseek", "cerebras", "ubiquity"}); sel::resetProviderSelectionCacheForTest(); direct.push_back(std::string(uos::deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID));
-  AWAIT(gateway, listModelIds()); EXPECT_EQ(gateway, direct);
+  database->seedSelection({"deepseek", "cerebras", "ubiquity"}); sel::resetProviderSelectionCacheForTest();
+  auto withGateway = direct;
+  withGateway.emplace_back(uos::deepseek::waterfall::DEEPSEEK_WATERFALL_MODEL_ID);
+  withGateway.emplace_back("ubiquity/worker");
+  AWAIT(gateway, listModelIds()); EXPECT_EQ(gateway, withGateway);
   database->seedSelection({"codex"}); sel::resetProviderSelectionCacheForTest(); AWAIT(codexOnly, listModelIds()); EXPECT_EQ(codexOnly, (std::vector<std::string>{"gpt-5.6-sol"}));
 }
 ASYNC_TEST("a switched-off Lithos provider leaves an explicit Responses id to availability checks") {
