@@ -132,7 +132,7 @@ namespace stock {
   std::vector<std::string> providers(const Harness& harness){std::vector<std::string> result;for(const auto& call:harness.calls)result.push_back(call.provider);return result;}
   struct LeaseExpiry {
     std::function<double()> now=rt::globalDateNow();rt::SetTimeoutFunction timer=rt::globalSetTimeout();std::shared_ptr<bool> expired=std::make_shared<bool>(false);std::shared_ptr<std::function<void()>> callback=std::make_shared<std::function<void()>>();std::shared_ptr<std::optional<rt::Timeout>> lease=std::make_shared<std::optional<rt::Timeout>>();
-    LeaseExpiry(){rt::globalDateNow()=[prior=now,expired=expired]{return prior()+(*expired?uos::kernel::quota_v2::KERNEL_QUOTA_RESERVATION_LEASE_MS+1:0);};rt::globalSetTimeout()=[prior=timer,callback=callback,lease=lease](std::function<void()> handler,double timeout){if(timeout>=uos::kernel::quota_v2::KERNEL_QUOTA_RESERVATION_LEASE_MS-1'000){*callback=handler;*lease=prior([]{},timeout);return **lease;}return prior(std::move(handler),timeout);};}
+    LeaseExpiry(){rt::globalDateNow()=[prior=now,expired=expired]{return prior()+(*expired?uos::kernel::quota_v2::KERNEL_QUOTA_RESERVATION_LEASE_MS+1:0);};rt::globalSetTimeout()=[prior=timer,callback=callback,lease=lease](std::function<void()> handler,double timeout){if(timeout>=uos::kernel::quota_v2::KERNEL_QUOTA_RESERVATION_LEASE_MS-1'000&&timeout<=uos::kernel::quota_v2::KERNEL_QUOTA_RESERVATION_LEASE_MS+1'000){*callback=handler;*lease=prior([]{},timeout);return **lease;}return prior(std::move(handler),timeout);};}
     void expire(){*expired=true;if(*callback)(*callback)();}
     ~LeaseExpiry(){if(*lease)rt::clearTimeout(**lease);rt::globalDateNow()=now;rt::globalSetTimeout()=timer;}
   };

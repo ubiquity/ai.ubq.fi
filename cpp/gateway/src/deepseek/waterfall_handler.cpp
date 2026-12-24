@@ -8,6 +8,7 @@
 #include "uos/provider/metered_access.hpp"
 #include "uos/provider/presentation.hpp"
 #include "uos/http.hpp"
+#include "uos/openai.hpp"
 #include "uos/responses_failover_stream.hpp"
 #include "uos/responses_replay.hpp"
 #include "uos/responses_stream.hpp"
@@ -116,9 +117,10 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
   plan = std::move(allowedPlan);
   const DeepSeekWaterfallPaidTail paidTail = options.paidTail ? options.paidTail : DeepSeekWaterfallPaidTail([](rt::Request request, const json::object& record, const ::uos::types::ResponsesRequest& body, const openai_telemetry::UsageContext* context, const responses_handler::ResponsesTailOptions& tailOptions) { return responses_handler::runOrdinaryResponsesTail(request, record, body, context, tailOptions); });
   const auto dispatch = options.dispatch ? options.dispatch : defaultDispatchFor(paidTail);
+  const auto downstreamSignal = openai::downstreamSignalFor(req, usageContext);
   std::vector<std::string> attempted; std::optional<std::string> fallbackReason; auto finalResponse = unavailableResponse();
   for (const auto& provider : plan) {
-    if (req.signal().aborted()) break;
+    if (req.signal().aborted() || downstreamSignal.aborted()) break;
     auto task = attemptHop(dispatch, provider, modelFor(aliases.models, provider), req, rawRecord, rawBody, usageContext); rt::Promise<HopResult> pending(std::move(task)); const auto result = co_await pending.wait();
     attempted.push_back(provider); openai_telemetry::recordAttemptedProvider(usageContext, provider); finalResponse = result.response; if (result.delivered) break;
     if (!fallbackReason) fallbackReason = wf::deepSeekWaterfallFailureReason(provider, result.failure);
