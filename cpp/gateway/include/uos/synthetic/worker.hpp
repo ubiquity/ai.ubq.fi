@@ -109,9 +109,16 @@ namespace uos::synthetic::worker {
         if (!slug || !score || *score <= 0) continue;
         const auto key = benchmarkKeyFromAaSlug(*slug);
         if (!key) continue;
-        auto speed = rt::getNumber(row, "median_output_speed_tokens_per_second");
-        if (speed && (!usableMeasurement(*speed) || *speed == 0)) speed.reset();
-        insertBenchmark(result, *key, {*score, speed});
+        const auto positive = [](const json::object* object, std::string_view field) {
+          auto value = object ? rt::getNumber(*object, field) : std::nullopt;
+          if (value && (!usableMeasurement(*value) || *value == 0)) value.reset();
+          return value;
+        };
+        auto speed = positive(rt::getObject(row, "performance"), "median_output_tokens_per_second");
+        if (!speed) speed = positive(rt::getObject(row, "performance_v3"), "mean_output_tokens_per_second");
+        const auto* cost = rt::getObject(row, "artificial_analysis_intelligence_index_cost");
+        const auto costPerTask = positive(cost ? rt::getObject(*cost, "cost_per_task") : nullptr, "total_cost");
+        insertBenchmark(result, *key, {*score, speed, costPerTask});
       }
     }
     return result;

@@ -15,7 +15,9 @@ TEST("worker policy: exact benchmark versions and effort suffixes outrank generi
   const auto row = [](std::string_view slug, double intelligence, double speed) {
     return json::object{{"slug", slug},
       {"evaluations", json::object{{"artificial_analysis_intelligence_index", intelligence}}},
-      {"median_output_speed_tokens_per_second", speed}};
+      {"performance", json::object{{"median_output_tokens_per_second", nullptr}}},
+      {"performance_v3", json::object{{"mean_output_tokens_per_second", speed}}},
+      {"artificial_analysis_intelligence_index_cost", json::object{{"cost_per_task", json::object{{"total_cost", speed / 100}}}}}};
   };
   const auto benchmarks = worker::benchmarksFromPages(json::array{json::object{{"data", json::array{
     row("gpt-9-5-terra", 55, 100), row("gpt-9-5-terra-high", 65, 120),
@@ -31,6 +33,7 @@ TEST("worker policy: exact benchmark versions and effort suffixes outrank generi
   ASSERT(exact);
   EXPECT_EQ(exact->intelligence, 65);
   EXPECT_EQ(exact->outputTokensPerSecond, std::optional<double>(120));
+  EXPECT_EQ(exact->costPerTask, std::optional<double>(1.2));
   value.route.model = "deepseek-ai/DeepSeek-V8.2-Flash";
   ASSERT(worker::findBenchmark(benchmarks, value.route));
   EXPECT_EQ(worker::findBenchmark(benchmarks, value.route)->intelligence, 60);
@@ -71,6 +74,29 @@ TEST("worker policy: scoped turn samples count retries and do not infer missing 
   another.requestClass = "responses:tools:9:unknown";
   EXPECT_EQ(observations.comparable(another, 5).observations, std::size_t{0});
   EXPECT_EQ(observations.comparable(route, 5 + worker::OBSERVATION_TTL_MS).observations, std::size_t{0});
+}
+
+TEST("worker policy: published task cost picks an efficient qualified worker over the smartest model") {
+  auto smartest = candidate("smartest", worker::Funding::subscription, 59);
+  smartest.benchmarkCostPerTask = 1.62;
+  smartest.benchmarkOutputTokensPerSecond = 200;
+  auto efficient = candidate("efficient", worker::Funding::subscription, 48);
+  efficient.benchmarkCostPerTask = 0.47;
+  auto unknown = candidate("unknown", worker::Funding::subscription, 65);
+  auto routes = std::vector{unknown, smartest, efficient};
+  worker::rankCandidates(routes, routes.end());
+  EXPECT_EQ(routes.at(0).route.model, std::string("efficient"));
+  EXPECT_EQ(routes.at(1).route.model, std::string("smartest"));
+  // A fast observed route does not displace a cheaper one that has no samples yet.
+  smartest.evidence = {3, 3, 100, 100};
+  routes = {smartest, efficient};
+  worker::rankCandidates(routes, routes.end());
+  EXPECT_EQ(routes.front().route.model, std::string("efficient"));
+  // Delivering one turn in four makes the cheaper model cost more per delivery.
+  efficient.evidence = {4, 1, 100, 100};
+  routes = {efficient, smartest};
+  worker::rankCandidates(routes, routes.end());
+  EXPECT_EQ(routes.front().route.model, std::string("smartest"));
 }
 
 TEST("worker policy: observed cost orders comparable metered tiers and missing data stays unknown") {

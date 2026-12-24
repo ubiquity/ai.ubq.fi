@@ -21,6 +21,9 @@ namespace uos::synthetic::worker {
   struct Benchmark {
     double intelligence;
     std::optional<double> outputTokensPerSecond{};
+    // Published list-price cost of one benchmark task at this effort. It compares
+    // token efficiency between models and is not what the gateway pays.
+    std::optional<double> costPerTask{};
   };
   using Benchmarks = std::map<std::string, Benchmark>;
 
@@ -205,6 +208,7 @@ namespace uos::synthetic::worker {
     Evidence evidence{};
     bool defaultEffort = false;
     std::optional<double> benchmarkOutputTokensPerSecond{};
+    std::optional<double> benchmarkCostPerTask{};
   };
 
   inline bool measured(const Candidate& candidate) { return candidate.evidence.observations >= MIN_COMPARABLE_OBSERVATIONS; }
@@ -248,10 +252,14 @@ namespace uos::synthetic::worker {
         const bool observedUnreliable = enough && row.evidence.delivered == 0;
         const double ratio = enough ? static_cast<double>(row.evidence.delivered) / static_cast<double>(row.evidence.observations) : 0;
         const double cost = canCompareCost ? row.evidence.chargePerDelivery->amount : 0;
+        // Failed deliveries repeat the work, so they raise the expected task cost.
+        const double taskCost = row.benchmarkCostPerTask ? *row.benchmarkCostPerTask / (delivered ? ratio : 1) : 0;
         return std::tuple{
           observedUnreliable,
-          !delivered,
           cost,
+          !row.benchmarkCostPerTask.has_value(),
+          taskCost,
+          !delivered,
           -ratio,
           delivered ? row.evidence.elapsedMsPerDelivery.value_or(rt::Number::POSITIVE_INFINITY) : rt::Number::POSITIVE_INFINITY,
           delivered ? row.evidence.tokensPerDelivery.value_or(rt::Number::POSITIVE_INFINITY) : rt::Number::POSITIVE_INFINITY,
