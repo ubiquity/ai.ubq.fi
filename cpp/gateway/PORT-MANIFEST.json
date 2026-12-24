@@ -1,5 +1,13 @@
 {
   "modules": {
+    "cpp/gateway/src/cache/prompt_cache_warning.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/cache/prompt_cache_warning.hpp",
+      "impl": "cpp/gateway/src/cache/prompt_cache_warning.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/codex_serial_routing_http_test.cpp"]
+    },
     "cpp/gateway/src/models/family_latest.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/models/family_latest.hpp",
@@ -5795,8 +5803,8 @@
   },
   "summary": {
     "loc": 112949,
-    "modules": 335,
+    "modules": 336,
     "ported_loc": 112949,
-    "ported_modules": 335
+    "ported_modules": 336
   }
 }
