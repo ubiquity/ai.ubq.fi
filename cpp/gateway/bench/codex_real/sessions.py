@@ -119,7 +119,8 @@ class Scripted:
             conn.request("GET", "/v1/models?client_version=" + self.version, headers=self.headers())
             body, _ = read_catalog(conn.getresponse(), "revalidated", expected=expected)
             rows = json.loads(body)["models"]
-            require(len(rows) == 16 and rows[0]["slug"] == MODEL, "Exact-version catalog shape changed")
+            # The seeding pass validates the model count and aliases.
+            require(len(rows) == expected["models"] and rows[0]["slug"] == MODEL, "Exact-version catalog shape changed")
             return body
 
     def request(self, items, instructions, *, failure=False):
