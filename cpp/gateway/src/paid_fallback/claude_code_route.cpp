@@ -188,6 +188,11 @@ namespace uos::paid_fallback::claude_code_route {
       return !workerRequiresOAuth(options) || state.account.credential.kind == "oauth";
     }
 
+    void recordWorkerSubscriptionUnavailable(const SubscriptionOptions& options) {
+      if (workerRequiresOAuth(options) && options.usageContext->responseTelemetry)
+        options.usageContext->responseTelemetry->workerSubscriptionUnavailable = true;
+    }
+
     telemetry::RoutedResponsesUpstream workerOAuthUnavailable() {
       return claudeLocalError(claude::ClaudeCodeError(
         "The worker requires an OAuth-backed Claude subscription.", "claude_code_worker_subscription_unavailable", 503));
@@ -326,7 +331,10 @@ namespace uos::paid_fallback::claude_code_route {
       const auto next = std::find_if(view.states.begin(), view.states.end(), [&](const auto& candidate) {
         return accountEligible(selection, candidate) && credentialAllowed(options, candidate) && !hasProof(candidate, options.model);
       });
-      if (next == view.states.end()) co_return PoolChoice{.unavailable = unavailablePoolResponse(view, options, selection)};
+      if (next == view.states.end()) {
+        recordWorkerSubscriptionUnavailable(options);
+        co_return PoolChoice{.unavailable = unavailablePoolResponse(view, options, selection)};
+      }
       std::optional<accounts::ClaudeCodeAccountBinding> expected;
       if (active != view.states.end()) expected = active->account;
       const auto workerGeneration = workerRequiresOAuth(options) ? std::optional(view.roster.active_generation) : std::nullopt;
@@ -349,7 +357,6 @@ namespace uos::paid_fallback::claude_code_route {
       const auto anyEligible = [&] {
         return std::any_of(latest.states.begin(), latest.states.end(), eligible);
       };
-      if (!anyEligible()) co_return std::string(workerRequiresOAuth(options) ? "preserve" : "paid");
       const auto allEligibleExhausted = [&] {
         bool found = false;
         for (const auto& candidate : latest.states)
@@ -359,7 +366,10 @@ namespace uos::paid_fallback::claude_code_route {
           }
         return found;
       };
-      if (allEligibleExhausted()) co_return std::string(workerRequiresOAuth(options) ? "preserve" : "paid");
+      if (!anyEligible() || allEligibleExhausted()) {
+        recordWorkerSubscriptionUnavailable(options);
+        co_return std::string(workerRequiresOAuth(options) ? "preserve" : "paid");
+      }
       const auto next = std::find_if(latest.states.begin(), latest.states.end(), [&](const auto& candidate) {
         return eligible(candidate) && !hasProof(candidate, options.model);
       });

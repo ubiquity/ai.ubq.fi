@@ -268,6 +268,8 @@ namespace uos::openai_telemetry {
     bool upstreamAuthFollowerStale = false;
     std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
     std::optional<json::object> workerDecision{};
+    // Internal proof for the current worker subscription attempt, reset before each dispatch.
+    bool workerSubscriptionUnavailable = false;
     std::optional<std::string> workerObservationGroup{};
     std::optional<double> workerAttemptStartedAtMs{};
     std::optional<double> workerSurplusMicrocredits{};
