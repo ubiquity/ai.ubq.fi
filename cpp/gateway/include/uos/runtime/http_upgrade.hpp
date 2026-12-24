@@ -62,11 +62,12 @@ namespace uos::runtime::http_upgrade {
   struct WebSocketUpgrades {
     std::function<rt::Task<void>(std::shared_ptr<http::node_http::IncomingMessage> incoming, std::shared_ptr<UpgradeSocket> socket, rt::Bytes head)> upgrade;
     std::function<rt::Task<void>()> shutdown;
+    std::function<bool()> idle;
   };
 
   /** Upgrade authorization finishes before ws writes the switching-protocols reply. */
   WebSocketUpgrades createWebSocketUpgrades(ServeUpgradeHandler handler, RequestAdapter requestAdapter,
-    std::function<void(const http::TransportRequestRejection&)> onTransportRejection = {});
+    std::function<void(const http::TransportRequestRejection&)> onTransportRejection = {}, std::function<void()> onIdle = {});
 }
 
 #endif

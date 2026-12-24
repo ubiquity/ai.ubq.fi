@@ -41,6 +41,7 @@ namespace uos::catalog::models {
   json::array withDeepSeekWaterfallModel(json::array models);
   json::object buildOrchestratorCodexRecord();
   json::array withOrchestratorModel(json::array models);
+  json::array withWorkerModel(json::array models, bool subscription, bool deepSeek);
   json::array lithosCodexModels();
   json::array withLithosModels(json::array models);
   json::array cerebrasCodexModels();

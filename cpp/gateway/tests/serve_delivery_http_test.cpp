@@ -69,8 +69,13 @@ namespace {
     EXPECT_EQ(memory.size(), shape.size());
     for (const auto& field : shape) {
       if (field.key() == "caches") continue;
+#if defined(__APPLE__)
+      const auto* value = memory.if_contains(field.key());
+      EXPECT(value && value->is_null());
+#else
       const auto value = rt::getNumber(memory, field.key());
       EXPECT(value && *value >= 0 && rt::Number::isSafeInteger(*value));
+#endif
     }
     const auto* caches = rt::getObject(memory, "caches");
     ASSERT(caches);
@@ -402,8 +407,7 @@ ASYNC_TEST("provider read failure persists client failure evidence once and pres
   EXPECT(fixture::zeroed(capture.body));
   const auto events = fixture::terminalPayloads(logs);
   ASSERT(events.size() == 1);
-  // Fresh Bun branch output; normalize elapsed latency and replace process memory measurements
-  // with null after proving they are present as non-negative integers.
+  // Normalize elapsed latency and memory after checking the platform's process fields and cache counters.
   auto normalized = events[0];
   normalized.as_object()["latency_ms"] = 0;
   const auto* memory = rt::getObject(normalized, "memory");

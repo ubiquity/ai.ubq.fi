@@ -47,7 +47,10 @@ def run(*command, env, cwd=ROOT):
 
 
 def source_identity(env):
-    if capture("git", "status", "--porcelain", env=env):
+    if capture("git", "status", "--porcelain", "--untracked-files=all", env=env) or capture(
+        "git", "status", "--porcelain", "--ignored", "--untracked-files=all", "--",
+        "cpp/gateway", "static", "favicon.png", "favicon-32.png", env=env,
+    ):
         raise ValueError("A committed, clean source checkout is required")
     return capture("git", "show", "-s", "--format=%H%n%T%n%ct", "HEAD", env=env).splitlines()
 
@@ -83,6 +86,29 @@ def copy_license_files(prefix, destination):
     for path in files:
         shutil.copyfile(path, destination / path.name)
 
+
+
+def stage_licenses(licenses, prefixes, vendors):
+    versions = {"SQLite": SQLITE_VERSION}
+    for formula, prefix in prefixes.items():
+        versions[formula] = prefix.name
+        if formula != "boost":
+            copy_license_files(prefix, licenses / formula)
+    for library in ("boost", "compiler-rt"):
+        destination = licenses / library
+        destination.mkdir(parents=True)
+        shutil.copyfile(GATEWAY / "packaging/macos" / f"{library}.LICENSE", destination / "LICENSE")
+    for library in vendors:
+        versions[library.name] = library.version
+        destination = licenses / library.name
+        copy_license_files(GATEWAY / "third_party" / library.name, destination)
+        notice = GATEWAY / "docs/licenses" / library.name / "NOTICE"
+        if library.name in ("simdjson", "simdutf") or notice.is_file():
+            shutil.copyfile(notice, destination / "NOTICE")
+    for library in ("sqlite", "denokv"):
+        (licenses / library).mkdir()
+        shutil.copyfile(GATEWAY / "packaging" / f"{library.upper()}-LICENSE", licenses / library / "LICENSE")
+    return versions
 
 def archive_tree(stage, output, epoch):
     with output.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
@@ -133,29 +159,13 @@ def build(work, output, jobs):
     (stage / "bin").mkdir(parents=True)
     licenses = stage / "licenses"
     static_libraries = [sqlite_obj]
-    versions = {"SQLite": SQLITE_VERSION}
+    prefixes = {}
     for formula, archives in LIBRARIES.items():
         prefix = Path(capture("brew", "--prefix", formula, env=env)).resolve(strict=True)
-        versions[formula] = prefix.name
+        prefixes[formula] = prefix
         static_libraries.extend(prefix / "lib" / archive for archive in archives)
-        if formula != "boost":
-            copy_license_files(prefix, licenses / formula)
-    for library in ("boost", "compiler-rt"):
-        destination = licenses / library
-        destination.mkdir(parents=True)
-        shutil.copyfile(GATEWAY / "packaging/macos" / f"{library}.LICENSE", destination / "LICENSE")
-    for library in vendors:
-        directory = GATEWAY / "third_party" / library.name
-        versions[library.name] = library.version
-        static_libraries.append(build_root / library.archive)
-        destination = licenses / library.name
-        copy_license_files(directory, destination)
-        notice = GATEWAY / "docs/licenses" / library.name / "NOTICE"
-        if library.name in ("simdjson", "simdutf") or notice.is_file():
-            shutil.copyfile(notice, destination / "NOTICE")
-    for library in ("sqlite", "denokv"):
-        (licenses / library).mkdir()
-        shutil.copyfile(GATEWAY / "packaging" / f"{library.upper()}-LICENSE", licenses / library / "LICENSE")
+    versions = stage_licenses(licenses, prefixes, vendors)
+    static_libraries.extend(build_root / library.archive for library in vendors)
 
     env["SDKROOT"] = profile["sdk"]
     build_env["SDKROOT"] = profile["sdk"]
@@ -176,6 +186,9 @@ def build(work, output, jobs):
             mac_service = work / "mac-service.o"
             run(*compile_flags, "-c", GATEWAY / "packaging/macos/mac-service.cpp", "-o", mac_service, env=build_env)
             objects.append(mac_service)
+            mac_handoff = work / "mac-handoff.o"
+            run(*compile_flags, "-c", GATEWAY / "packaging/macos/mac-handoff.cpp", "-o", mac_handoff, env=build_env)
+            objects.append(mac_handoff)
         run(*compile_flags, *definitions, "-c", source, "-o", entry, env=build_env)
         startup = work / "startup.o"
         run(*compile_flags, "-c", GATEWAY / "runtime/startup.cpp", "-o", startup, env=build_env)
@@ -219,11 +232,11 @@ def build(work, output, jobs):
                "buildDate": datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "compiler": profile["compiler"], "sdk": capture("xcrun", "--show-sdk-version", env=env), "static": versions}
     (stage / "VERSION").write_text(json.dumps(version, sort_keys=True, indent=2) + "\n")
-    if source_identity(env) != [commit, tree, epoch]:
-        raise ValueError("Source identity changed during packaging")
     with tempfile.TemporaryDirectory(prefix=".uos-gateway.", dir=output.parent) as scratch:
         archive = Path(scratch) / output.name
         archive_tree(stage, archive, int(epoch))
+        if source_identity(env) != [commit, tree, epoch]:
+            raise ValueError("Source identity changed during packaging")
         os.link(archive, output)
 
 

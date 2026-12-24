@@ -70,6 +70,7 @@ namespace uos::runtime::http_upgrade {
       // `const sockets = new Set<WebSocket>()`
       rt::OrderedMap<const ws::WebSocket*, std::shared_ptr<ws::WebSocket>> sockets;
       bool stopping = false;
+      std::function<void()> onIdle;
     };
 
     ws::UpgradeRequest upgradeRequestOf(const IncomingMessage& incoming) {
@@ -167,7 +168,10 @@ namespace uos::runtime::http_upgrade {
         state->sockets.set(webSocket.get(), webSocket);
         webSocket->on("error", [] {});
         const ws::WebSocket* key = webSocket.get();
-        webSocket->once("close", [state, key] { state->sockets.delete_(key); });
+        webSocket->once("close", [state, key] {
+          state->sockets.delete_(key);
+          if (state->sockets.size() == 0 && state->onIdle) state->onIdle();
+        });
         try {
           accept(webSocket);
         } catch (...) {
@@ -228,16 +232,18 @@ namespace uos::runtime::http_upgrade {
   }
 
   WebSocketUpgrades createWebSocketUpgrades(ServeUpgradeHandler handler, RequestAdapter requestAdapter,
-    std::function<void(const http::TransportRequestRejection&)> onTransportRejection) {
+    std::function<void(const http::TransportRequestRejection&)> onTransportRejection, std::function<void()> onIdle) {
     auto state = std::make_shared<Upgrades>();
     state->handler = std::move(handler);
     state->requestAdapter = std::move(requestAdapter);
     state->onTransportRejection = std::move(onTransportRejection);
+    state->onIdle = std::move(onIdle);
     WebSocketUpgrades upgrades;
     upgrades.upgrade = [state](std::shared_ptr<IncomingMessage> incoming, std::shared_ptr<UpgradeSocket> socket, rt::Bytes head) {
       return upgrade(state, std::move(incoming), std::move(socket), std::move(head));
     };
     upgrades.shutdown = [state] { return shutdown(state); };
+    upgrades.idle = [state] { return state->sockets.size() == 0; };
     return upgrades;
   }
 }

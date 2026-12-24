@@ -4,16 +4,16 @@ Host-side helpers that are not part of the runtime build. Nothing here is linked
 
 ## deploy-mac-gateway.sh
 
-Builds, installs and activates the owner-local C++ gateway on this Apple Silicon Mac. It captures tracked uncommitted changes as a temporary source commit, builds the official macOS package in a clean temporary worktree, installs it under `.data/cpp-gateway/releases/<identity>`, switches the `current` selector atomically, restarts `com.ubiquity.ai.local`, waits for `/health` to report the exact identity, and rolls back to the previous release if health fails.
-
-The build stage is the slow one and may take tens of minutes on a cold cache. The script is designed to keep running without the agent; start it in a terminal or under `nohup`/`tmux`.
+Installs and activates the owner-local gateway on Apple Silicon. From a clean checkout of the release commit, verify the hosted artifact against its `SHA256SUMS` and check that the archive's `VERSION` identifies the exact Git commit and tree. Supply the verified archive to the deploy script.
 
 ```sh
-cd /Users/nv/repos/ubiquity/ai.ubq.fi
-nohup bash ops/deploy-mac-gateway.sh >> /tmp/deploy-mac-gateway.nohup 2>&1 &
+bash ops/deploy-mac-gateway.sh --archive "$archive" --dry-run
+bash ops/deploy-mac-gateway.sh --archive "$archive"
 ```
 
-Use `--dry-run` to build and install the release without switching the service. When `/tmp/cppgw-admin-refresh-build` exists with matching source hashes, the script reuses its production archive and links only the Mac service wrapper; otherwise it runs the official full packager. Use `--build-root PATH` to select another completed build tree, or `--archive PATH` to activate an existing package whose `VERSION.gitCommit` matches the current source identity. The script writes the deploy log, `status.json` and `DEPLOY-RECEIPT.json` under `.data/cpp-gateway/deploy-<identity>/`.
+Dry-run stages the release without switching the listener. A first installation over the legacy gateway restarts the existing LaunchAgent. During later compatible upgrades the supervisor retains port 7999 while the handoff v2 worker drains. Deployment checks the health body and headers for the exact commit and `mac-<full-commit>` deployment ID. On a supervised release the deployment also verifies that the listener owners are the LaunchAgent supervisor and its active worker. The deployment log, `status.json`, and `DEPLOY-RECEIPT.json` record the new and previous identities and outcome.
+
+Exit 20 records a verified rollback. Exit 21 means gateway activation succeeded and the Codex sync needs attention. Exit 22 means the active worker remained busy and continued serving. Exit 23 means the selected environment changed or could not be verified, so the active release stayed selected. Applying the changed environment requires an owner-approved restart. Check the deployment status and health identity before deciding whether to retry. [Mac listener handoff](../cpp/gateway/docs/RUNTIME.md#mac-listener-handoff)
 
 The Mac gateway shows active repeated prompt-cache misses on the authenticated Analytics tab. For an optional high-priority push, put the existing private topic name in `UOS_GATEWAY_CACHE_NTFY_TOPIC` in the Mac service's owner-local `.env`. The gateway accepts 1–64 ASCII letters, digits, underscores and hyphens and sends the fixed warning text to that topic on `https://ntfy.sh`. With the setting omitted or invalid, the Analytics warning still works. The configuration loads on the next authorized service start.
 

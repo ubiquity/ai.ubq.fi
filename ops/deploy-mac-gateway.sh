@@ -37,6 +37,7 @@ SQLITE_OBJECT_OVERRIDE=""
 SQLITE_PREFIX="${SQLITE_PREFIX:-/opt/homebrew/opt/sqlite}"
 DEPLOY_SUCCESS=0
 worktree=""
+staging=""
 lock=""
 lock_recovery=""
 lock_pid_tmp=""
@@ -69,9 +70,11 @@ Options:
   --skip-admin-smoke    Skip the post-activation /admin/models/refresh check.
   -h, --help            Show this help.
 
-The service remains on the previous release if health does not report the new
-identity within 180 seconds. Logs and the source identity are written under
-.data/cpp-gateway/.
+The service rolls back if activation cannot verify the new release. If an
+existing handoff-capable worker remains busy, it keeps serving and deployment
+exits 22. A changed selected environment defers activation with exit 23.
+The first legacy upgrade requires a restart. Logs and source identity are
+written under .data/cpp-gateway/.
 EOF
 }
 
@@ -769,8 +772,10 @@ write_status() {
 
 cleanup() {
   if [ -n "${worktree:-}" ] && [ -d "$worktree" ] && [ "${DEPLOY_SUCCESS:-0}" = 1 ]; then
-    git -C "$ROOT" worktree remove --force "$worktree" >/dev/null 2>&1 || true
-    git -C "$ROOT" worktree prune >/dev/null 2>&1 || true
+    git -C "$ROOT" worktree remove "$worktree" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${staging:-}" ]; then
+    rm -rf "$staging" 2>/dev/null || true
   fi
   if [ -n "${lock_pid_tmp:-}" ]; then
     rm -f "$lock_pid_tmp" 2>/dev/null || true
@@ -969,6 +974,19 @@ else
   use_archive=0
 fi
 
+verify_build_worktree() {
+  [ "$(git -C "$worktree" rev-parse HEAD)" = "$identity" ] || die "build worktree identity changed: $worktree"
+  local changes
+  changes=$(git -C "$worktree" status --porcelain --untracked-files=all --ignored) || die "cannot inspect build worktree: $worktree"
+  [ -z "$changes" ] || die "build worktree differs from captured commit: $worktree"
+}
+
+create_build_worktree() {
+  worktree=$(mktemp -d "$deploy_root/worktree.XXXXXXXX") || die "cannot allocate build worktree"
+  git worktree add --detach "$worktree" "$identity" || die "cannot create build worktree"
+  verify_build_worktree
+}
+
 if [ "$use_archive" = 0 ]; then
   write_status build
   if [ -f "$archive" ]; then
@@ -990,6 +1008,7 @@ if [ "$use_archive" = 0 ]; then
   fi
 
   if [ ! -f "$archive" ]; then
+    create_build_worktree
     build_root=""
     if [ -n "$BUILD_ROOT_OVERRIDE" ]; then
       build_root=$(cd "$BUILD_ROOT_OVERRIDE" && pwd -P)
@@ -1011,27 +1030,31 @@ import sys
 
 paths = sorted(glob.glob(os.path.join(sys.argv[1], "runs", "*", "provenance.json")), key=os.path.getmtime)
 if paths:
-    print(json.load(open(paths[-1])).get("arguments", {}).get("release_commit") or "")
+    receipt = json.load(open(paths[-1]))
+    source = receipt.get("source_identity", {})
+    if source.get("worktree_clean") and receipt.get("identity_unchanged") and receipt.get("inputs_unchanged"):
+        commit = source.get("commit")
+        if commit == receipt.get("arguments", {}).get("release_commit"):
+            print(commit)
 PY
 )
       if [ "$build_release_commit" != "$identity" ]; then
         line "rebuilding release identity in $build_root"
-        if ! ( cd "$ROOT" && bash cpp/gateway/tools/macos-build.sh --build-root "$build_root" \
-          --sqlite-prefix "$SQLITE_PREFIX" --jobs "$JOBS" --suite none --release-commit "$identity" ); then
+        if ! ( cd "$worktree" && bash cpp/gateway/tools/macos-build.sh --build-root "$build_root" \
+          --sqlite-prefix "$SQLITE_PREFIX" --jobs "$JOBS" --suite none --require-clean --release-commit "$identity" ); then
           die "release-identity rebuild failed in $build_root"
         fi
       fi
       package_work="$deploy_root/package-work-$(date +%s)-$$"
       line "fast packaging from verified build root $build_root"
-      previous_release_args=()
+      set --
       current_for_build=$(readlink "$SERVICE/current" 2>/dev/null || true)
       if [ -n "$current_for_build" ] && [ -d "$SERVICE/$current_for_build" ]; then
-        previous_release_args=(--previous-release "$SERVICE/$current_for_build")
+        set -- --previous-release "$SERVICE/$current_for_build"
       fi
-      if python3 -B "$ROOT/ops/package-mac-from-build-root.py" \
-        --source "$ROOT" --identity "$identity" --build-root "$build_root" \
-        --output "$archive" --work-dir "$package_work" --sqlite-object "$sqlite_object" \
-        "${previous_release_args[@]}"; then
+      if python3 -B "$worktree/ops/package-mac-from-build-root.py" \
+        --source "$worktree" --identity "$identity" --build-root "$build_root" \
+        --output "$archive" --work-dir "$package_work" --sqlite-object "$sqlite_object" "$@"; then
         shasum -a 256 "$archive" | awk '{print $1}' > "$archive.sha256"
         line "archive sha256=$(cat "$archive.sha256")"
       else
@@ -1044,22 +1067,7 @@ PY
   fi
 
   if [ ! -f "$archive" ]; then
-    worktree="$deploy_root/worktree"
-    if [ -d "$worktree" ]; then
-      existing_head=$(git -C "$worktree" rev-parse HEAD 2>/dev/null || true)
-      existing_dirty=$(git -C "$worktree" status --porcelain 2>/dev/null || true)
-      if [ "$existing_head" = "$identity" ] && [ -z "$existing_dirty" ]; then
-        line "reusing clean build worktree $worktree"
-      else
-        line "replacing stale build worktree $worktree"
-        git worktree remove --force "$worktree" || die "cannot remove stale build worktree: $worktree"
-        git worktree prune
-        git worktree add --detach "$worktree" "$identity" || die "cannot create build worktree"
-      fi
-    else
-      git worktree add --detach "$worktree" "$identity" || die "cannot create build worktree"
-    fi
-
+    verify_build_worktree
     line "building macOS package from $identity (this is the slow stage)"
     if ! ( cd "$worktree" && python3 -B cpp/gateway/packaging/macos/build.py "$archive" --jobs "$JOBS" ); then
       die "macOS package build failed; worktree retained at $worktree"
@@ -1082,11 +1090,45 @@ fi
 write_status extract
 release="$SERVICE/releases/$identity"
 verify_release() {
-  local dir="$1" commit version probe lib
-  [ -f "$dir/VERSION" ] || die "release has no VERSION: $dir"
-  [ -x "$dir/bin/uos-gateway" ] || die "release has no executable: $dir/bin/uos-gateway"
-  commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["gitCommit"])' "$dir/VERSION") || die "release VERSION is invalid: $dir"
-  [ "$commit" = "$identity" ] || die "release commit $commit does not match source identity $identity"
+  local dir="$1" version probe lib linked
+  [ ! -L "$dir" ] && [ -d "$dir/bin" ] && [ ! -L "$dir/bin" ] || die "release directory is invalid: $dir"
+  [ -f "$dir/VERSION" ] && [ ! -L "$dir/VERSION" ] || die "release has no regular VERSION: $dir"
+  [ -f "$dir/bin/uos-gateway" ] && [ ! -L "$dir/bin/uos-gateway" ] && [ -x "$dir/bin/uos-gateway" ] || die "release has no regular executable: $dir/bin/uos-gateway"
+  if ! python3 - "$dir" "$identity" <<'PYVERIFY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+release, identity = Path(sys.argv[1]), sys.argv[2]
+version = json.loads((release / "VERSION").read_text())
+tree = subprocess.check_output(["git", "rev-parse", identity + "^{tree}"], text=True).strip()
+if (version.get("gitCommit"), version.get("gitTree")) != (identity, tree):
+    sys.exit("VERSION does not match the captured Git commit and tree")
+install = "cpp/gateway/packaging/macos/INSTALL.md"
+entries = subprocess.check_output(["git", "ls-tree", "-rz", identity, "--", "static", "favicon.png", "favicon-32.png", install])
+expected_static = set()
+for entry in entries.split(b"\0"):
+    if not entry:
+        continue
+    metadata, raw_relative = entry.split(b"\t", 1)
+    mode, kind, expected = metadata.split()
+    relative = raw_relative.decode("utf-8", "surrogateescape")
+    target = release / ("INSTALL.md" if relative == install else relative)
+    if kind != b"blob" or mode not in (b"100644", b"100755") or not target.is_file() or target.is_symlink() or target.resolve() != target:
+        sys.exit("Invalid captured package input: " + relative)
+    actual = subprocess.check_output(["git", "hash-object", "--no-filters", str(target)]).strip()
+    if actual != expected:
+        sys.exit("Package input differs from the captured commit: " + relative)
+    if relative.startswith("static/"):
+        expected_static.add(target)
+actual_static = {path for path in (release / "static").rglob("*") if not path.is_dir() or path.is_symlink()}
+if actual_static != expected_static:
+    sys.exit("Package contains unexpected static assets")
+PYVERIFY
+  then
+    die "release is not bound to captured inputs: $dir"
+  fi
   version=$("$dir/bin/uos-gateway" --version) || die "release --version failed: $dir"
   [ "$version" = "uos-gateway $identity" ] || die "release --version reported '$version'"
   probe=$("$dir/bin/uos-gateway" --mac-service /nonexistent /nonexistent 2>&1 || true)
@@ -1095,26 +1137,33 @@ verify_release() {
     *) die "release does not reach the --mac-service entrypoint: $probe" ;;
   esac
   codesign --verify --strict "$dir/bin/uos-gateway" || die "release code signature is invalid"
+  linked=$(otool -L "$dir/bin/uos-gateway") || die "cannot verify release dylibs"
   while IFS= read -r lib; do
     [ -n "$lib" ] || continue
     case "$lib" in
       /usr/lib/*|/System/Library/*) ;;
       *) die "release links a non-system dylib: $lib" ;;
     esac
-  done < <(otool -L "$dir/bin/uos-gateway" | tail -n +2 | awk '{print $1}')
+  done < <(printf '%s\n' "$linked" | tail -n +2 | awk '{print $1}')
 }
 
-if [ -d "$release" ]; then
-  verify_release "$release"
-  line "reusing extracted release $release"
-else
+if [ "$use_archive" = 1 ] || [ ! -d "$release" ]; then
   mkdir -p "$SERVICE/releases"
-  staging="$SERVICE/releases/.staging-$identity-$$"
-  mkdir -p "$staging"
+  staging=$(mktemp -d "$SERVICE/releases/.staging-$identity.XXXXXXXX") || die "cannot allocate release staging"
   tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$staging" || die "archive extraction failed"
   verify_release "$staging"
+  [ "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$archive_sha" ] || die "archive changed during extraction"
+fi
+if [ -d "$release" ]; then
+  verify_release "$release"
+  if [ -n "$staging" ]; then
+    diff -qr "$staging" "$release" || die "supplied archive differs from the installed immutable release"
+  fi
+  line "reusing extracted release $release"
+else
   [ ! -e "$release" ] || die "release appeared during extraction: $release"
   mv "$staging" "$release" || die "cannot install release $release"
+  staging=""
   line "installed release $release"
 fi
 
@@ -1131,12 +1180,20 @@ new_target="releases/$identity"
 [ -n "$current_target" ] || die "current release selector is missing"
 
 health_has() {
-  local body
-  body=$(curl -sS --max-time 3 "$HEALTH_URL" 2>/dev/null || true)
-  case "$body" in
-    *'"git_sha":"'"$1"'"'*) return 0 ;;
-    *) return 1 ;;
-  esac
+  curl -fsSi --max-time 2 --noproxy '*' "$HEALTH_URL" 2>/dev/null | python3 -c '
+import json, sys
+sha = sys.argv[1]
+try:
+    head, body = sys.stdin.buffer.read().split(b"\r\n\r\n", 1)
+    headers = dict(line.lower().split(b":", 1) for line in head.split(b"\r\n")[1:])
+    release = json.loads(body)["release"]
+    deployment = "mac-" + sha
+    if (release["git_sha"], release["deployment_id"], headers[b"x-uos-git-sha"].strip().decode(),
+        headers[b"x-uos-deployment-id"].strip().decode()) != (sha, deployment, sha, deployment):
+        raise SystemExit(1)
+except (KeyError, TypeError, ValueError):
+    raise SystemExit(1)
+' "$1"
 }
 
 wait_health() {
@@ -1149,18 +1206,100 @@ wait_health() {
   return 1
 }
 
+launch_agent_pid() {
+  launchctl print "$JOB" 2>/dev/null | awk '/^[[:space:]]*pid = / {print $3; exit}'
+}
+
+handoff_command() {
+  python3 - "$SERVICE" "$1" "${@:2}" <<'PYHANDOFF'
+import os
+import socket
+import stat
+import struct
+import sys
+
+service, supervisor, *request = sys.argv[1:]
+try:
+    os.chdir(service)
+    info = os.lstat(".handoff.sock")
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("control socket is not owner-private")
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(48 if request[0] in ("SWITCH", "ROLLBACK") else 2)
+        control.connect(".handoff.sock")
+        peer, = struct.unpack("i", control.getsockopt(0, 0x002, 4))  # Darwin LOCAL_PEERPID
+        if peer != int(supervisor):
+            raise ValueError("control peer is not the selected LaunchAgent")
+        control.sendall((" ".join(request) + "\n").encode("ascii"))
+        result = control.makefile("rb").readline(256).decode("ascii").strip()
+    if result.startswith("BUSY "):
+        print(result, file=sys.stderr)
+        raise SystemExit(22)
+    if result.startswith("ENV "):
+        print(result, file=sys.stderr)
+        raise SystemExit(23)
+    if result.startswith("ERROR "):
+        raise ValueError(result)
+    protocol, owner, worker, identity = result.split()
+    if protocol != "UOS_MAC_HANDOFF_V1" or owner != supervisor or int(worker) <= 1 or worker == owner:
+        raise ValueError("unexpected handoff response")
+    if len(identity) != 40 or set(identity) - set("0123456789abcdef"):
+        raise ValueError("invalid handoff release identity")
+    if os.readlink("current") != "releases/" + identity:
+        raise ValueError("handoff worker and release selector differ")
+    if request[0] in ("SWITCH", "ROLLBACK") and request[-1] != identity:
+        raise ValueError("handoff did not select the requested package")
+    print(worker, identity)
+except (OSError, ValueError) as error:
+    print(f"Mac gateway handoff failed: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PYHANDOFF
+}
+
 verify_listener() {
-  local pids count pid
+  local expected="$1" pids count pid status worker active_sha
   pids=$(lsof -nP -iTCP:7999 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 {print $2}' | sort -u | tr '\n' ' ' || true)
   count=$(printf '%s' "$pids" | wc -w | tr -d ' ')
-  [ "$count" = 1 ] || die "expected one listener on :7999, found: $pids"
-  pid=$(launchctl print "$JOB" 2>/dev/null | awk '/^[[:space:]]*pid = / {print $3; exit}' || true)
-  [ -n "$pid" ] || die "LaunchAgent has no running PID"
-  case " $pids " in
-    *" $pid "*) ;;
-    *) die "listener PID(s) $pids do not match LaunchAgent PID $pid" ;;
+  pid=$(launch_agent_pid || true)
+  if [ -z "$pid" ]; then
+    line "LaunchAgent has no running PID" >&2
+    return 1
+  fi
+  if [ "$count" = 2 ] && [ -S "$SERVICE/.handoff.sock" ]; then
+    status=$(handoff_command "$pid" STATUS) || return 1
+    read -r worker active_sha <<<"$status"
+    if [ "$active_sha" = "$expected" ] && { [ "$pids" = "$pid $worker " ] || [ "$pids" = "$worker $pid " ]; }; then
+      return 0
+    fi
+  elif [ "$count" = 1 ] && [ "$pids" = "$pid " ] && [ -z "$handoff_pid" ]; then
+    if [ ! -S "$SERVICE/.handoff.sock" ] || ! handoff_capable "$SERVICE/releases/$expected"; then
+      return 0
+    fi
+  fi
+  line "listener PID(s) $pids do not match LaunchAgent PID $pid and its active worker" >&2
+  return 1
+}
+
+handoff_capable() {
+  local probe
+  probe=$("$1/bin/uos-gateway" --mac-service-worker-v2 /nonexistent /nonexistent 2>&1 || true)
+  case "$probe" in
+    *"Native macOS service refused"*) return 0 ;;
+    *) return 1 ;;
   esac
 }
+
+handoff_pid=""
+if [ -S "$SERVICE/.handoff.sock" ]; then
+  handoff_pid=$(launch_agent_pid || true)
+  if [ -z "$handoff_pid" ] || ! handoff_command "$handoff_pid" STATUS >/dev/null; then
+    # A legacy worker can legitimately own the listener after bootstrapping
+    # rolled back. An ambiguous handoff-capable owner must be left alone.
+    current_sha=${current_target##*/}
+    handoff_pid=""
+    verify_listener "$current_sha" && health_has "$current_sha" || die "cannot determine current Mac gateway listener owner"
+  fi
+fi
 
 release_sha() {
   local target="$1" version="$SERVICE/$1/VERSION"
@@ -1224,22 +1363,38 @@ rollback() {
   line "rolling back to $previous_target"
   old_sha=$(release_sha "$previous_target") || old_sha=$(basename "$previous_target")
   [ "$(readlink "$SERVICE/current")" = "$new_target" ] || die "rollback precondition failed"
-  temp=$(make_link "$previous_target") || die "cannot create rollback selector"
-  cas_link "$new_target" "$temp" || die "rollback CAS failed"
-  line "current switched previous=$previous_target"
-  launchctl kickstart -k "$JOB" || line "rollback kickstart returned nonzero"
-  if wait_health "$old_sha" 180; then
+  if [ -n "$handoff_pid" ]; then
+    handoff_command "$handoff_pid" ROLLBACK "$identity" "$old_sha" || die "previous release could not regain the listener"
+  else
+    temp=$(make_link "$previous_target") || die "cannot create rollback selector"
+    cas_link "$new_target" "$temp" || die "rollback CAS failed"
+    line "current switched previous=$previous_target"
+    launchctl kickstart -k "$JOB" || line "rollback kickstart returned nonzero"
+  fi
+  if wait_health "$old_sha" 180 && verify_listener "$old_sha"; then
     line "rollback healthy sha=$old_sha"
     write_status rolled-back
     exit 20
   fi
-  die "rollback failed to reach health for $old_sha"
+  die "rollback failed to verify health and listener for $old_sha"
 }
+
+if [ -n "$handoff_pid" ]; then
+  if handoff_command "$handoff_pid" CHECK_ENV >/dev/null; then
+    :
+  else
+    environment_rc=$?
+    if [ "$environment_rc" = 23 ] && health_has "${current_target##*/}" && verify_listener "${current_target##*/}"; then
+      write_status deferred-environment
+      exit 23
+    fi
+    die "cannot verify the active supervisor environment; an approved restart may be required"
+  fi
+fi
 
 if [ "$current_target" = "$new_target" ]; then
   line "current already selects $new_target"
-  if wait_health "$identity" 10; then
-    verify_listener
+  if wait_health "$identity" 10 && verify_listener "$identity"; then
     line "already healthy identity=$identity"
     DEPLOY_SUCCESS=1
     write_status success
@@ -1247,19 +1402,21 @@ if [ "$current_target" = "$new_target" ]; then
     if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
     exit 21
   fi
-  line "current release is not healthy; restarting it"
-  launchctl kickstart -k "$JOB" || line "kickstart returned nonzero"
-  if wait_health "$identity" 180; then
-    verify_listener
-    line "healthy identity=$identity"
-    DEPLOY_SUCCESS=1
-    write_status success
-    run_codex_sync_after_gateway
-    if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
-    exit 21
+  if [ -z "$handoff_pid" ]; then
+    line "current release is not healthy; restarting it"
+    launchctl kickstart -k "$JOB" || line "kickstart returned nonzero"
+    if wait_health "$identity" 180 && verify_listener "$identity"; then
+      line "healthy identity=$identity"
+      DEPLOY_SUCCESS=1
+      write_status success
+      run_codex_sync_after_gateway
+      if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
+      exit 21
+    fi
   fi
   previous_target=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_target", ""))' "$deploy_root/activation.json" 2>/dev/null || true)
-  [ -n "$previous_target" ] && [ "$previous_target" != "$new_target" ] || die "new release is unhealthy and no rollback target is recorded"
+  [ -n "$previous_target" ] && [ "$previous_target" != "$new_target" ] || die "new release could not be verified and no rollback target is recorded"
+  rollback
 else
   previous_target="$current_target"
 fi
@@ -1269,14 +1426,40 @@ if [ ! -x "$SERVICE/$previous_target/bin/uos-gateway" ]; then
 fi
 
 write_activation_receipt
+if [ -n "$handoff_pid" ]; then
+  handoff_capable "$release" || die "candidate is incompatible with the active Mac gateway handoff"
+  old_sha=$(release_sha "$previous_target")
+  if handoff_command "$handoff_pid" SWITCH "$old_sha" "$identity"; then
+    line "activated $identity through the existing listener"
+  else
+    handoff_rc=$?
+    if [ "$(readlink "$SERVICE/current")" = "$new_target" ]; then rollback; fi
+    if [ "$handoff_rc" = 22 ] && health_has "$old_sha" && verify_listener "$old_sha"; then
+      write_status deferred-busy
+      exit 22
+    fi
+    if [ "$handoff_rc" = 23 ] && wait_health "$old_sha" 5 && verify_listener "$old_sha"; then
+      write_status deferred-environment
+      exit 23
+    fi
+    if wait_health "$old_sha" 5 && verify_listener "$old_sha"; then
+      write_status rolled-back
+      exit 20
+    fi
+    die "handoff failed and the previous release could not be verified"
+  fi
+  health_timeout=5
+else
   temp=$(make_link "$new_target") || die "cannot create activation selector"
-cas_link "$current_target" "$temp" || die "activation CAS failed; current changed during deploy"
-line "current switched new=$new_target previous=$previous_target"
-if ! launchctl kickstart -k "$JOB"; then
-  line "initial kickstart returned nonzero; waiting for health anyway"
+  cas_link "$current_target" "$temp" || die "activation CAS failed; current changed during deploy"
+  line "current switched new=$new_target previous=$previous_target"
+  if ! launchctl kickstart -k "$JOB"; then
+    line "initial kickstart returned nonzero; waiting for health anyway"
+  fi
+  health_timeout=180
 fi
 
-if wait_health "$identity" 180 && verify_listener; then
+if wait_health "$identity" "$health_timeout" && verify_listener "$identity"; then
   line "activation healthy sha=$identity"
 else
   rollback

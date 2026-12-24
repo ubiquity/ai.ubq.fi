@@ -99,6 +99,7 @@ namespace uos::openai_telemetry {
         .kernelRepo = context ? context->kernelRepo : std::nullopt,
         .kernelOrg = context ? context->kernelOrg : std::nullopt,
         .paidFallbackEnabled = context ? context->paidFallbackEnabled : std::nullopt,
+        .claudeOAuthOnly = context && context->claudeOAuthOnly,
         .idempotencyPrincipal = context ? context->idempotencyPrincipal : rt::Nullable<std::string>(),
         .requestId = context ? context->requestId : std::nullopt,
         .paidFallbackRequestId = context ? context->paidFallbackRequestId : std::nullopt,
@@ -420,6 +421,10 @@ namespace uos::openai_telemetry {
       .upstreamFailureEvents = state.upstreamFailureEvents,
       .upstreamAuthFollowerStale = state.upstreamAuthFollowerStale,
       .orchestratorDecision = state.orchestratorDecision,
+      .workerDecision = state.workerDecision,
+      .workerObservationGroup = state.workerObservationGroup,
+      .workerAttemptStartedAtMs = state.workerAttemptStartedAtMs,
+      .workerSurplusMicrocredits = state.workerSurplusMicrocredits,
       .claudeCacheBreakpoints = state.claudeCacheBreakpoints,
       .translationFailureReason = state.translationFailureReason,
     };
@@ -873,6 +878,10 @@ namespace uos::openai_telemetry {
     telemetry.usageObserved = usage.has_value();
     telemetry.usageTelemetryStatus = usage ? usage->status : "missing";
     telemetry.completed = completed;
+    if (telemetry.workerDecision) {
+      telemetry.workerSurplusMicrocredits = telemetry.provider == "surplus" && usage && usage->buyerCostMicro.hasValue()
+        ? std::optional(*usage->buyerCostMicro) : std::nullopt;
+    }
     try {
       if (context->onTerminalUsage) context->onTerminalUsage(usage, completed);
     } catch (...) {

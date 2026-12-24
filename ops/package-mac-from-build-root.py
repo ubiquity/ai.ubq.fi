@@ -9,25 +9,18 @@ metadata. It is intentionally local and owner-only.
 """
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
-
-
-LIBRARIES = {
-    "boost": ("libboost_json.a", "libboost_container.a"),
-    "openssl@3": ("libssl.a", "libcrypto.a"),
-    "icu4c@78": ("libicui18n.a", "libicuuc.a", "libicudata.a"),
-    "brotli": ("libbrotlidec.a", "libbrotlicommon.a"),
-    "zstd": ("libzstd.a",),
-    "zlib": ("libz.a",),
-}
 
 
 def fail(message):
@@ -57,39 +50,71 @@ def find_provenance(build_root):
     return candidates[-1]
 
 
+def verify_source(source, identity):
+    if not re.fullmatch(r"[0-9a-f]{40}", identity):
+        fail("expected a full lowercase source commit")
+    head, tree = capture("git", "rev-parse", "HEAD", "HEAD^{tree}", cwd=source).splitlines()
+    if head != identity or capture("git", "status", "--porcelain", "--untracked-files=all", "--ignored", cwd=source):
+        fail("packaging source is not a clean checkout of the captured commit")
+    return tree
+
+
 def verify_inputs(profile, gateway):
+    sys.path.insert(0, str(gateway / "tools"))
+    import vendor_sources
+
+    known = capture("git", "ls-files", "-z", "--", "entrypoints", "include", "runtime", "src", "tests", "tools", cwd=gateway)
+    registered = {relative for relative in known.split("\0") if relative}
+    registered.add(str(vendor_sources.REGISTRY))
+    registered.update(str(relative) for library in vendor_sources.selected(gateway) for relative in library.inputs)
+    if profile["inputs"].keys() != registered:
+        fail("build receipt input inventory does not match the captured checkout")
     mismatched = []
-    missing = []
     for relative, expected in profile["inputs"].items():
         path = gateway / relative
-        if not path.is_file():
-            missing.append(relative)
-        elif digest(path) != expected:
+        if not path.is_file() or not path.resolve().is_relative_to(gateway) or digest(path) != expected:
             mismatched.append(relative)
-    if missing or mismatched:
-        fail("build root is stale; missing=" + repr(missing[:5]) + " mismatched=" + repr(mismatched[:5]))
+    if mismatched:
+        fail("build root is stale; mismatched=" + repr(mismatched[:5]))
 
 
-def verify_release_identity(profile, identity):
+def verify_release_identity(profile, identity, tree):
+    source = profile.get("source_identity", {})
+    if (source.get("commit"), source.get("tree")) != (identity, tree):
+        fail("build receipt source commit or tree differs from the captured checkout")
     release_commit = profile.get("arguments", {}).get("release_commit")
     if release_commit != identity:
         fail(f"build root release identity is {release_commit!r}, expected {identity!r}; rebuild it with --release-commit")
+    if not (source.get("worktree_clean") and profile.get("identity_unchanged") and profile.get("inputs_unchanged")):
+        fail("build receipt does not prove unchanged inputs through completion")
 
 
-def static_libraries():
+def static_libraries(libraries, profile):
     paths = []
-    for formula, names in LIBRARIES.items():
-        prefix = Path(capture("brew", "--prefix", formula)).resolve()
+    prefixes = {}
+    build_dependencies = profile["dependency_artifacts"]
+    for formula, names in libraries.items():
+        prefix = Path(capture("brew", "--prefix", formula)).resolve(strict=True)
+        witnesses = [(Path(path), expected) for path, expected in build_dependencies.items()
+                     if Path(path).parent == prefix / "lib"]
+        if not witnesses or any(not path.is_file() or digest(path) != expected for path, expected in witnesses):
+            fail(f"{formula} installation differs from the build receipt")
+        prefixes[formula] = prefix
         for name in names:
             path = prefix / "lib" / name
             if not path.is_file():
                 fail(f"missing static library {path}")
             paths.append(path)
-    return paths
+    return paths, prefixes
 
 
 def compile_wrapper(profile, gateway, work, identity, source):
     flags = list(profile["flags"])
+    includes = [index + 1 for index, flag in enumerate(flags) if flag == "-I"]
+    if len(includes) != 2:
+        fail("build receipt does not identify the two gateway include roots")
+    flags[includes[0]] = str(gateway / "include")
+    flags[includes[1]] = str(gateway)
     if profile.get("sdk"):
         flags.extend(["-isysroot", profile["sdk"]])
     flags.extend([f"-ffile-prefix-map={source}=.", f"-fdebug-prefix-map={source}=."])
@@ -97,14 +122,16 @@ def compile_wrapper(profile, gateway, work, identity, source):
     version_object = work / "gateway-version.o"
     service_object = work / "mac-service.o"
     startup_object = work / "startup.o"
+    handoff_object = work / "mac-handoff.o"
     run([*flags, "-Dmain=uosGatewayMain", "-c", str(gateway / "entrypoints/gateway.cpp"), "-o", str(gateway_object)])
     run([*flags, f'-DUOS_PACKAGE_GIT_COMMIT="{identity}"', "-c", str(gateway / "packaging/macos/gateway-version.cpp"), "-o", str(version_object)])
     run([*flags, "-c", str(gateway / "packaging/macos/mac-service.cpp"), "-o", str(service_object)])
     run([*flags, "-c", str(gateway / "runtime/startup.cpp"), "-o", str(startup_object)])
-    return gateway_object, version_object, service_object, startup_object
+    run([*flags, "-c", str(gateway / "packaging/macos/mac-handoff.cpp"), "-o", str(handoff_object)])
+    return gateway_object, version_object, service_object, startup_object, handoff_object
 
 
-def link_binary(profile, work, build_root, objects, sqlite_object):
+def link_binary(profile, work, build_root, objects, sqlite_object, libraries):
     archive = build_root / "libuos_gateway.a"
     if not archive.is_file():
         fail(f"missing production archive {archive}")
@@ -128,7 +155,7 @@ def link_binary(profile, work, build_root, objects, sqlite_object):
         *map(str, objects),
         "-Xlinker", "-force_load", "-Xlinker", str(archive),
         *map(str, vendor_archives),
-        *map(str, static_libraries()),
+        *map(str, libraries),
         str(sqlite_object),
         "-Wl,-reproducible", "-Wl,-adhoc_codesign",
         "-o", str(binary),
@@ -153,7 +180,7 @@ def verify_binary(binary, identity):
     run(["codesign", "--verify", "--strict", str(binary)])
 
 
-def stage_release(gateway, source, work, binary, identity, previous_release):
+def stage_release(gateway, source, work, binary, identity, compiler, package, prefixes, vendors):
     stage = work / "stage"
     (stage / "bin").mkdir(parents=True)
     shutil.copy2(binary, stage / "bin/uos-gateway")
@@ -168,39 +195,33 @@ def stage_release(gateway, source, work, binary, identity, previous_release):
         target.parent.mkdir(parents=True, exist_ok=True)
         shutil.copy2(source_path, target)
     shutil.copy2(gateway / "packaging/macos/INSTALL.md", stage / "INSTALL.md")
-    if previous_release is not None:
-        licenses = previous_release / "licenses"
-        if licenses.is_dir():
-            shutil.copytree(licenses, stage / "licenses")
+    versions = package.stage_licenses(stage / "licenses", prefixes, vendors)
     tree = capture("git", "-C", str(source), "show", "-s", "--format=%T", identity)
     epoch = int(capture("git", "-C", str(source), "show", "-s", "--format=%ct", identity))
-    minimum = None
-    for line in capture("vtool", "-show-build", str(binary)).splitlines():
-        fields = line.split()
-        if fields[:1] == ["minos"]:
-            minimum = fields[1]
-            break
-    if minimum is None:
-        fail("could not read the binary minimum macOS version")
-    version = {}
-    if previous_release is not None and (previous_release / "VERSION").is_file():
-        version = json.loads((previous_release / "VERSION").read_text())
-    version.update({
+    build = {fields[0]: fields[1] for line in capture("vtool", "-show-build", str(binary)).splitlines()
+             if len(fields := line.split()) == 2 and fields[0] in ("minos", "sdk")}
+    if build.keys() != {"minos", "sdk"}:
+        fail("could not read the binary minimum macOS and SDK versions")
+    version = {
         "gitCommit": identity,
         "gitTree": tree,
         "target": "arm64-apple-darwin",
-        "minimumMacOS": {"uos-gateway": minimum},
-        "buildDate": datetime.now(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
-    })
+        "minimumMacOS": {"uos-gateway": build["minos"]},
+        "buildDate": datetime.fromtimestamp(epoch, timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "compiler": compiler,
+        "sdk": build["sdk"],
+        "static": versions,
+    }
     (stage / "VERSION").write_text(json.dumps(version, sort_keys=True, indent=2) + "\n")
     return stage, epoch
 
 
-def archive_stage(gateway, stage, output, epoch):
+def load_packager(gateway):
+    sys.path.insert(0, str(gateway / "tools"))
     spec = importlib.util.spec_from_file_location("macos_package_build", gateway / "packaging/macos/build.py")
     module = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(module)
-    module.archive_tree(stage, output, epoch)
+    return module
 
 
 def main():
@@ -211,7 +232,7 @@ def main():
     parser.add_argument("--output", type=Path, required=True, help="New package archive path")
     parser.add_argument("--work-dir", type=Path, required=True, help="New staging directory outside the checkout")
     parser.add_argument("--sqlite-object", type=Path, required=True, help="SQLite 3.54.0 static object")
-    parser.add_argument("--previous-release", type=Path, help="Current release, used for licenses and VERSION metadata")
+    parser.add_argument("--previous-release", type=Path, help=argparse.SUPPRESS)
     args = parser.parse_args()
     source = args.source.resolve()
     gateway = source / "cpp/gateway"
@@ -226,15 +247,31 @@ def main():
         fail(f"output already exists: {output}")
     if not sqlite_object.is_file():
         fail(f"missing SQLite object: {sqlite_object}")
-    profile = json.loads(find_provenance(build_root).read_text())
-    verify_inputs(profile, gateway)
-    verify_release_identity(profile, args.identity)
-    objects = compile_wrapper(profile, gateway, work, args.identity, source)
-    binary = link_binary(profile, work, build_root, objects, sqlite_object)
+    tree = verify_source(source, args.identity)
+    package = load_packager(gateway)
+    vendors = tuple(package.vendor_sources.selected(gateway))
+    with (build_root / ".build.lock").open("a") as build_lock:
+        fcntl.flock(build_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        profile = json.loads(find_provenance(build_root).read_text())
+        verify_release_identity(profile, args.identity, tree)
+        verify_inputs(profile, gateway)
+        if capture(profile["flags"][0], "--version") != profile["compiler"]:
+            fail("wrapper compiler differs from the production build receipt")
+        if profile["vendor_archives"].keys() != {vendor.archive for vendor in vendors}:
+            fail("build receipt does not cover all packaged vendor archives")
+        libraries, prefixes = static_libraries(package.LIBRARIES, profile)
+        before = [digest(path) for path in [*libraries, sqlite_object]]
+        objects = compile_wrapper(profile, gateway, work, args.identity, source)
+        binary = link_binary(profile, work, build_root, objects, sqlite_object, libraries)
+        if before != [digest(path) for path in [*libraries, sqlite_object]]:
+            fail("static link inputs changed during packaging")
     verify_binary(binary, args.identity)
-    previous = args.previous_release.resolve() if args.previous_release else None
-    stage, epoch = stage_release(gateway, source, work, binary, args.identity, previous)
-    archive_stage(gateway, stage, output, epoch)
+    stage, epoch = stage_release(gateway, source, work, binary, args.identity, profile["compiler"], package, prefixes, vendors)
+    with tempfile.TemporaryDirectory(prefix=".uos-gateway.", dir=output.parent) as scratch:
+        staged_archive = Path(scratch) / output.name
+        package.archive_tree(stage, staged_archive, epoch)
+        verify_source(source, args.identity)
+        os.link(staged_archive, output)
     print(json.dumps({
         "identity": args.identity,
         "archive": str(output),

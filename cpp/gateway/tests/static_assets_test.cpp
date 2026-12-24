@@ -568,10 +568,10 @@ TEST("admin analytics view places capacity history before current providers") {
   EXPECT_MATCH(adminHtml, R"re(id="card-provider-capacity">Provider analytics)re", "");
   EXPECT_MATCH(adminHtml, R"re(id="view-tab-analytics"[\s\S]*?>\s*Analytics\s*<)re", "");
   EXPECT_NO_MATCH(adminHtml, R"re(Fifteen-minute capacity, cached-input, and cache-write history)re", "");
-  EXPECT_MATCH(adminHtml, R"re(admin\.css\?v=admin-key-history-20261219)re", "");
+  EXPECT_MATCH(adminHtml, R"re(admin\.css\?v=cache-warnings-20261223)re", "");
   EXPECT_MATCH(adminCss, R"re(\[data-key-change-item\]::before\s*\{\s*content:\s*none;)re", "");
   EXPECT_MATCH(adminCss, R"re(\[data-key-change-item\]\s*\{[^}]*content-visibility:\s*visible;)re", "");
-  EXPECT_MATCH(adminHtml, R"re(admin\.js\?v=admin-ui-slop-20261219)re", "");
+  EXPECT_MATCH(adminHtml, R"re(admin\.js\?v=cache-warnings-20261223)re", "");
   EXPECT_MATCH(adminScript, R"re(endpoints\.has\("\/v1\/decisions"\))re", "");
   EXPECT_MATCH(adminScript, R"re(toLocaleString\(undefined,)re", "");
   EXPECT_MATCH(adminScript, R"re(timeZoneName: "short")re", "");

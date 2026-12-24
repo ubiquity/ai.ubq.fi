@@ -455,7 +455,11 @@ rt::Task<Routed> fetchResponsesWithPaidFallback(json::object body, Options optio
   if (authReauthenticationPrimary) primary = rt::Response(rt::bodyInit(primary.body()), {.status = 503, .statusText = primary.statusText(), .headers = primary.headers()});
   const auto reason = subscription && primaryStatus == 429
     ? std::optional<std::string>("primary_quota_blocked") : paidFallbackReasonFor(direct, primaryStatus, routingError);
-  if (telemetry) telemetry->fallbackReason = reason;
+  if (telemetry) {
+    telemetry->fallbackReason = reason;
+    if (telemetry->workerDecision && !subscription && !direct && reason)
+      telemetry->workerSubscriptionUnavailable = true;
+  }
   auto rejectAdmission = [&](const std::string& errorReason, const std::string& logReason) -> Routed {
     if (subscription) return selectClaudeResponse(subscription->routed, telemetry);
     if (direct) return health::rejectPaidAdmission(*direct, errorReason, telemetry, options.usageContext, options.model, logReason);

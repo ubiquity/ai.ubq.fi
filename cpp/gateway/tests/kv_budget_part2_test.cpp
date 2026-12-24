@@ -47,6 +47,7 @@
 #include "uos/cache/prompt_analytics_queue.hpp"
 #include "tests/helpers/responses_conformance_client.hpp"
 #include "tests/helpers/kv_budget_harness.hpp"
+#include "uos/rt/date.hpp"
 #include <set>
 using namespace uos;
 namespace h = uos::tests::helpers::kv_budget_harness;
@@ -201,11 +202,19 @@ namespace {
 ASYNC_TEST("terminal inference telemetry includes resolved defaults and response usage") {
   HarnessScope scope;seedRuntime();rt::console::Capture logs({rt::console::Method::info});const auto token="u_"+std::string(64,'5');AWAIT(seeded,h::seedKey(token,"telemetry",-1));(void)seeded;rt::env::remove("GIT_REVISION");rt::env::remove("GITHUB_SHA");rt::env::remove("DENO_DEPLOY_BUILD_ID");rt::env::remove("DENO_DEPLOYMENT_ID");
   json::object usage{{"input_tokens",1},{"input_tokens_details",json::object{{"cached_tokens",0},{"cache_write_tokens",1}}},{"output_tokens",1},{"total_tokens",2}};
+  const double beforeInference = rt::dateNow();
   rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo,rt::RequestInit){return h::sse(usage);}));const std::string cacheKey="must-not-appear-in-terminal-telemetry";const json::object body{{"input","ping"},{"prompt_cache_key",cacheKey}};AWAIT(response,h::handler(inference(token,body)));EXPECT_EQ(response.status(),200);const auto terminalRows=logPayloads(logs);ASSERT_EQ(terminalRows.size(),1U);const auto requestId=response.headers().get("x-uos-request-id");ASSERT(requestId);const auto& terminal=terminalRows[0];const auto cohortInput=std::string("uos-prompt-cache-account-cohort-v1")+char(0)+"acct-1";AWAIT(cohort,h::sha256Hex(cohortInput));
   const auto* memory = rt::getObject(terminal, "memory");
   ASSERT(memory);
   expectTerminalMemory(*memory);
+  const auto timestamp = rt::getString(terminal, "at");
+  ASSERT(timestamp);
+  const rt::Date terminalDate(*timestamp);
+  EXPECT(terminalDate.getTime() >= beforeInference);
+  EXPECT(terminalDate.getTime() <= rt::dateNow());
+  EXPECT_EQ(terminalDate.toISOString(), *timestamp);
   auto expected = expectedTerminal(terminal, *requestId, cohort);
+  expected.emplace("at", std::string(*timestamp));
   expected.emplace("memory", *memory);
   EXPECT(rt::deepEqual(terminal, expected));
   const auto encoded=rt::jsonStringify(terminal);EXPECT(!rt::includes(encoded,cacheKey));EXPECT(!rt::includes(encoded,"\"key_id\""));EXPECT(!rt::includes(encoded,"\"telemetry\""));h::assertOrderedTerminalTimings(terminal.as_object(),false);const auto accepted=logPayloads(logs,"[ai.ubq.fi] request_accepted");ASSERT(!accepted.empty());EXPECT_EQ(rt::getString(accepted[0],"request_id"),requestId);EXPECT(!rt::hasOwn(accepted[0].as_object(),"key_id"));

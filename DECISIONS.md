@@ -1,8 +1,22 @@
 # Gateway decisions
 
+## 2026-12-24 — Select worker routes from delivery evidence
+
+`ubiquity/worker` serves Responses and Chat Completions through eligible Codex and Claude Code subscription routes and the authorized DeepSeek Flash waterfall. Live catalogs and account state determine available models and efforts. The synthetic route honors provider selection, the caller's key and request limits, Claude OAuth subscription scope, and paid continuation and exact per-key provider/model grants. A mixed Claude pool can serve workers through an eligible OAuth account while preserving the healthy global active account. It uses Artificial Analysis intelligence and throughput as cold-start proxies. It keeps unknown scores eligible and retains below-floor candidates as fallback.
+
+The worker ranks eligible subscriptions before metered candidates. It can enter the authorized DeepSeek waterfall only when current routing evidence establishes unavailability for the complete selected subscription plan. Discovery gaps, request-specific context or effort skips, and transient failures without that proof do not authorize a metered attempt.
+
+Comparable recent delivery observations take precedence over cold estimates within the same funding tier. Billed costs count only in complete, same-unit comparisons of metered routes. Subscription use consumes capacity and time, which remain opportunity costs with no billed-token estimate. A delivered request or grouped Codex turn is a proxy for useful completion. The gateway does not measure task correctness or assign a monetary value to subscription quota. Terminal telemetry records the evidence, decision, and verified serving route without raw prompts or grouping identifiers.
+
+## 2026-12-24 — Mac upgrades retain the supervisor's listener
+
+The existing Mac LaunchAgent runs one supervisor that keeps port 7999 bound across compatible worker upgrades. The current worker drains active requests and closes durable state before the candidate can acquire the writer lock. A busy worker keeps serving, and a failed candidate restores the previous release on the retained socket. The first installation over a legacy process still requires a restart. The Mac procedure records when a deployment can use the listener handoff. [Runtime](cpp/gateway/docs/RUNTIME.md#mac-listener-handoff)
+
 ## 2026-12-24 — Official DeepSeek leads the Flash waterfall
 
 The owner asked to use official DeepSeek while Lithos had no credit. `ubiquity/deepseek-flash` now tries official DeepSeek first, then Lithos, OpenRouter, Surplus and OpenLux. Lithos stays enabled as the first fallback.
+
+The gateway attempts each exact provider and model pair at most once per request, after checking authorization for the caller's API key. Before semantic output, authentication failures, quota or capacity refusals, and transient serving failures can advance between the direct providers. Entering the paid tiers requires authoritative unavailability for every attempted direct route. Transient statuses and explicit infrastructure failures override quota or credential labels. Surplus can advance to OpenLux only on an authoritative quota or capacity refusal, and each paid route requires its own authorization. The successful provider owns the terminal response and usage. The gateway retains the names of attempted providers and the first fallback reason without exposing the abandoned provider's response body.
 
 ## 2026-12-24 — Codex stream headers commit at first dispatch
 
@@ -16,7 +30,7 @@ The macOS build driver used `-O0`. Release and test builds now use `-O2`.
 
 The Mac owner's gateway counts distinct successful, delivered Responses and Chat Completions requests per authenticated principal and session when usage explicitly reports zero cached input tokens and positive input. The Codex turn metadata session ID takes precedence over explicit session headers and the UUID prompt cache key fallback. A hit before the second miss leaves the first miss counted. A hit after a warning clears the episode so two new misses can raise it again. Unknown or invalid usage does not contribute.
 
-Provider analytics exposes active warnings with an opaque process-local session reference, the serving provider and model, the miss count, cache tokens and time. The gateway retains the 4,096 most recently missed sessions in memory and shows up to 32 active warnings. Restarting the Mac service clears the retained sessions and their warnings. A bounded optional queue sends only a generic high-priority notification on the warning transition when the owner has configured a private ntfy.sh topic.
+The gateway stores warning episodes in KV under a private keyed digest of the authenticated principal and session. An episode expires seven days after its latest miss. Each of the 64 shards retains up to 64 sessions. Provider analytics shows up to 32 active warnings with an opaque session reference, serving provider and model, miss count, cache tokens, and time. A successful compare-and-set elects one notification attempt per warning transition across overlapping gateway processes. If the owner has configured a private ntfy.sh topic, the bounded queue attempts a generic high-priority notification. A crash after the durable transition can lose the push while the warning remains visible in analytics.
 
 ## 2026-12-23 — Direct Claude cache placement follows the Messages contract
 
@@ -34,7 +48,13 @@ Chat leaves omitted and empty system instructions out of the Responses projectio
 
 ## 2026-12-23 — Orchestrator context follows the request
 
-The newest strict stable model in each enabled Claude Code and Codex catalog family competes in Artificial Analysis score order at its raw provider limit. This supersedes the December 22 million-token membership gate. Estimate text prompts before dispatch and skip only a candidate whose known window the estimate exceeds. Try candidates with unknown limits or prompts with opaque content or remote state. An upstream context rejection or candidate-specific translation or input rejection may advance the waterfall before semantic output, without marking the provider unavailable. If every available candidate exceeds context, return `context_length_exceeded` in the existing Codex compaction format for native streaming Responses and as an OpenAI HTTP error for other callers. Context misses preserve existing affinity and, like translation misses, cannot promote a lower-ranked fallback into a new pin. The advertised window is the largest known live pool limit capped at 1,000,000. Cold reads restore the same persisted contract shape and cap legacy values on read.
+The newest strict stable model in each enabled Claude Code and Codex catalog family competes in Artificial Analysis score order at its raw provider limit. This supersedes the December 22 million-token membership gate. Estimate text prompts before dispatch and skip only a candidate whose known window the estimate exceeds. Try candidates with unknown limits or prompts with opaque content or remote state. An upstream context rejection or candidate-specific translation or input rejection may advance the waterfall before semantic output, without marking the provider unavailable. When at least one candidate exceeds context and every other candidate also exceeds context or is cooling down, return `context_length_exceeded` in the existing Codex compaction format for native streaming Responses and as an OpenAI HTTP error for other callers (#1633). A pool with only cooldowns keeps its existing availability response. Other client rejections retain their existing precedence. Context misses preserve existing affinity and, like translation misses, cannot promote a lower-ranked fallback into a new pin. The advertised window is the largest known live pool limit capped at 1,000,000. Cold reads restore the same persisted contract shape and cap legacy values on read.
+
+## 2026-12-23 — Mac deployment verifies the captured release before activation
+
+Mac deployment builds from a clean detached worktree pinned to the captured commit. The fast packager verifies the receipt's source commit, tree, tracked input inventory and hashes, and release identity before reusing an archive of gateway objects. The full packager rechecks source identity before publication. A supplied archive is extracted into staging and checked against the captured commit and tree, the tracked public assets and install files, and the expected runtime layout before it is installed. An already installed release is reused only when it matches the verified staged archive byte for byte (#1631, #1632, #1634).
+
+Health must identify the target release and the sole listener on port 7999 must belong to its LaunchAgent before activation is recorded as successful. Listener ownership failures follow the existing rollback path. Rollback restores the recorded previous selector with compare-and-set and verifies that the previous release is healthy and owns the listener.
 
 ## 2026-12-23 — Mac gateway deploys sync the owner-local Codex runtime
 
