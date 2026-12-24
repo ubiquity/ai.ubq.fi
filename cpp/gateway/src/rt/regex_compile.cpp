@@ -124,7 +124,10 @@ namespace uos::rt::regex_detail {
         program.standardBase64 = true;
         return limits::kBase64InputBytes;
       }
-      if (flags == 0 && (pattern == R"(\r?\n\r?\n)" || pattern == R"(\r\n\r\n|\n\n|\r\r)" || pattern == R"(\r\n|\r|\n)" || pattern == R"(\r?\n)")) {
+      // DeepSeek and Lithos split SSE frames with mixed line endings: a CRLF is
+      // one line ending, a standalone CR or LF ends a frame, and a final CR is allowed.
+      if (flags == 0 && (pattern == R"(\r?\n\r?\n)" || pattern == R"(\r\n\r\n|\n\n|\r\r)" || pattern == R"(\r\n|\r|\n)" || pattern == R"(\r?\n)" ||
+                         pattern == R"((?:\r\n|\r(?!\n)|\n)(?:\r\n?|\n))")) {
         program.workBudget = limits::kSseRegexWorkBudget;
         program.sseFraming = true;
         return limits::kSseRegexSubjectBytes;
