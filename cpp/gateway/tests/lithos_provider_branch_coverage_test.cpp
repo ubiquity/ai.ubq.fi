@@ -478,3 +478,35 @@ ASYNC_TEST("lithos stream sessions release their reader lock even when the upstr
   co_await iterator.return_();
   EXPECT_EQ(*cancelAttempted, true);
 }
+
+
+ASYNC_TEST("lithos SSE accepts a large mixed-ending frame below the 4 MiB bound and rejects oversized frames") {
+  const std::size_t contentBytes = 1100 * 1024;
+  const std::string content(contentBytes, 'a');
+  json::array choices;
+  choices.push_back(json::object{{"index", 0}, {"delta", json::object{{"content", content}}}});
+  const json::object value = chunk(json::value(std::move(choices)));
+  const std::string data = "data: " + rt::jsonStringify(json::value(value));
+  for (const std::string ending : {"\n\n", "\r\r", "\r\n\r\n", "\r\n\n", "\n\r\n", "\r\n\r", "\n\r", "\r\r\n"}) {
+    auto collecting = collectFrames(sseResponse(data + ending + "data: [DONE]" + ending), std::nullopt);
+    const std::vector<json::object> frames = co_await std::move(collecting);
+    ASSERT_EQ(frames.size(), std::size_t{1});
+    const auto* parsedChoices = rt::getArray(frames[0], "choices");
+    ASSERT(parsedChoices && parsedChoices->size() == 1);
+    const auto* delta = rt::getObject((*parsedChoices)[0], "delta");
+    ASSERT(delta);
+    const auto parsedContent = rt::getString(*delta, "content");
+    ASSERT(parsedContent.has_value());
+    EXPECT_EQ(parsedContent->size(), contentBytes);
+  }
+
+  const std::string hostile = "data: " + std::string(static_cast<std::size_t>(4 * 1024 * 1024) + 1, 'x');
+  const rt::AsyncGenerator<json::object> oversized = lithos::iterateLithosChatCompletionStream(sseResponse(hostile), MODEL);
+  auto rejected = rejectionOf(oversized.next());
+  const rt::Reason reason = co_await std::move(rejected);
+  const std::optional<LithosErrorFields> error = lithosErrorOf(reason);
+  ASSERT(error.has_value());
+  EXPECT_EQ(error->code, std::string("lithos_upstream_invalid_response"));
+  EXPECT_EQ(error->status, 502.0);
+  expectMatch(error->message, "Upstream SSE frame exceeded the gateway bound.", __LINE__);
+}

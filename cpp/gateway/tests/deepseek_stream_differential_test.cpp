@@ -154,3 +154,72 @@ ASYNC_TEST("mixed SSE line endings survive every byte split without splitting a 
     }
   }
 }
+
+
+ASYNC_TEST("large mixed-ending DeepSeek SSE frames below the 4 MiB bound are accepted and hostile frames still fail") {
+  CredentialScope isolation;
+  const std::size_t contentBytes = 1100 * 1024;
+  const std::string content(contentBytes, 'a');
+  const json::object value{{"id", "fixture"}, {"created", 0},
+                           {"choices", json::array{json::object{{"index", 0},
+                                                                {"delta", json::object{{"content", content}}},
+                                                                {"finish_reason", nullptr}}}}};
+  const std::string data = "data: " + rt::jsonStringify(json::value(value));
+  for (const std::string ending : {"\n\n", "\r\r", "\r\n\r\n", "\r\n\n", "\n\r\n", "\r\n\r", "\n\r", "\r\r\n"}) {
+    auto fixture = std::make_shared<Fixture>();
+    const std::string wire = data + ending + "data: [DONE]" + ending;
+    fixture->chunks.push_back(rt::ByteChunk(wire.begin(), wire.end()));
+    rt::UnderlyingSource<rt::ByteChunk> source;
+    source.pull = [fixture](rt::ReadableStreamDefaultController<rt::ByteChunk> controller) {
+      if (fixture->index < fixture->chunks.size())
+        controller.enqueue(fixture->chunks[fixture->index++]);
+      else
+        controller.close();
+    };
+    const rt::ByteStream body(source, {.highWaterMark = 0});
+    auto iterator = stream::iterateDeepSeekChatCompletionStream(rt::Response(rt::BodyInit(body)), "deepseek-flash");
+    std::vector<stream::DeepSeekStreamFrame> frames;
+    for (;;) {
+      const auto next = co_await iterator.next();
+      if (next.done)
+        break;
+      frames.push_back(*next.value);
+    }
+    ASSERT_EQ(frames.size(), std::size_t{2});
+    const auto& chunkFrame = std::get<stream::DeepSeekStreamFrameChunk>(frames[0]);
+    const auto* chunkChoices = rt::getArray(chunkFrame.value, "choices");
+    ASSERT(chunkChoices && chunkChoices->size() == 1);
+    const auto* parsedDelta = rt::getObject((*chunkChoices)[0], "delta");
+    ASSERT(parsedDelta);
+    const auto parsedContent = rt::getString(*parsedDelta, "content");
+    ASSERT(parsedContent.has_value());
+    EXPECT_EQ(parsedContent->size(), contentBytes);
+    EXPECT(std::holds_alternative<stream::DeepSeekStreamFrameDone>(frames[1]));
+    EXPECT(!body.locked());
+  }
+
+  const std::string hostile = "data: " + std::string(static_cast<std::size_t>(uos::deepseek::index::MAX_DEEPSEEK_SSE_FRAME_BYTES) + 1, 'x');
+  auto oversized = std::make_shared<Fixture>();
+  oversized->chunks.push_back(rt::ByteChunk(hostile.begin(), hostile.end()));
+  rt::UnderlyingSource<rt::ByteChunk> hostileSource;
+  hostileSource.pull = [oversized](rt::ReadableStreamDefaultController<rt::ByteChunk> controller) {
+    if (oversized->index < oversized->chunks.size())
+      controller.enqueue(oversized->chunks[oversized->index++]);
+    else
+      controller.close();
+  };
+  const rt::ByteStream hostileBody(hostileSource, {.highWaterMark = 0});
+  auto hostileIterator = stream::iterateDeepSeekChatCompletionStream(rt::Response(rt::BodyInit(hostileBody)), "deepseek-flash");
+  bool rejected = false;
+  try {
+    for (;;) {
+      const auto next = co_await hostileIterator.next();
+      if (next.done)
+        break;
+    }
+  } catch (const stream::DeepSeekStreamError& error) {
+    rejected = true;
+    EXPECT_EQ(error.kind, std::string("frame_too_large"));
+  }
+  EXPECT(rejected);
+}
