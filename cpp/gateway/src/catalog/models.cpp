@@ -5,6 +5,7 @@
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
 #include "uos/synthetic/orchestrator.hpp"
+#include "uos/synthetic/worker.hpp"
 #include "uos/input_normalization.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/models/metadata.hpp"
@@ -247,14 +248,15 @@ json::array withDeepSeekWaterfallModel(json::array models) {
   if (!present) models.push_back(record);
   return models;
 }
-json::object buildOrchestratorCodexRecord() {
-  const auto contract = synthetic::orchestrator::catalogContract();
+namespace {
+json::object buildSyntheticCodexRecord(std::string_view id, std::string_view name, std::string_view description,
+                                       const synthetic::orchestrator::CatalogContract& contract) {
   json::array levels;
   for (const auto& effort : contract.reasoning_levels) levels.push_back(json::object{{"effort", effort}, {"description", codexReasoningEffortDescription(effort)}});
   json::object row{
-    {"slug", synthetic::orchestrator::MODEL_ID},
-    {"display_name", synthetic::orchestrator::DISPLAY_NAME},
-    {"description", synthetic::orchestrator::DESCRIPTION},
+    {"slug", id},
+    {"display_name", name},
+    {"description", description},
     {"owned_by", "ubiquity"},
     {"supported_endpoint_types", json::array{"openai-response", "openai-chat"}},
     {"supported_reasoning_levels", std::move(levels)},
@@ -274,16 +276,31 @@ json::object buildOrchestratorCodexRecord() {
   row["experimental_supported_tools"] = json::array{};
   return row;
 }
-json::array withOrchestratorModel(json::array models) {
-  const json::value record = buildOrchestratorCodexRecord();
+json::array withSyntheticModel(json::array models, std::string_view id, const json::value& record) {
   bool present = false;
   for (auto& row : models) {
-    if (rt::getString(row, "slug").value_or(rt::getString(row, "id").value_or("")) != synthetic::orchestrator::MODEL_ID) continue;
+    if (rt::getString(row, "slug").value_or(rt::getString(row, "id").value_or("")) != id) continue;
     row = record;
     present = true;
   }
   if (!present) models.push_back(record);
   return models;
+}
+} // namespace
+
+json::object buildOrchestratorCodexRecord() {
+  namespace orch = synthetic::orchestrator;
+  return buildSyntheticCodexRecord(orch::MODEL_ID, orch::DISPLAY_NAME, orch::DESCRIPTION, orch::catalogContract());
+}
+
+json::array withOrchestratorModel(json::array models) {
+  return withSyntheticModel(std::move(models), synthetic::orchestrator::MODEL_ID, buildOrchestratorCodexRecord());
+}
+
+json::array withWorkerModel(json::array models, bool subscription, bool deepSeek) {
+  namespace worker = synthetic::worker;
+  return withSyntheticModel(std::move(models), worker::MODEL_ID,
+    buildSyntheticCodexRecord(worker::MODEL_ID, worker::DISPLAY_NAME, worker::DESCRIPTION, worker::catalogContract(subscription, deepSeek)));
 }
 json::array lithosCodexModels() {
   json::array result;

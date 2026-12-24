@@ -16,6 +16,7 @@
 #include "uos/provider/venice_handlers.hpp"
 #include "uos/provider/metered_access.hpp"
 #include "uos/synthetic/orchestrator.hpp"
+#include "uos/synthetic/worker.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/models/codex_models_fetch.hpp"
 #include "uos/models/family_latest.hpp"
@@ -106,12 +107,13 @@ namespace {
   struct Options { policy::CodexModelMetadata modelMetadata; json::array messagesRaw; std::optional<defaults::ReasoningEffort> reasoningEffort; bool stream; bool includeUsage; };
   rt::Task<Step<Options>> validateChatCompletionsOptions(std::string model, std::string modelRaw, json::object raw) {
     policy::CodexModelMetadata metadata;
-    if (synthetic::orchestrator::isOrchestratorModel(model)) {
+    const bool worker = synthetic::worker::isWorkerModel(model);
+    if (worker || synthetic::orchestrator::isOrchestratorModel(model)) {
       co_await synthetic::orchestrator::restoreCatalogContract();
-      const auto contract = synthetic::orchestrator::catalogContract();
+      const auto contract = worker ? synthetic::worker::catalogContract(true, true) : synthetic::orchestrator::catalogContract();
       json::array levels;
       for (const auto& level : contract.reasoning_levels) levels.push_back(json::object{{"effort", level}, {"description", level}});
-      metadata.record = json::object{{"slug", synthetic::orchestrator::MODEL_ID}, {"supported_reasoning_levels", std::move(levels)},
+      metadata.record = json::object{{"slug", worker ? synthetic::worker::MODEL_ID : synthetic::orchestrator::MODEL_ID}, {"supported_reasoning_levels", std::move(levels)},
                                      {"default_reasoning_level", contract.default_reasoning_level},
                                      {"reasoning_effort_wire_map", json::object{{"ultra", "max"}}}};
       metadata.reasoning = policy::getCodexModelReasoning(metadata.record);
@@ -199,12 +201,16 @@ namespace {
     co_await rt::microtask();
   }
   rt::Task<Step<Dispatched>> dispatchAndPreflightChatCompletions(json::object body, rt::Request req, Model model, Options options, std::optional<std::string> clientVersion, std::string reasoning, std::vector<std::string> warnings, const tel::UsageContext* context, rt::AbortSignal downstream) {
-    if (synthetic::orchestrator::isOrchestratorModel(model.model)) {
+    const bool worker = synthetic::worker::isWorkerModel(model.model);
+    if (worker || synthetic::orchestrator::isOrchestratorModel(model.model)) {
       // The Chat adapter consumes one Responses SSE stream, then buffers or
       // translates it for the client. Force the candidate request to stream even
       // when the Chat client asked for a buffered completion.
       body["stream"] = true;
-      auto response = co_await synthetic::orchestrator::handleOrchestratorResponses(req, body, context);
+      if (worker && !options.reasoningEffort) rt::objectDelete(body, "reasoning");
+      auto route = worker ? synthetic::worker::handleWorkerResponses(req, body, context)
+                          : synthetic::orchestrator::handleOrchestratorResponses(req, body, context);
+      auto response = co_await std::move(route);
       const auto provider = response.headers().get("x-uos-upstream").value_or("ubiquity");
       const auto providerWarnings = policy::responseWarnings(response);
       warnings.insert(warnings.end(), providerWarnings.begin(), providerWarnings.end());
@@ -216,7 +222,8 @@ namespace {
       if (!response.body()) {
         tel::recordStreamTerminalType(context, "error");
         co_await tel::recordErrorUsage(context).wait();
-        co_return NotOk{tel::streamErrorResponse(502, "Orchestrator response missing body.", "orchestrator_missing_body", provider, warnings)};
+        co_return NotOk{tel::streamErrorResponse(502, worker ? "Worker response missing body." : "Orchestrator response missing body.",
+                                                   worker ? "worker_missing_body" : "orchestrator_missing_body", provider, warnings)};
       }
       const auto signal = openai::inferenceSignal(req, context);
       std::optional<rs::PreflightedResponsesStream> first;

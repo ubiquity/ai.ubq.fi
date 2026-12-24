@@ -607,6 +607,8 @@ namespace {
   }
 }
 
+#include "worker_handler_vectors.inc"
+
 ASYNC_TEST("orchestrator handler: 429 falls through and the second turn keeps the served model") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA), std::string(SOL)});

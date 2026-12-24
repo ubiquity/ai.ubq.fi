@@ -22,6 +22,7 @@
 #include "uos/deepseek/waterfall_handler.hpp"
 #include "uos/deepseek/waterfall.hpp"
 #include "uos/synthetic/orchestrator_catalog.hpp"
+#include "uos/synthetic/worker.hpp"
 #include "uos/deepseek/index.hpp"
 #include "uos/codex/index.hpp"
 #include "uos/paid_fallback/removed_provider.hpp"
@@ -50,6 +51,7 @@
 #include "uos/codex/auth.hpp"
 
 #include <array>
+#include <cmath>
 #include <memory>
 #include <span>
 #include <unordered_set>
@@ -485,7 +487,7 @@ namespace {
       co_return response;
     }
     const auto dispatchContext = responses_native_headers::nativeHeaderUsageContext(req, rawRecord, context); const auto* dispatch = dispatchContext ? &*dispatchContext : nullptr;
-    if (synthetic::orchestrator::isOrchestratorModel(requested)) {
+    if (synthetic::orchestrator::isOrchestratorModel(requested) || synthetic::worker::isWorkerModel(requested)) {
       const auto stream = reqs::resolveResponsesStreamSettings(rawRecord, rawRecord);
       if (const auto* error = std::get_if<reqs::ResponsesStepNotOk>(&stream)) co_return error->response;
       if (const auto input = reqs::normalizeResponsesInput(rt::get(rawRecord, "input"));
@@ -497,6 +499,9 @@ namespace {
       const auto reasoning = request_policy::parseReasoningParam(rt::get(rawRecord, "reasoning"));
       if (const auto* error = std::get_if<request_policy::ParseFieldNotOk>(&reasoning))
         co_return http::openaiError(400, error->message, "invalid_request_error", {.param = "reasoning"});
+      if (synthetic::worker::isWorkerModel(requested)) {
+        co_return co_await synthetic::worker::handleWorkerResponses(req, std::move(rawRecord), dispatch);
+      }
       auto task = synthetic::orchestrator::handleOrchestratorResponses(req, std::move(rawRecord), dispatch);
       co_return co_await std::move(task);
     }
@@ -623,6 +628,22 @@ namespace {
         if (found == result.scores.end() || score > found->second) result.scores[*mapped] = score;
       }
     }
+    if (const auto* rows = rt::getArray(raw, "worker_benchmarks")) {
+      for (const auto& row : *rows) {
+        const auto id = rt::getString(row, "id");
+        const auto score = rt::getNumber(row, "intelligence");
+        if (!id || !score || !worker::usableMeasurement(*score) || *score == 0) continue;
+        const auto key = worker::benchmarkKeyFromAaSlug(*id);
+        if (!key) continue;
+        auto speed = rt::getNumber(row, "output_tokens_per_second");
+        if (speed && (!worker::usableMeasurement(*speed) || *speed == 0)) speed.reset();
+        worker::insertBenchmark(result.workerBenchmarks, *key, {*score, speed});
+      }
+    }
+    if (!result.workerBenchmarks.empty()) {
+      result.workerBenchmarksGeneratedAtMs = rt::getNumber(raw, "worker_benchmarks_generated_at_ms").value_or(result.generated_at_ms);
+      result.workerBenchmarkSource = "kv";
+    }
     if (const auto* contractRaw = rt::get(raw, "contract")) result.contract = parseCatalogContract(*contractRaw);
     if (!result.scores.empty()) result.source = "kv";
     return result;
@@ -636,10 +657,10 @@ namespace {
     co_return parseStoredRanking(entry.value);
   }
 
-  rt::Task<void> storeRanking(std::shared_ptr<rt::Kv> kv, const std::map<std::string, double>& scores, double generated_at_ms) {
+  rt::Task<void> storeRanking(std::shared_ptr<rt::Kv> kv, const Ranking& ranking) {
     if (!kv) co_return;
     std::map<std::string, double> slugScores;
-    for (const auto& [gateway, score] : scores) {
+    for (const auto& [gateway, score] : ranking.scores) {
       if (!rt::Number::isFinite(score)) continue;
       const auto slug = models::family_latest::aaSlugForGatewayModelId(gateway);
       if (!slug) continue;
@@ -647,7 +668,17 @@ namespace {
     }
     json::array rows;
     for (const auto& [slug, score] : slugScores) rows.push_back(json::object{{"slug", slug}, {"score", score}});
-    json::object stored{{"generated_at_ms", generated_at_ms}, {"rows", std::move(rows)}};
+    json::object stored{{"generated_at_ms", ranking.generated_at_ms}, {"rows", std::move(rows)}};
+    json::array benchmarkRows;
+    for (const auto& [id, benchmark] : ranking.workerBenchmarks) {
+      json::object row{{"id", id}, {"intelligence", benchmark.intelligence}};
+      if (benchmark.outputTokensPerSecond) row["output_tokens_per_second"] = *benchmark.outputTokensPerSecond;
+      benchmarkRows.push_back(std::move(row));
+    }
+    if (!benchmarkRows.empty()) {
+      stored["worker_benchmarks"] = std::move(benchmarkRows);
+      stored["worker_benchmarks_generated_at_ms"] = ranking.workerBenchmarksGeneratedAtMs;
+    }
     stored["contract"] = catalogContractJson(catalogContract());
     const rt::KvValue value{json::object(stored)};
     (void)co_await kv->set(RANKING_KV_KEY, value);
@@ -723,10 +754,23 @@ namespace {
     }
     if (pages.empty()) co_return previous;
     auto scores = parseAaRanking(pages);
-    if (scores.empty()) co_return previous;
-    const double generated_at_ms = rt::dateNow();
-    co_await storeRanking(kv, scores, generated_at_ms);
-    co_return Ranking{generated_at_ms, std::move(scores), std::string("artificial_analysis"), resolvedCatalogContract()};
+    auto benchmarks = worker::benchmarksFromPages(pages);
+    if (scores.empty() && benchmarks.empty()) co_return previous;
+    const double now = rt::dateNow();
+    auto updated = previous;
+    if (!scores.empty()) {
+      updated.scores = std::move(scores);
+      updated.generated_at_ms = now;
+      updated.source = "artificial_analysis";
+      updated.contract = resolvedCatalogContract();
+    }
+    if (!benchmarks.empty()) {
+      updated.workerBenchmarks = std::move(benchmarks);
+      updated.workerBenchmarksGeneratedAtMs = now;
+      updated.workerBenchmarkSource = "artificial_analysis";
+    }
+    co_await storeRanking(kv, updated);
+    co_return updated;
   }
 }
 
@@ -739,7 +783,7 @@ bool hasUnscoredStableId(const Ranking& ranking, const std::vector<std::string>&
   return false;
 }
 
-rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds) {
+rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds, bool wantsWorkerBenchmarks) {
   auto kvPromise = kv::getKv();
   std::shared_ptr<rt::Kv> kv = co_await kvPromise.wait();
   if (!rankingMemo) {
@@ -755,7 +799,9 @@ rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds) {
   // cached ranking is over an hour old; otherwise the 24h cache stands. A
   // failed fetch keeps the last-good ranking regardless of its age.
   const bool due_for_new_model = has_unscored && (!has_generated || age_ms >= RANKING_REFRESH_MIN_AGE_MS);
-  if (cache_fresh && !due_for_new_model) co_return *rankingMemo;
+  const bool worker_due = wantsWorkerBenchmarks &&
+    (rankingMemo->workerBenchmarks.empty() || now_ms - rankingMemo->workerBenchmarksGeneratedAtMs >= RANKING_TTL_MS);
+  if (cache_fresh && !due_for_new_model && !worker_due) co_return *rankingMemo;
   if (lastRankingRefreshAttemptMs > 0 && now_ms >= lastRankingRefreshAttemptMs &&
       now_ms - lastRankingRefreshAttemptMs < RANKING_REFRESH_MIN_AGE_MS)
     co_return *rankingMemo;
@@ -764,7 +810,7 @@ rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds) {
   lastRankingRefreshAttemptMs = now_ms;
   try {
     Ranking refreshed = co_await refreshRanking(kv, *key, *rankingMemo);
-    if (!refreshed.scores.empty()) rankingMemo = std::move(refreshed);
+    if (!refreshed.scores.empty() || !refreshed.workerBenchmarks.empty()) rankingMemo = std::move(refreshed);
   } catch (...) {
     // A failed fetch keeps the cached scores and current order; the attempt
     // timestamp above prevents another fetch for an hour.
@@ -871,7 +917,8 @@ rt::Task<void> storeCooldown(ModelCooldown cooldown) {
 
 rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition*>& plan,
                                            const openai_telemetry::UsageContext* usageContext,
-                                           std::map<std::string, std::string>* skipped_reasons) {
+                                           std::map<std::string, std::string>* skipped_reasons,
+                                           bool record_catalog_cooldowns = true) {
   const auto has = [&plan](std::string_view provider) {
     return std::any_of(plan.begin(), plan.end(), [provider](const auto* value) { return value->provider == provider; });
   };
@@ -943,7 +990,7 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
         if (value->provider == "codex") {
           if (!listedInCatalog(value->id) && !request_policy::isAdditionalTrustedCodexModel(std::string(value->id))) {
             if (skipped_reasons) skipped_reasons->insert_or_assign(std::string(value->id), "codex_catalog_missing");
-            co_await record_missing(*value);
+            if (record_catalog_cooldowns) co_await record_missing(*value);
             it = plan.erase(it);
             continue;
           }
@@ -1000,7 +1047,7 @@ rt::Task<void> filterUnavailableCandidates(std::vector<const CandidateDefinition
         for (auto it = plan.begin(); it != plan.end();) {
           if ((*it)->provider == "claude_code" && !contains((*it)->id)) {
             if (skipped_reasons) skipped_reasons->insert_or_assign(std::string((*it)->id), "claude_catalog_missing");
-            co_await record_missing(**it);
+            if (record_catalog_cooldowns) co_await record_missing(**it);
             it = plan.erase(it);
             continue;
           }
@@ -1751,5 +1798,309 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   }
   if (earliest_retry_ms > rt::dateNow()) co_return coolingDownResponse(earliest_retry_ms);
   co_return decorate(unavailableResponse(), MODEL_ID, "", attempts, "");
+}
+}
+
+namespace uos::synthetic::worker {
+namespace {
+  namespace orch = orchestrator;
+  namespace wf = deepseek::waterfall;
+  namespace tel = openai_telemetry;
+
+  rt::Response unavailable() {
+    return http::openaiError(503, "No eligible worker route is available.", "worker_unavailable", {.type = "server_error"});
+  }
+
+  std::string countBucket(std::optional<double> count) {
+    if (!count || *count < 0 || !rt::Number::isFinite(*count)) return "unknown";
+    int exponent = 0;
+    (void)std::frexp(*count, &exponent);
+    return std::to_string(exponent);
+  }
+
+  std::string requestClass(const json::object& record, std::optional<double> promptTokens, bool chat) {
+    const auto* tools = rt::getArray(record, "tools");
+    const auto limit = rt::getNumber(record, "max_output_tokens");
+    return std::string(chat ? "chat" : "responses") + (tools && !tools->empty() ? ":tools:" : ":text:") +
+      countBucket(promptTokens) + ":" + countBucket(limit);
+  }
+
+  std::optional<std::string> turnGroup(const rt::Request& req, const tel::UsageContext* context) {
+    const auto metadata = req.headers().get("x-codex-turn-metadata");
+    if (!context || !context->keyId || !metadata || metadata->size() > 8192) return std::nullopt;
+    try {
+      const auto record = rt::jsonParse(*metadata);
+      const auto session = rt::getString(record, "session_id");
+      const auto thread = rt::getString(record, "thread_id");
+      const auto turn = rt::getString(record, "turn_id");
+      const auto conversation = session ? session : thread;
+      if (!conversation || conversation->empty() || conversation->size() > 128 ||
+          !turn || turn->empty() || turn->size() > 128) return std::nullopt;
+      // Keep grouping private and scoped to the authenticated gateway key.
+      return *context->keyId + ":" + std::to_string(conversation->size()) + ":" +
+        std::string(*conversation) + std::string(*turn);
+    } catch (const std::exception&) {
+      return std::nullopt;
+    }
+  }
+
+  std::optional<double> deepSeekFloor(const Benchmarks& benchmarks,
+      const deepseek::flash_aliases::DeepSeekFlashAliases::Models& models) {
+    // Stable provider-specific aliases may resolve to concrete versions.
+    // Never assign a version's benchmark to an unversioned alias.
+    std::optional<double> floor;
+    for (const auto* model : {&models.deepseek, &models.lithos, &models.openrouter, &models.surplus, &models.openlux}) {
+      const Route route{"", *model, std::string(wf::DEEPSEEK_WATERFALL_DEFAULT_REASONING_LEVEL), Funding::metered, ""};
+      const auto benchmark = findBenchmark(benchmarks, route);
+      if (benchmark && (!floor || benchmark->intelligence < *floor)) floor = benchmark->intelligence;
+    }
+    return floor;
+  }
+
+  std::optional<Candidate> chooseEffort(Route route, const orch::CandidateDefinition& definition, std::string defaultEffort,
+      const std::optional<std::string>& requested, const Benchmarks& benchmarks, bool deepSeek, std::optional<double> floor) {
+    if (requested) {
+      auto effort = *requested == "ultra" ? std::string("max") : *requested;
+      const auto exact = std::find(definition.reasoning_levels.begin(), definition.reasoning_levels.end(), effort);
+      if (!definition.reasoning_levels.empty() && exact == definition.reasoning_levels.end()) {
+        if (effort == "none") return std::nullopt;
+        effort = orch::effortForCandidate(definition, effort);
+      }
+      if (definition.reasoning_levels.empty() && effort != "none") effort = orch::effortForCandidate(definition, effort);
+      defaultEffort = std::move(effort);
+    }
+    std::vector<Candidate> candidates;
+    const auto add = [&](std::string_view effort, bool isDefault) {
+      route.effort = effort;
+      const auto evidence = recentObservations().comparable(route, rt::dateNow());
+      if (!isDefault && !hasTierBenchmark(benchmarks, route) && evidence.observations < MIN_COMPARABLE_OBSERVATIONS) return;
+      const auto benchmark = findBenchmark(benchmarks, route);
+      candidates.push_back({route, deepSeek, benchmark ? std::optional(benchmark->intelligence) : std::nullopt,
+                            evidence, isDefault, benchmark ? benchmark->outputTokensPerSecond : std::nullopt});
+    };
+    add(defaultEffort, true);
+    if (!requested) {
+      for (const auto effort : definition.reasoning_levels) {
+        if (effort != defaultEffort && effort != "ultra") add(effort, false);
+      }
+    }
+    const auto preferred = std::stable_partition(candidates.begin(), candidates.end(), [floor](const auto& candidate) {
+      return passesCapabilityFloor(candidate, floor);
+    });
+    rankCandidates(candidates, preferred == candidates.begin() ? candidates.end() : preferred);
+    return candidates.front();
+  }
+
+  json::object describeCandidate(const Candidate& candidate) {
+    return json::object{
+      {"model", candidate.route.model}, {"provider", candidate.route.provider}, {"effort", candidate.route.effort},
+      {"funding", candidate.route.funding == Funding::metered ? "metered" : "subscription"},
+      {"outcome", "not_reached"}, {"basis", selectionBasisName(selectionBasis(candidate))},
+      {"intelligence_index_proxy", json::value_from(candidate.capability)},
+      {"benchmark_output_tokens_per_second", json::value_from(candidate.benchmarkOutputTokensPerSecond)},
+      {"observed_groups", candidate.evidence.observations}, {"delivered_groups", candidate.evidence.delivered},
+      {"observed_elapsed_ms_per_delivery", json::value_from(candidate.evidence.elapsedMsPerDelivery)},
+      {"observed_tokens_per_delivery", json::value_from(candidate.evidence.tokensPerDelivery)},
+      {"observed_fresh_input_tokens_per_delivery", json::value_from(candidate.evidence.freshInputTokensPerDelivery)},
+      {"observed_cached_input_tokens_per_delivery", json::value_from(candidate.evidence.cachedInputTokensPerDelivery)},
+      {"observed_cache_write_tokens_per_delivery", json::value_from(candidate.evidence.cacheWriteTokensPerDelivery)},
+      {"observed_output_tokens_per_delivery", json::value_from(candidate.evidence.outputTokensPerDelivery)},
+      {"observed_charge_per_delivery", chargeJson(candidate.evidence.chargePerDelivery)},
+    };
+  }
+
+  rt::Task<rt::Response> dispatchDeepSeek(rt::Request req, const orch::CandidateDefinition&, std::string,
+                                          json::object record, const tel::UsageContext* context) {
+    record["model"] = wf::DEEPSEEK_WATERFALL_MODEL_ID;
+    co_return co_await deepseek::waterfall_handler::handleDeepSeekWaterfallResponses(req, record, record, context);
+  }
+}
+
+rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object record, const tel::UsageContext* context) {
+  const auto requested = explicitEffort(record);
+  if (requested && !orch::isSupportedEffort(*requested)) {
+    co_return http::openaiError(400, "Unsupported worker reasoning effort.", "unsupported_reasoning_effort",
+                                {.param = "reasoning.effort"});
+  }
+
+  const auto telemetry = context ? context->responseTelemetry : nullptr;
+  const auto group = turnGroup(req, context);
+  if (telemetry) {
+    telemetry->model = std::string(MODEL_ID);
+    telemetry->workerObservationGroup = group;
+    telemetry->workerDecision = json::object{{"evidence_target", "delivered_request_or_turn_proxy"},
+      {"grouping", group ? "codex_turn" : "request"}, {"candidates", json::array{}}, {"served", nullptr}};
+  }
+  const auto selection = co_await provider::selection::loadProviderSelectionCached();
+  if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return unavailable();
+
+  const bool chat = rt::URL(req.url()).pathname().starts_with("/v1/chat/completions");
+  const auto callerKey = orch::conversationKey(req, record);
+  const auto affinityKey = callerKey.empty() || !context || !context->keyId ? std::string{} :
+      models::family_latest::conversationPinKey(std::string(MODEL_ID) + ":" + *context->keyId, callerKey);
+  const auto pinned = orch::conversationPin(affinityKey, rt::dateNow());
+  auto runtime = co_await orch::resolveRuntimeCandidates(selection, pinned);
+  auto ready = runtime.definitions;
+  std::map<std::string, std::string> skipped;
+  co_await orch::filterUnavailableCandidates(ready, context, &skipped, false);
+  // Metered continuation requires both the key's spend policy and the
+  // waterfall's explicit per-provider/model authorization.
+  auto deepSeekHops = context && context->paidFallbackEnabled == true
+    ? co_await deepseek::waterfall_handler::eligibleDeepSeekWaterfallHops(context)
+    : std::vector<deepseek::waterfall_handler::DeepSeekWaterfallHop>{};
+  if (ready.empty() && deepSeekHops.empty()) co_return unavailable();
+
+  const auto ranking = co_await orch::loadRanking(runtime.rankingIds, true);
+  auto benchmarks = ranking.workerBenchmarks;
+  for (const auto& [id, score] : ranking.scores) benchmarks.try_emplace(id, Benchmark{score});
+  const auto aliases = deepseek::flash_aliases::currentDeepSeekFlashAliases();
+  const auto floor = deepSeekFloor(benchmarks, aliases.models);
+  const auto statelessRecord = orch::withoutProviderState(record);
+  const auto promptTokens = orch::estimatePromptTokens(statelessRecord);
+  const auto shape = requestClass(statelessRecord, promptTokens, chat);
+  const auto downstream = openai::downstreamSignalFor(req, context);
+  if (telemetry) {
+    auto& decision = *telemetry->workerDecision;
+    const auto benchmarkTime = ranking.workerBenchmarksGeneratedAtMs > 0
+      ? ranking.workerBenchmarksGeneratedAtMs : ranking.generated_at_ms;
+    decision["benchmark_source"] = ranking.workerBenchmarks.empty() ? ranking.source : ranking.workerBenchmarkSource;
+    decision["benchmark_age_ms"] = benchmarkTime > 0 ? json::value(rt::dateNow() - benchmarkTime) : json::value(nullptr);
+    decision["deepseek_intelligence_floor_proxy"] = json::value_from(floor);
+    decision["requested_effort"] = json::value_from(requested);
+    decision["request_class"] = shape;
+  }
+
+  std::vector<Candidate> candidates;
+  for (const auto* value : ready) {
+    const auto route = Route{orch::providerRoute(value->provider), std::string(value->id), "", Funding::subscription, shape};
+    std::vector<std::string> efforts(value->reasoning_levels.begin(), value->reasoning_levels.end());
+    auto candidate = chooseEffort(route, *value, orch::defaultReasoningLevelFor(efforts), requested, benchmarks, false, floor);
+    if (candidate) candidates.push_back(std::move(*candidate));
+    else skipped.emplace(value->id, "reasoning_effort_unavailable");
+  }
+  const orch::CandidateDefinition deepSeekDefinition{wf::DEEPSEEK_WATERFALL_MODEL_ID, "deepseek_waterfall",
+    wf::DEEPSEEK_WATERFALL_CONTEXT_WINDOW_TOKENS, "max", wf::DEEPSEEK_WATERFALL_REASONING_LEVELS};
+  if (!deepSeekHops.empty()) {
+    const auto& hop = deepSeekHops.front();
+    const Route route{provider::metered_access::canonicalProvider(hop.provider), hop.model, "", Funding::metered, shape};
+    auto candidate = chooseEffort(route, deepSeekDefinition, std::string(wf::DEEPSEEK_WATERFALL_DEFAULT_REASONING_LEVEL),
+                                  requested, benchmarks, true, floor);
+    if (candidate) candidates.push_back(std::move(*candidate));
+    else skipped.emplace(wf::DEEPSEEK_WATERFALL_MODEL_ID, "reasoning_effort_unavailable");
+  }
+  const auto lower = std::stable_partition(candidates.begin(), candidates.end(), [floor](const auto& value) {
+    return passesCapabilityFloor(value, floor);
+  });
+  rankCandidates(candidates, lower);
+  rankCandidates(candidates, candidates.end(), lower);
+  json::array* trace = telemetry ? &telemetry->workerDecision->at("candidates").as_array() : nullptr;
+  if (trace) {
+    for (const auto& candidate : candidates) {
+      auto row = describeCandidate(candidate);
+      row["capability_floor"] = !candidate.capability ? "unknown" : passesCapabilityFloor(candidate, floor) ? "qualified" : "fallback_below";
+      trace->push_back(std::move(row));
+    }
+    for (const auto& [model, reason] : skipped)
+      trace->push_back(json::object{{"model", model}, {"outcome", "skipped"}, {"reason", reason}});
+  }
+
+  const orch::OrchestratorOptions deepSeekOptions{.dispatch = dispatchDeepSeek};
+  const orch::OrchestratorOptions subscriptionOptions{};
+  auto subscriptionContext = context ? *context : tel::UsageContext{};
+  subscriptionContext.claudeOAuthOnly = true;
+  std::size_t contextMisses = 0;
+  std::optional<rt::Response> firstRejection;
+  std::optional<rt::Response> lastUnavailable;
+  std::optional<std::string> fallbackReason;
+  for (std::size_t index = 0; index < candidates.size(); ++index) {
+    const auto& candidate = candidates[index];
+    if (downstream.aborted()) break;
+    auto* row = trace ? &(*trace)[index].as_object() : nullptr;
+    const auto* definition = candidate.deepSeek ? &deepSeekDefinition : runtime.byId.at(candidate.route.model);
+    const bool preserveState = !candidate.deepSeek && pinned && *pinned == candidate.route.model && index == 0;
+    auto attemptRecord = preserveState ? record : statelessRecord;
+    const auto estimated = preserveState ? orch::estimatePromptTokens(attemptRecord) : promptTokens;
+    if (estimated && definition->context_window > 0 && *estimated > definition->context_window) {
+      ++contextMisses;
+      if (row) { (*row)["outcome"] = "skipped"; (*row)["reason"] = "context_window"; }
+      continue;
+    }
+
+    const auto attemptStarted = rt::performanceNow();
+    if (telemetry) {
+      telemetry->workerAttemptStartedAtMs = attemptStarted;
+      telemetry->workerSurplusMicrocredits.reset();
+    }
+    auto attempt = co_await orch::attemptCandidate(candidate.deepSeek ? deepSeekOptions : subscriptionOptions, req, *definition,
+      orch::withCandidateEffort(std::move(attemptRecord), candidate.route.effort),
+      candidate.deepSeek ? context : &subscriptionContext);
+    if (attempt.disposition == orch::AttemptDisposition::delivered) {
+      if (row) (*row)["outcome"] = "served";
+      const std::string wireProvider = attempt.response.headers().get("x-uos-upstream").value_or(
+        telemetry && telemetry->provider ? *telemetry->provider : orch::providerRoute(definition->provider));
+      const auto servedModel = candidate.deepSeek
+        ? (telemetry ? telemetry->model : std::nullopt)
+        : std::optional(candidate.route.model);
+      const std::string canonicalProvider = candidate.deepSeek ? provider::metered_access::canonicalProvider(wireProvider) : wireProvider;
+      const bool allowedProvider = !candidate.deepSeek ? wireProvider == candidate.route.provider :
+        std::any_of(deepSeekHops.begin(), deepSeekHops.end(), [&](const auto& hop) {
+          return provider::metered_access::canonicalProvider(hop.provider) == canonicalProvider && servedModel == hop.model;
+        });
+      const auto attemptedHops = attempt.response.headers().get("x-uos-attempted-providers");
+      if (telemetry && candidate.deepSeek && attemptedHops && attemptedHops->find(',') != std::string::npos)
+        telemetry->workerAttemptStartedAtMs.reset();
+      if (telemetry) {
+        telemetry->workerDecision->at("served") = json::object{
+          {"provider", canonicalProvider}, {"model", json::value_from(servedModel)}, {"effort", candidate.route.effort},
+          {"funding", candidate.route.funding == Funding::metered ? "metered" : "subscription"},
+          {"route_verified", allowedProvider && servedModel.has_value()},
+        };
+        if (fallbackReason && !telemetry->fallbackReason) telemetry->fallbackReason = fallbackReason;
+      }
+      if (!candidate.deepSeek && !fallbackReason && contextMisses == 0 && allowedProvider)
+        orch::recordConversationPin(affinityKey, candidate.route.model, rt::dateNow());
+      if (!attempt.response.headers().get("x-uos-upstream") && allowedProvider)
+        attempt.response.headers().set("x-uos-upstream", wireProvider);
+      co_return std::move(attempt.response);
+    }
+
+    const auto failure = orch::failureClassName(attempt.failure_class);
+    if (row) { (*row)["outcome"] = "attempted"; (*row)["reason"] = failure; }
+    if (!fallbackReason) fallbackReason = "worker:" + candidate.route.model + ":" + failure;
+    if (attempt.disposition == orch::AttemptDisposition::client_error ||
+        attempt.disposition == orch::AttemptDisposition::committed_failure ||
+        attempt.response.headers().get("RateLimit-Policy").value_or("").starts_with("\"api-key\""))
+      co_return std::move(attempt.response);
+    if (attempt.failure_class == orch::FailureClass::context_window) ++contextMisses;
+    if (orch::isRequestFailure(attempt.failure_class)) {
+      if (!attempt.response.ok() && !firstRejection) firstRejection = std::move(attempt.response);
+      continue;
+    }
+    // Request and policy rejections do not modify the shared cooldown or
+    // penalize subsequent requests using a different key or task shape.
+    if (!candidate.deepSeek && telemetry && telemetry->provider == candidate.route.provider &&
+        telemetry->model == candidate.route.model &&
+        (attempt.failure_class == orch::FailureClass::transport || attempt.failure_class == orch::FailureClass::stream ||
+         attempt.failure_class == orch::FailureClass::upstream) && !downstream.aborted()) {
+      recentObservations().append(candidate.route, Observation{rt::dateNow(), false, rt::performanceNow() - attemptStarted}, group);
+    }
+    lastUnavailable = std::move(attempt.response);
+  }
+
+  if (telemetry && fallbackReason) telemetry->fallbackReason = fallbackReason;
+  if (contextMisses > 0 && contextMisses == candidates.size() && !downstream.aborted()) {
+    const deepseek::responses::DeepSeekResponsesFailure overflow{
+      "The input exceeds the context window of every available worker candidate.", "input",
+      std::string(orch::CONTEXT_LENGTH_EXCEEDED), "aggregate_context_overflow"};
+    if (chat) co_return http::openaiError(400, overflow.message, *overflow.code, {.param = overflow.param});
+    co_return deepseek::context_admission_failure::chatResponsesProjectionFailure(req, record, overflow, context);
+  }
+  if (firstRejection) co_return std::move(*firstRejection);
+  if (lastUnavailable) co_return std::move(*lastUnavailable);
+  if (requested && candidates.empty()) {
+    co_return http::openaiError(400, "No eligible worker route supports the requested reasoning effort.",
+                                "unsupported_reasoning_effort", {.param = "reasoning.effort"});
+  }
+  co_return unavailable();
 }
 }

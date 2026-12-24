@@ -14,7 +14,7 @@
       "impl": "cpp/gateway/src/models/family_latest.cpp",
       "loc": 0,
       "ported": true,
-      "tests": ["tests/orchestrator_test.cpp", "tests/orchestrator_handler_test.cpp", "tests/orchestrator_whitelist_test.cpp"]
+      "tests": ["tests/orchestrator_test.cpp", "tests/orchestrator_handler_test.cpp", "tests/orchestrator_whitelist_test.cpp", "tests/worker_policy_test.cpp"]
     },
     "cpp/gateway/src/provider/liquid.cpp": {
       "deps": [],
