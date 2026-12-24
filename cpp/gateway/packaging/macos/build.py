@@ -87,6 +87,29 @@ def copy_license_files(prefix, destination):
         shutil.copyfile(path, destination / path.name)
 
 
+
+def stage_licenses(licenses, prefixes, vendors):
+    versions = {"SQLite": SQLITE_VERSION}
+    for formula, prefix in prefixes.items():
+        versions[formula] = prefix.name
+        if formula != "boost":
+            copy_license_files(prefix, licenses / formula)
+    for library in ("boost", "compiler-rt"):
+        destination = licenses / library
+        destination.mkdir(parents=True)
+        shutil.copyfile(GATEWAY / "packaging/macos" / f"{library}.LICENSE", destination / "LICENSE")
+    for library in vendors:
+        versions[library.name] = library.version
+        destination = licenses / library.name
+        copy_license_files(GATEWAY / "third_party" / library.name, destination)
+        notice = GATEWAY / "docs/licenses" / library.name / "NOTICE"
+        if library.name in ("simdjson", "simdutf") or notice.is_file():
+            shutil.copyfile(notice, destination / "NOTICE")
+    for library in ("sqlite", "denokv"):
+        (licenses / library).mkdir()
+        shutil.copyfile(GATEWAY / "packaging" / f"{library.upper()}-LICENSE", licenses / library / "LICENSE")
+    return versions
+
 def archive_tree(stage, output, epoch):
     with output.open("xb") as raw, gzip.GzipFile(filename="", mode="wb", fileobj=raw, mtime=0) as compressed:
         with tarfile.open(fileobj=compressed, mode="w|", format=tarfile.USTAR_FORMAT) as tar:
@@ -136,29 +159,13 @@ def build(work, output, jobs):
     (stage / "bin").mkdir(parents=True)
     licenses = stage / "licenses"
     static_libraries = [sqlite_obj]
-    versions = {"SQLite": SQLITE_VERSION}
+    prefixes = {}
     for formula, archives in LIBRARIES.items():
         prefix = Path(capture("brew", "--prefix", formula, env=env)).resolve(strict=True)
-        versions[formula] = prefix.name
+        prefixes[formula] = prefix
         static_libraries.extend(prefix / "lib" / archive for archive in archives)
-        if formula != "boost":
-            copy_license_files(prefix, licenses / formula)
-    for library in ("boost", "compiler-rt"):
-        destination = licenses / library
-        destination.mkdir(parents=True)
-        shutil.copyfile(GATEWAY / "packaging/macos" / f"{library}.LICENSE", destination / "LICENSE")
-    for library in vendors:
-        directory = GATEWAY / "third_party" / library.name
-        versions[library.name] = library.version
-        static_libraries.append(build_root / library.archive)
-        destination = licenses / library.name
-        copy_license_files(directory, destination)
-        notice = GATEWAY / "docs/licenses" / library.name / "NOTICE"
-        if library.name in ("simdjson", "simdutf") or notice.is_file():
-            shutil.copyfile(notice, destination / "NOTICE")
-    for library in ("sqlite", "denokv"):
-        (licenses / library).mkdir()
-        shutil.copyfile(GATEWAY / "packaging" / f"{library.upper()}-LICENSE", licenses / library / "LICENSE")
+    versions = stage_licenses(licenses, prefixes, vendors)
+    static_libraries.extend(build_root / library.archive for library in vendors)
 
     env["SDKROOT"] = profile["sdk"]
     build_env["SDKROOT"] = profile["sdk"]
