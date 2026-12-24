@@ -38,6 +38,8 @@ namespace uos::provider::surplus_claude_request {
     std::optional<std::vector<std::string>> nativeReasoningEfforts{};
     /** The direct Claude lane omits Codex's unsupported hosted web-search declaration instead of rejecting the turn. */
     std::optional<bool> omitHostedWebSearch{};
+    /** Direct Claude defaults to native system messages, unless the model rejected that role. */
+    bool useNativeSystemMessages = true;
     friend bool operator==(const SurplusClaudeRequestOptions&, const SurplusClaudeRequestOptions&) = default;
   };
 

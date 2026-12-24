@@ -431,6 +431,35 @@ body[data-page="admin"] [data-help][data-tone="warning"] {
   line-height: 1.5;
 }
 
+body[data-page="admin"] [data-cache-warnings]:not([hidden]) {
+  display: grid;
+  gap: 10px;
+  padding: 12px 16px;
+  border-radius: var(--radius-sm);
+  background: var(--warning-fill);
+}
+
+body[data-page="admin"] [data-cache-warnings] > h3 {
+  margin: 0;
+  color: var(--warning);
+  font-size: 0.875rem;
+}
+
+body[data-page="admin"] [data-cache-warnings] > ul {
+  display: grid;
+  gap: 10px;
+  margin: 0;
+  padding: 0;
+  list-style: none;
+}
+
+body[data-page="admin"] [data-cache-warnings] li {
+  display: grid;
+  gap: 2px;
+  overflow-wrap: anywhere;
+  font-size: 0.8125rem;
+}
+
 body[data-page="admin"] [data-badge][data-state="warning"] {
   border-color: var(--warning);
   background: var(--warning-fill);

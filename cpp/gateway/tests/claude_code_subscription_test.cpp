@@ -623,8 +623,8 @@ TEST("Claude anchors keep the requested TTL, tool order and authoritative post-r
   request["model"] = "claude-unknown";
   const auto other = cc::buildClaudeCodeRequest(request);
   ASSERT(other);
-  EXPECT_EQ(other->body.at("system").as_array().size(), 4u);
-  EXPECT_EQ(other->body.at("messages").as_array().size(), 3u);
+  EXPECT_EQ(rt::jsonStringify(other->body.at("system")), rt::jsonStringify(system));
+  EXPECT_EQ(rt::jsonStringify(other->body.at("messages")), rt::jsonStringify(messages));
 }
 
 TEST("Claude never supplements explicit policy or exceeds four markers across native sections") {
@@ -670,25 +670,27 @@ TEST("Claude cache anchors skip empty instructions and keep unplaceable reminder
       {"role":"developer","content":"C"}
     ]})"));
   ASSERT(mixed);
-  const auto& system = mixed->body.at("system").as_array();
-  EXPECT_EQ(rt::getString(system.at(0), "text"), "A");
-  EXPECT_EQ(rt::getString(system.at(1), "text"), "B");
+  EXPECT(!rt::get(mixed->body, "system"));
   const auto& messages = mixed->body.at("messages").as_array();
-  ASSERT_EQ(messages.size(), 4u);
-  EXPECT_EQ(rt::getString(messages.back().at("content").at(0), "text"), "C");
+  ASSERT_EQ(messages.size(), 5u);
+  EXPECT_EQ(rt::getString(messages.at(1).at("content").at(0), "text"), "A");
+  EXPECT_EQ(rt::getString(messages.back().at("content").at(0), "text"), "B");
+  EXPECT_EQ(rt::getString(messages.back().at("content").at(1), "text"), "C");
 }
 
-TEST("Claude keeps an explicit long-lived reminder before a short-lived user breakpoint") {
+TEST("Claude fallback keeps an explicit long-lived reminder before a short-lived user breakpoint") {
   const auto built = cc::buildClaudeCodeRequest(requestBody(R"({
     "model":"claude-opus-5-5","input":[
       {"role":"user","content":"question"},
       {"role":"developer","content":[{"type":"input_text","text":"policy","cache_control":{"type":"ephemeral","ttl":"1h"}}]},
       {"role":"user","content":[{"type":"input_text","text":"more","cache_control":{"type":"ephemeral","ttl":"5m"}}]}
-    ]})"));
+    ]})"), {.useNativeSystemMessages = false});
   ASSERT(built);
   EXPECT_EQ(built->explicitBreakpointCount, 2);
-  EXPECT_EQ(rt::getString(built->body.at("system").at(0).at("cache_control"), "ttl"), "1h");
-  EXPECT_EQ(rt::getString(built->body.at("messages").at(0).at("content").at(1).at("cache_control"), "ttl"), "5m");
+  EXPECT(!rt::get(built->body, "system"));
+  const auto& content = built->body.at("messages").at(0).at("content");
+  EXPECT_EQ(rt::getString(content.at(1).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(content.at(2).at("cache_control"), "ttl"), "5m");
 }
 
 TEST("Claude keeps explicit user markers on their blocks when an interleaved reminder has to follow the turn") {

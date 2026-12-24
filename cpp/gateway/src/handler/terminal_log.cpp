@@ -1,6 +1,8 @@
 // Terminal request logging and delivery decoration, split out of src/handler.ts.
 #include "uos/rt/memory.hpp"
+#include "uos/rt/date.hpp"
 #include "uos/handler/terminal_log.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 
 #include "uos/cache/prompt_analytics_queue.hpp"
 #include "uos/config.hpp"
@@ -121,6 +123,7 @@ namespace uos::handler::terminal_log {
           if (telemetry) putOptional(key, (*telemetry).*member);
           else terminal.emplace(key, nullptr);
         };
+        terminal.emplace("at", rt::Date(rt::dateNow()).toISOString());
         terminal.emplace("request_id", input.requestId);
         if (nativeHttpFailure) terminal.emplace("native_http_failure", json::value_from(*nativeHttpFailure, &storage));
         terminal.emplace("route", input.route);
@@ -221,8 +224,15 @@ namespace uos::handler::terminal_log {
         return rt::jsonStringify(record);
       }();
       rt::console::info("[ai.ubq.fi] request_terminal", std::move(recordText));
-      if (input.authenticatedRequest == false) co_return;
       const bool completed = !data.streamReadFailure && telemetry && telemetry->completed;
+      if (completed && data.response.ok() && data.deliveryOutcome == "delivered" && input.request) {
+        const auto model = telemetry->orchestratorDecision && telemetry->orchestratorDecision->servedModel
+          ? *telemetry->orchestratorDecision->servedModel : telemetry->model.value_or("unknown");
+        cache::prompt_cache_warning::recordCompleted(*input.request, {
+          provider, model, telemetry->usageTelemetryStatus, telemetry->inputTokens, telemetry->cachedInputTokens, telemetry->cacheWriteInputTokens,
+        });
+      }
+      if (input.authenticatedRequest == false) co_return;
       cache::telemetry_gate::PromptCacheTelemetryEvent telemetryEvent{
         .provider = provider, .model = telemetry ? telemetry->model : std::nullopt, .route = input.route, .status = static_cast<double>(data.response.status()),
         .completed = completed, .usageTelemetryStatus = telemetry ? telemetry->usageTelemetryStatus : "missing",

@@ -27,6 +27,7 @@
 #include "uos/responses_handler.hpp"
 #include "uos/chat/envelope.hpp"
 #include "uos/responses_stream.hpp"
+#include "uos/runtime/http_early_sse.hpp"
 #include "uos/runtime_config.hpp"
 #include "uos/subscription/gemini.hpp"
 #include "uos/synthetic/orchestrator.hpp"
@@ -776,6 +777,59 @@ ASYNC_TEST("orchestrator handler: a model absent from the full catalog is skippe
   co_await rt::sleep(1);
 }
 
+ASYNC_TEST("orchestrator handler: native headers commit before the first upstream request and fallback still works") {
+  for (const bool all_fail : {false, true}) {
+    Fixture fixture;
+    co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+    auto req = request("orchestrator-early-headers", "medium");
+    req.headers().set("x-codex-turn-metadata", R"({"session_id":"session","thread_id":"thread","turn_id":"turn"})");
+    int commits = 0;
+    const auto remove = uos::runtime::http_early_sse::registerEarlySseHeaders(req, [&commits](const auto&) { ++commits; return true; });
+    const auto cleanup = rt::scopeExit(remove);
+    std::vector<bool> committed_at_dispatch;
+    FakeUpstream upstream([&](const std::string& model, const json::object&) {
+      committed_at_dispatch.push_back(uos::runtime::http_early_sse::earlySseHeadersCommitted(req));
+      return !all_fail && model == SOL ? servedSse(model) : rateLimited();
+    });
+    const rt::GlobalFetchOverride fetch(upstream.fetch);
+    auto context = paid_context("orchestrator-early-headers");
+    context.responseTelemetry = uos::openai_telemetry::createResponseTelemetryState();
+    auto response = co_await uos::responses_handler::handleResponses(req, &context);
+    const auto text = co_await response.text();
+    ASSERT_EQ(committed_at_dispatch.size(), std::size_t{2});
+    EXPECT(committed_at_dispatch.front());
+    EXPECT_EQ(commits, 1);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(rt::includes(text, "SOL_SERVED"), !all_fail);
+    EXPECT_EQ(rt::includes(text, "response.failed"), all_fail);
+    EXPECT(upstream.paid.empty());
+    co_await rt::sleep(1);
+  }
+}
+
+ASYNC_TEST("orchestrator handler: native headers commit before a Claude candidate responds") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  auto req = request("orchestrator-early-headers-claude", "medium");
+  req.headers().set("x-codex-turn-metadata", R"({"session_id":"session","thread_id":"thread","turn_id":"turn"})");
+  const auto remove = uos::runtime::http_early_sse::registerEarlySseHeaders(req, [](const auto&) { return true; });
+  const auto cleanup = rt::scopeExit(remove);
+  FakeUpstream upstream([](const std::string&, const json::object&) { return rateLimited(); });
+  upstream.claude_models = {"claude-opus-5-6"};
+  bool committed_at_dispatch = false;
+  upstream.claude_handler = [&](const json::object&) {
+    committed_at_dispatch = uos::runtime::http_early_sse::earlySseHeadersCommitted(req);
+    return claudeServedSse("claude-opus-5-6", "OPUS_SERVED");
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  auto context = paid_context("orchestrator-early-headers-claude");
+  auto response = co_await uos::responses_handler::handleResponses(req, &context);
+  const auto text = co_await response.text();
+  EXPECT(committed_at_dispatch);
+  EXPECT(rt::includes(text, "OPUS_SERVED"));
+  co_await rt::sleep(1);
+}
+
 ASYNC_TEST("orchestrator handler: every cooling candidate returns 503 before upstream") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA), std::string(SOL)}, true);
@@ -1148,11 +1202,12 @@ ASYNC_TEST("orchestrator handler: a whitelist naming only removed candidates fai
 }
 
 ASYNC_TEST("orchestrator handler: a late developer reminder preserves the Claude prefix and logs the actual cache policy") {
+  constexpr std::string_view model = "claude-opus-5-6";
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA)}, false, true);
-  co_await fixture.setWhitelist(std::vector<std::string>{"claude-fable-5-2"});
+  co_await fixture.setWhitelist(std::vector<std::string>{std::string(model)});
   FakeUpstream upstream([](const std::string&, const json::object&) { return rt::Response("unexpected provider", {.status = 500}); });
-  upstream.claude_models = {"claude-fable-5-2"};
+  upstream.claude_models = {std::string(model)};
   // Compare synthetic wire prefixes only in the mock. The moving marker
   // itself is metadata and is excluded from the message content hash.
   const auto digest = [](const json::value& value) {
@@ -1169,7 +1224,7 @@ ASYNC_TEST("orchestrator handler: a late developer reminder preserves the Claude
     EXPECT_EQ(messages.at(0).at("content").at(0).as_object().erase("cache_control"), first ? 1u : 0u);
     if (!first) messages.resize(2);
     prefixes.push_back({digest(native.at("tools")), digest(native.at("system")), digest(messages)});
-    auto response = claudeServedSse("claude-fable-5-2", "OK");
+    auto response = claudeServedSse(std::string(model), "OK");
     response.headers().set("request-id", first ? "req_first" : "req_next");
     return response;
   };

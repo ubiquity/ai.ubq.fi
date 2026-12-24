@@ -1,5 +1,6 @@
 // Port of src/responses-handler.ts.
 #include "uos/responses_handler.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 #include "uos/http.hpp"
 #include "uos/responses_native_headers.hpp"
 #include "uos/responses_replay.hpp"
@@ -463,6 +464,7 @@ namespace {
     auto rawRecord = std::get<reqs::ResponsesStepOk<reqs::ReadResponsesRequestValue>>(std::move(request)).value.rawRecord;
     auto extensionsTask = provider::openrouter_request_controls::openRouterPromptCacheRequestExtensions(rawRecord); rt::Promise<std::optional<rt::OrderedSet<std::string>>> extensionsPending(std::move(extensionsTask)); const auto extensions = co_await extensionsPending.wait();
     const auto invalid = reqs::validateResponsesRequestFields(rawRecord, rawRecord, extensions ? &*extensions : nullptr); if (invalid) co_return *invalid;
+    cache::prompt_cache_warning::bindSession(req, rawRecord);
     const auto requested = rt::trim(rt::getString(rawRecord, "model").value_or(""));
     if (models::family_latest::isAlias(requested)) {
       const auto conversation = synthetic::orchestrator::conversationKey(req, rawRecord);

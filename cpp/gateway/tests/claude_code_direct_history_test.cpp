@@ -12,6 +12,7 @@
 #include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/test_async.hpp"
+#include "uos/sentinel/upstream_capture.hpp"
 
 #include <algorithm>
 #include <memory>
@@ -416,6 +417,78 @@ ASYNC_TEST("direct Claude preserves foreign public reasoning and completed custo
   EXPECT_EQ(result.classification.kind, "ok");
   ASSERT_EQ(captured.size(), 1u);
   expectPreparedHistory(captured.front());
+}
+
+ASYNC_TEST("direct Claude retries a system role rejection once and remembers the exact model") {
+  auto body = codexBody(json::array{
+    json::object{{"role", "user"}, {"content", "question"}},
+    json::object{{"role", "developer"}, {"content", "note"}},
+    json::object{{"role", "user"}, {"content", "continuation"}},
+  });
+  body["model"] = "claude-future-role-probe-42";
+  body["instructions"] = "stable policy";
+  std::vector<json::object> captured;
+  std::size_t admitted = 0;
+  std::size_t dispatched = 0;
+  bool rejectOther = false;
+  const rt::Fetch fetcher([&](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+    captured.push_back(rt::jsonParse(std::get<std::string>(*init.body)).as_object());
+    if (captured.size() == 1)
+      return rt::Response(R"({"type":"error","error":{"type":"invalid_request_error","message":"messages.1.role: Unexpected role \"system\". The Messages API accepts a top-level system parameter."}})",
+                          {.status = 400, .headers = rt::Headers{{"content-type", "application/json"}}});
+    if (rejectOther)
+      return rt::Response(R"({"type":"error","error":{"type":"invalid_request_error","message":"Mid-conversation system messages must follow the user turn."}})",
+                          {.status = 400, .headers = rt::Headers{{"content-type", "application/json"}}});
+    return messagesSse();
+  });
+  auto options = directOptions(fetcher);
+  const auto recorder = uos::sentinel::upstream_capture::createSentinelUpstreamRecorder();
+  options.sentinelUpstreamRecorder = recorder;
+  options.beforeDispatch = [&]() -> rt::Task<std::optional<uos::api_key_policy::ApiKeyProviderDispatch>> {
+    ++admitted;
+    co_return std::nullopt;
+  };
+  options.onDispatch = [&] { ++dispatched; };
+
+  AWAIT(first, cc::fetchClaudeCodeResponses(body, options));
+  EXPECT_EQ(first.response.status(), 200.0);
+  EXPECT_EQ(first.classification.kind, "ok");
+  EXPECT((co_await first.response.text()).find("OK") != std::string::npos);
+  const auto trace = recorder.snapshotAndSeal();
+  ASSERT_EQ(trace.attempts.size(), 2u);
+  EXPECT_EQ(trace.attempts[0].status, 400);
+  EXPECT_EQ(trace.attempts[0].terminal, "eof");
+  EXPECT(!trace.attempts[0].chunks_base64.empty());
+  EXPECT_EQ(trace.attempts[1].status, 200);
+  recorder.dispose();
+  options.sentinelUpstreamRecorder.reset();
+  ASSERT_EQ(captured.size(), 2u);
+  EXPECT_EQ(admitted, 1u);
+  EXPECT_EQ(dispatched, 1u);
+  EXPECT_EQ(rt::getString(captured[0].at("messages").at(1), "role"), "system");
+  EXPECT_EQ(rt::jsonStringify(captured[0].at("system")), rt::jsonStringify(captured[1].at("system")));
+  EXPECT_EQ(captured[1].at("messages").as_array().size(), 1u);
+  const auto& fallback = captured[1].at("messages").at(0).at("content");
+  EXPECT_EQ(rt::getString(fallback.at(0), "text"), "question");
+  EXPECT_EQ(rt::getString(fallback.at(1), "text"), "[Earlier instruction, quoted as user context]\n{\"role\":\"developer\",\"content\":\"note\"}");
+  EXPECT_EQ(rt::getString(fallback.at(2), "text"), "continuation");
+
+  AWAIT(second, cc::fetchClaudeCodeResponses(body, options));
+  EXPECT_EQ(second.response.status(), 200.0);
+  ASSERT_EQ(captured.size(), 3u);
+  EXPECT_EQ(rt::jsonStringify(captured[1]), rt::jsonStringify(captured[2]));
+
+  body["model"] = "claude-future-role-probe-43";
+  rejectOther = true;
+  AWAIT(positional, cc::fetchClaudeCodeResponses(body, options));
+  EXPECT_EQ(positional.response.status(), 400.0);
+  ASSERT_EQ(captured.size(), 4u);
+  EXPECT_EQ(rt::getString(captured[3].at("messages").at(1), "role"), "system");
+  rejectOther = false;
+  AWAIT(other, cc::fetchClaudeCodeResponses(body, options));
+  EXPECT_EQ(other.response.status(), 200.0);
+  ASSERT_EQ(captured.size(), 5u);
+  EXPECT_EQ(rt::getString(captured[4].at("messages").at(1), "role"), "system");
 }
 
 ASYNC_TEST("direct Claude preserves grouped shell and high-detail view_image results in order across retry") {

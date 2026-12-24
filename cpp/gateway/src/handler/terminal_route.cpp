@@ -1,10 +1,12 @@
 #include "uos/handler/terminal_route.hpp"
+#include "uos/rt/date.hpp"
 #include "uos/handler/admission.hpp"
 #include "uos/handler/terminal_log.hpp"
 #include "uos/api_key_policy.hpp"
 #include "uos/auth/index.hpp"
 #include "uos/auth/local_development_key.hpp"
 #include "uos/chat/envelope.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 #include "uos/config.hpp"
 #include "uos/decisions/handlers.hpp"
 #include "uos/embeddings/handlers.hpp"
@@ -586,6 +588,10 @@ namespace uos::handler::terminal_route {
         state->sentinelReplayCandidate = sentinel::replay_observation::captureAcceptedSentinelReplayInput(state->req, state->requestId);
       rt::Promise<std::string> principalPending(http::resolveIdempotencyPrincipal(authResult));
       state->idempotencyPrincipal = co_await principalPending.wait();
+      if ((terminalRoute == "responses" || terminalRoute == "chat.completions") &&
+          !std::holds_alternative<auth::index::ClientAuthMethodDisabled>(authResult.method)) {
+        cache::prompt_cache_warning::bindPrincipal(req, state->idempotencyPrincipal, authResult.token);
+      }
       rt::Promise<std::optional<rt::Response>> admissionPending(state->acquireProcessPermit());
       auto admissionRefusal = co_await admissionPending.wait();
       if (admissionRefusal) co_return *admissionRefusal;
@@ -613,7 +619,7 @@ namespace uos::handler::terminal_route {
       if (state->usageReservation) state->usageContext.beforeProviderDispatch = state->usageReservation->beforeProviderDispatch;
       state->usageContext.sentinelUpstreamRecorder = state->sentinelUpstreamRecorder;
       if (terminalRoute) {
-        json::object event{{"request_id", requestId}, {"route", *terminalRoute}, {"queue_wait_ms", state->admissionWaitMs.value_or(0)},
+        json::object event{{"at", rt::Date(rt::dateNow()).toISOString()}, {"request_id", requestId}, {"route", *terminalRoute}, {"queue_wait_ms", state->admissionWaitMs.value_or(0)},
           {"git_sha", config::runtimeGitSha()}, {"deno_revision", config::runtimeDeploymentId()}};
         rt::console::info("[ai.ubq.fi] request_accepted", rt::jsonStringify(event));
       }
