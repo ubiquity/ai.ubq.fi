@@ -637,13 +637,12 @@ namespace {
         if (!key) continue;
         auto speed = rt::getNumber(row, "output_tokens_per_second");
         if (speed && (!worker::usableMeasurement(*speed) || *speed == 0)) speed.reset();
-        auto cost = rt::getNumber(row, "cost_per_task");
-        if (cost && (!worker::usableMeasurement(*cost) || *cost == 0)) cost.reset();
-        worker::insertBenchmark(result.workerBenchmarks, *key, {*score, speed, cost});
+        worker::insertBenchmark(result.workerBenchmarks, *key, {*score, speed});
       }
     }
     if (!result.workerBenchmarks.empty()) {
       result.workerBenchmarksGeneratedAtMs = rt::getNumber(raw, "worker_benchmarks_generated_at_ms").value_or(result.generated_at_ms);
+      result.workerBenchmarksVersion = rt::getNumber(raw, "worker_benchmarks_version").value_or(0);
       result.workerBenchmarkSource = "kv";
     }
     if (const auto* contractRaw = rt::get(raw, "contract")) result.contract = parseCatalogContract(*contractRaw);
@@ -675,12 +674,12 @@ namespace {
     for (const auto& [id, benchmark] : ranking.workerBenchmarks) {
       json::object row{{"id", id}, {"intelligence", benchmark.intelligence}};
       if (benchmark.outputTokensPerSecond) row["output_tokens_per_second"] = *benchmark.outputTokensPerSecond;
-      if (benchmark.costPerTask) row["cost_per_task"] = *benchmark.costPerTask;
       benchmarkRows.push_back(std::move(row));
     }
     if (!benchmarkRows.empty()) {
       stored["worker_benchmarks"] = std::move(benchmarkRows);
       stored["worker_benchmarks_generated_at_ms"] = ranking.workerBenchmarksGeneratedAtMs;
+      stored["worker_benchmarks_version"] = ranking.workerBenchmarksVersion;
     }
     stored["contract"] = catalogContractJson(catalogContract());
     const rt::KvValue value{json::object(stored)};
@@ -770,6 +769,7 @@ namespace {
     if (!benchmarks.empty()) {
       updated.workerBenchmarks = std::move(benchmarks);
       updated.workerBenchmarksGeneratedAtMs = now;
+      updated.workerBenchmarksVersion = worker::WORKER_BENCHMARK_SCHEMA_VERSION;
       updated.workerBenchmarkSource = "artificial_analysis";
     }
     co_await storeRanking(kv, updated);
@@ -803,10 +803,9 @@ rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds, bo
   // failed fetch keeps the last-good ranking regardless of its age.
   const bool due_for_new_model = has_unscored && (!has_generated || age_ms >= RANKING_REFRESH_MIN_AGE_MS);
   const bool worker_due = wantsWorkerBenchmarks &&
-    (now_ms - rankingMemo->workerBenchmarksGeneratedAtMs >= RANKING_TTL_MS ||
-     // Also covers an empty table and rows stored before task costs were kept.
-     std::none_of(rankingMemo->workerBenchmarks.begin(), rankingMemo->workerBenchmarks.end(),
-                  [](const auto& entry) { return entry.second.costPerTask.has_value(); }));
+    (rankingMemo->workerBenchmarks.empty() ||
+     rankingMemo->workerBenchmarksVersion < worker::WORKER_BENCHMARK_SCHEMA_VERSION ||
+     now_ms - rankingMemo->workerBenchmarksGeneratedAtMs >= RANKING_TTL_MS);
   if (cache_fresh && !due_for_new_model && !worker_due) co_return *rankingMemo;
   if (lastRankingRefreshAttemptMs > 0 && now_ms >= lastRankingRefreshAttemptMs &&
       now_ms - lastRankingRefreshAttemptMs < RANKING_REFRESH_MIN_AGE_MS)
@@ -1887,8 +1886,7 @@ namespace {
       if (!isDefault && !hasTierBenchmark(benchmarks, route) && evidence.observations < MIN_COMPARABLE_OBSERVATIONS) return;
       const auto benchmark = findBenchmark(benchmarks, route);
       candidates.push_back({route, deepSeek, benchmark ? std::optional(benchmark->intelligence) : std::nullopt,
-                            evidence, isDefault, benchmark ? benchmark->outputTokensPerSecond : std::nullopt,
-                            benchmark ? benchmark->costPerTask : std::nullopt});
+                            evidence, isDefault, benchmark ? benchmark->outputTokensPerSecond : std::nullopt});
     };
     add(defaultEffort, true);
     if (!requested) {
@@ -1931,7 +1929,6 @@ namespace {
       {"outcome", "not_reached"}, {"basis", selectionBasisName(selectionBasis(candidate))},
       {"intelligence_index_proxy", json::value_from(candidate.capability)},
       {"benchmark_output_tokens_per_second", json::value_from(candidate.benchmarkOutputTokensPerSecond)},
-      {"benchmark_cost_per_task", json::value_from(candidate.benchmarkCostPerTask)},
       {"observed_groups", candidate.evidence.observations}, {"delivered_groups", candidate.evidence.delivered},
       {"observed_elapsed_ms_per_delivery", json::value_from(candidate.evidence.elapsedMsPerDelivery)},
       {"observed_tokens_per_delivery", json::value_from(candidate.evidence.tokensPerDelivery)},

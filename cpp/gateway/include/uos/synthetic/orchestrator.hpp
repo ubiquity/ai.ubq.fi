@@ -594,6 +594,7 @@ namespace uos::synthetic::orchestrator {
     std::optional<CatalogContract> contract;
     worker::Benchmarks workerBenchmarks{};
     double workerBenchmarksGeneratedAtMs = 0;
+    double workerBenchmarksVersion = 0;
     std::string workerBenchmarkSource = "unavailable";
   };
 

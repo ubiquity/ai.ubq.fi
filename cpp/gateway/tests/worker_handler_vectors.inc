@@ -9,7 +9,17 @@ ASYNC_TEST("worker handler: both inference endpoints select a live tier and pres
   const std::string better = "gpt-9.1-astra";
   co_await fixture.seed({earlier, better});
   co_await fixture.setWhitelist(std::vector<std::string>{"ubiquity/worker"});
-  co_await seedOrchestratorRanking(fixture, {{"gpt-8-1-terra", 51}, {"gpt-9-1-astra", 70}}, rt::dateNow());
+  const double benchmark_time = rt::dateNow();
+  co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
+    json::object{{"generated_at_ms", benchmark_time},
+      {"rows", json::array{
+        json::object{{"slug", "gpt-8-1-terra"}, {"score", 70}},
+        json::object{{"slug", "gpt-9-1-astra"}, {"score", 51}}}},
+      {"worker_benchmarks", json::array{
+        json::object{{"id", "gpt-8-1-terra"}, {"intelligence", 70}, {"output_tokens_per_second", 50}},
+        json::object{{"id", "gpt-9-1-astra"}, {"intelligence", 51}, {"output_tokens_per_second", 200}}}},
+      {"worker_benchmarks_generated_at_ms", benchmark_time},
+      {"worker_benchmarks_version", 1.0}});
   bool reject = true;
   FakeUpstream upstream([&](const std::string& model, const json::object&) {
     if (reject && model == better) return providerRequestError(422, "candidate-specific request rejection", "unsupported_input");
@@ -46,6 +56,69 @@ ASYNC_TEST("worker handler: both inference endpoints select a live tier and pres
   const auto chatText = co_await chat.text();
   EXPECT(chatText.find("WORKER_OUTPUT") != std::string::npos);
   EXPECT(upstream.paid.empty());
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("worker handler: legacy benchmark cache refreshes once to nested throughput without prices") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6.2-sol", "gpt-6.3-astra"});
+  const double now = rt::dateNow();
+  co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
+    json::object{{"generated_at_ms", now},
+      {"rows", json::array{
+        json::object{{"slug", "gpt-6-2-sol"}, {"score", 48}},
+        json::object{{"slug", "gpt-6-3-astra"}, {"score", 54}}}},
+      {"worker_benchmarks", json::array{
+        json::object{{"id", "gpt-6-3-astra"}, {"intelligence", 61}, {"output_tokens_per_second", 1}, {"cost_per_task", 0.01}}}},
+      {"worker_benchmarks_generated_at_ms", now}});
+  orchestrator::resetRankingForTest();
+  rt::env::ScopedOverride aa_key({{"UOS_GATEWAY_ARTIFICIAL_ANALYSIS_API_KEY", "fixture-aa-key"}});
+  int aaCalls = 0;
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model, "WORKER_REFRESHED"); });
+  upstream.aa_handler = [&](const std::string& url) {
+    ++aaCalls;
+    EXPECT(rt::includes(url, "page=1"));
+    const auto benchmark = [](std::string_view slug, double intelligence, double speed) {
+      return json::object{
+        {"slug", slug},
+        {"evaluations", json::object{{"artificial_analysis_intelligence_index", intelligence}}},
+        {"performance", json::object{{"median_output_tokens_per_second", nullptr}}},
+        {"performance_v3", json::object{{"mean_output_tokens_per_second", speed}}},
+        {"artificial_analysis_intelligence_index_cost", json::object{{"cost_per_task", json::object{{"total_cost", 0.01}}}}}};
+    };
+    return rt::Response::json(json::object{
+      {"data", json::array{benchmark("gpt-6-2-sol-medium", 48, 66), benchmark("gpt-6-3-astra-medium", 54, 52)}},
+      {"pagination", json::object{{"has_more", false}, {"total_pages", 1}}}});
+  };
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto context = paid_context("worker-refresh-first");
+  auto first = co_await uos::responses_handler::handleResponses(
+    request("worker-refresh-first", "medium", false, "ubiquity/worker"), &context);
+  ASSERT_EQ(first.status(), 200);
+  co_await first.text();
+  EXPECT_EQ(aaCalls, 1);
+  EXPECT_EQ(upstream.models, (std::vector<std::string>{"gpt-6.2-sol"}));
+
+  auto reading = fixture.store->get(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"});
+  const auto entry = co_await std::move(reading);
+  const auto stored = entry.value.toJson();
+  EXPECT_EQ(rt::getNumber(stored, "worker_benchmarks_version"), std::optional<double>(1.0));
+  const auto* benchmarks = rt::getArray(stored, "worker_benchmarks");
+  ASSERT(benchmarks);
+  ASSERT_EQ(benchmarks->size(), std::size_t{2});
+  for (const auto& benchmark : *benchmarks) {
+    EXPECT(!rt::hasOwn(benchmark.as_object(), "cost_per_task"));
+    EXPECT_EQ(rt::getNumber(benchmark, "output_tokens_per_second"), std::optional<double>(
+      rt::getString(benchmark, "id") == std::optional<std::string_view>("gpt-6-2-sol-medium") ? 66 : 52));
+  }
+
+  context.requestId = "worker-refresh-second";
+  auto second = co_await uos::responses_handler::handleResponses(
+    request("worker-refresh-second", "medium", false, "ubiquity/worker"), &context);
+  ASSERT_EQ(second.status(), 200);
+  co_await second.text();
+  EXPECT_EQ(aaCalls, 1);
   co_await rt::sleep(1);
 }
 
@@ -239,7 +312,17 @@ ASYNC_TEST("worker handler: mixed Claude pool uses OAuth and preserves the globa
   const auto staleGeneration = co_await accounts::selectClaudeCodeAccount(fixture.store, second.account_id,
     "authoritative_unavailability", first, roster.active_generation + 1);
   EXPECT(!staleGeneration);
-  co_await seedOrchestratorRanking(fixture, {{"claude-fable-8-2", 90}, {"gpt-8-2-terra", 45}}, rt::dateNow());
+  const double benchmark_time = rt::dateNow();
+  co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_ranking", "v1"},
+    json::object{{"generated_at_ms", benchmark_time},
+      {"rows", json::array{
+        json::object{{"slug", "claude-fable-8-2"}, {"score", 90}},
+        json::object{{"slug", "gpt-8-2-terra"}, {"score", 45}}}},
+      {"worker_benchmarks", json::array{
+        json::object{{"id", "claude-fable-8-2"}, {"intelligence", 90}, {"output_tokens_per_second", 200}},
+        json::object{{"id", "gpt-8-2-terra"}, {"intelligence", 45}, {"output_tokens_per_second", 50}}}},
+      {"worker_benchmarks_generated_at_ms", benchmark_time},
+      {"worker_benchmarks_version", 1.0}});
 
   FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model, "WORKER_CODEX"); });
   upstream.claude_models = {claudeModel};

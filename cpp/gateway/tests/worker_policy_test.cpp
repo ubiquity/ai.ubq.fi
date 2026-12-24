@@ -11,29 +11,35 @@ namespace {
   }
 }
 
-TEST("worker policy: exact benchmark versions and effort suffixes outrank generic scores") {
-  const auto row = [](std::string_view slug, double intelligence, double speed) {
-    return json::object{{"slug", slug},
+TEST("worker policy: exact benchmark versions, effort suffixes, and nested throughput") {
+  const auto numberOrNull = [](std::optional<double> value) {
+    return value ? json::value(*value) : json::value(nullptr);
+  };
+  const auto row = [&](std::string_view slug, double intelligence,
+                       std::optional<double> median, std::optional<double> mean) {
+    return json::object{
+      {"slug", slug},
       {"evaluations", json::object{{"artificial_analysis_intelligence_index", intelligence}}},
-      {"performance", json::object{{"median_output_tokens_per_second", nullptr}}},
-      {"performance_v3", json::object{{"mean_output_tokens_per_second", speed}}},
-      {"artificial_analysis_intelligence_index_cost", json::object{{"cost_per_task", json::object{{"total_cost", speed / 100}}}}}};
+      {"performance", json::object{{"median_output_tokens_per_second", numberOrNull(median)}}},
+      {"performance_v3", json::object{{"mean_output_tokens_per_second", numberOrNull(mean)}}},
+      {"artificial_analysis_intelligence_index_cost", json::object{{"cost_per_task", json::object{{"total_cost", 0.01}}}}},
+    };
   };
   const auto benchmarks = worker::benchmarksFromPages(json::array{json::object{{"data", json::array{
-    row("gpt-9-5-terra", 55, 100), row("gpt-9-5-terra-high", 65, 120),
-    row("gpt-9-15-terra", 75, 130), row("deepseek-v8-2-flash", 60, 140),
-    row("gpt-9-5-terra-preview", 999, 999), row("deepseek-flash", 999, 999),
+    row("gpt-9-5-terra", 55, std::nullopt, 100), row("gpt-9-5-terra-high", 65, 120, 999),
+    row("gpt-9-15-terra", 75, std::nullopt, 130), row("deepseek-v8-2-flash", 60, std::nullopt, 140),
+    row("gpt-9-5-terra-preview", 999, std::nullopt, 999), row("deepseek-flash", 999, std::nullopt, 999),
   }}}});
   auto value = candidate("gpt-9.5-terra", worker::Funding::subscription);
   auto generic = worker::findBenchmark(benchmarks, value.route);
   ASSERT(generic);
   EXPECT_EQ(generic->intelligence, 55);
+  EXPECT_EQ(generic->outputTokensPerSecond, std::optional<double>(100));
   value.route.effort = "high";
   auto exact = worker::findBenchmark(benchmarks, value.route);
   ASSERT(exact);
   EXPECT_EQ(exact->intelligence, 65);
   EXPECT_EQ(exact->outputTokensPerSecond, std::optional<double>(120));
-  EXPECT_EQ(exact->costPerTask, std::optional<double>(1.2));
   value.route.model = "deepseek-ai/DeepSeek-V8.2-Flash";
   ASSERT(worker::findBenchmark(benchmarks, value.route));
   EXPECT_EQ(worker::findBenchmark(benchmarks, value.route)->intelligence, 60);
@@ -76,40 +82,69 @@ TEST("worker policy: scoped turn samples count retries and do not infer missing 
   EXPECT_EQ(observations.comparable(route, 5 + worker::OBSERVATION_TTL_MS).observations, std::size_t{0});
 }
 
-TEST("worker policy: published task cost picks an efficient qualified worker over the smartest model") {
-  auto smartest = candidate("smartest", worker::Funding::subscription, 59);
-  smartest.benchmarkCostPerTask = 1.62;
-  smartest.benchmarkOutputTokensPerSecond = 200;
-  auto efficient = candidate("efficient", worker::Funding::subscription, 48);
-  efficient.benchmarkCostPerTask = 0.47;
-  auto unknown = candidate("unknown", worker::Funding::subscription, 65);
-  auto routes = std::vector{unknown, smartest, efficient};
+TEST("worker policy: observed delivery efficiency outranks throughput and worker intelligence") {
+  auto observed = candidate("observed", worker::Funding::subscription, 45);
+  observed.evidence = {4, 4, 120, 200};
+  observed.benchmarkOutputTokensPerSecond = 40;
+  auto fast = candidate("fast", worker::Funding::subscription, 50);
+  fast.benchmarkOutputTokensPerSecond = 200;
+  auto smart = candidate("smart", worker::Funding::subscription, 95);
+  smart.benchmarkOutputTokensPerSecond = 80;
+  auto routes = std::vector{smart, fast, observed};
   worker::rankCandidates(routes, routes.end());
-  EXPECT_EQ(routes.at(0).route.model, std::string("efficient"));
-  EXPECT_EQ(routes.at(1).route.model, std::string("smartest"));
-  // A fast observed route does not displace a cheaper one that has no samples yet.
-  smartest.evidence = {3, 3, 100, 100};
-  routes = {smartest, efficient};
+  EXPECT_EQ(routes.at(0).route.model, std::string("observed"));
+  EXPECT_EQ(routes.at(1).route.model, std::string("fast"));
+  EXPECT_EQ(routes.at(2).route.model, std::string("smart"));
+  auto reliable = candidate("reliable", worker::Funding::subscription, 45);
+  reliable.evidence = {4, 4, 300, 900};
+  reliable.benchmarkOutputTokensPerSecond = 10;
+  auto flaky = candidate("flaky", worker::Funding::subscription, 95);
+  flaky.evidence = {4, 2, 10, 50};
+  flaky.benchmarkOutputTokensPerSecond = 500;
+  routes = {flaky, reliable};
   worker::rankCandidates(routes, routes.end());
-  EXPECT_EQ(routes.front().route.model, std::string("efficient"));
-  // Delivering one turn in four makes the cheaper model cost more per delivery.
-  efficient.evidence = {4, 1, 100, 100};
-  routes = {efficient, smartest};
+  EXPECT_EQ(routes.front().route.model, std::string("reliable"));
+  auto failed = candidate("failed", worker::Funding::subscription, 95);
+  failed.evidence = {3, 0, 10, 50};
+  failed.benchmarkOutputTokensPerSecond = 999;
+  auto cold = candidate("cold", worker::Funding::subscription, 45);
+  cold.benchmarkOutputTokensPerSecond = 1;
+  routes = {failed, cold};
   worker::rankCandidates(routes, routes.end());
-  EXPECT_EQ(routes.front().route.model, std::string("smartest"));
+  EXPECT_EQ(routes.front().route.model, std::string("cold"));
+  // Intelligence never breaks a worker tie; the deterministic route order does.
+  auto alpha = candidate("alpha", worker::Funding::subscription, 10);
+  alpha.benchmarkOutputTokensPerSecond = 100;
+  auto omega = candidate("omega", worker::Funding::subscription, 99);
+  omega.benchmarkOutputTokensPerSecond = 100;
+  routes = {omega, alpha};
+  worker::rankCandidates(routes, routes.end());
+  EXPECT_EQ(routes.front().route.model, std::string("alpha"));
 }
 
-TEST("worker policy: observed cost orders comparable metered tiers and missing data stays unknown") {
-  auto low = candidate("one", worker::Funding::metered, 65);
-  auto high = candidate("two", worker::Funding::metered, 70);
-  low.evidence = {3, 3, 1000, 1500, worker::Charge{worker::ChargeUnit::surplus_microcredits, 10}};
-  high.evidence = {3, 3, 700, 1200, worker::Charge{worker::ChargeUnit::surplus_microcredits, 20}};
-  auto routes = std::vector{high, low};
+TEST("worker policy: comparable metered charges order metered routes and subscriptions use throughput") {
+  auto one = candidate("one", worker::Funding::metered, 95);
+  one.benchmarkOutputTokensPerSecond = 50;
+  one.evidence = {3, 3, 1000, 1500, worker::Charge{worker::ChargeUnit::surplus_microcredits, 10}};
+  auto two = candidate("two", worker::Funding::metered, 45);
+  two.benchmarkOutputTokensPerSecond = 150;
+  two.evidence = {3, 3, 700, 1200, worker::Charge{worker::ChargeUnit::surplus_microcredits, 20}};
+  auto routes = std::vector{one, two};
   worker::rankCandidates(routes, routes.end());
   EXPECT_EQ(routes.front().route.model, std::string("one"));
-  high.route.funding = worker::Funding::subscription;
-  high.evidence.chargePerDelivery.reset();
-  routes = {low, high};
+  one.route.funding = worker::Funding::subscription;
+  one.evidence.chargePerDelivery.reset();
+  two.route.funding = worker::Funding::subscription;
+  two.evidence.chargePerDelivery.reset();
+  routes = {one, two};
+  worker::rankCandidates(routes, routes.end());
+  EXPECT_EQ(routes.front().route.model, std::string("two"));
+  // Different charge units are not comparable, so throughput remains the order.
+  one.route.funding = worker::Funding::metered;
+  two.route.funding = worker::Funding::metered;
+  one.evidence.chargePerDelivery = worker::Charge{worker::ChargeUnit::usd, 1};
+  two.evidence.chargePerDelivery = worker::Charge{worker::ChargeUnit::surplus_microcredits, 100};
+  routes = {one, two};
   worker::rankCandidates(routes, routes.end());
   EXPECT_EQ(routes.front().route.model, std::string("two"));
   auto unavailable = candidate("three", worker::Funding::subscription);

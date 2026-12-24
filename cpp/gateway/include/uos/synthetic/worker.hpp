@@ -116,9 +116,7 @@ namespace uos::synthetic::worker {
         };
         auto speed = positive(rt::getObject(row, "performance"), "median_output_tokens_per_second");
         if (!speed) speed = positive(rt::getObject(row, "performance_v3"), "mean_output_tokens_per_second");
-        const auto* cost = rt::getObject(row, "artificial_analysis_intelligence_index_cost");
-        const auto costPerTask = positive(cost ? rt::getObject(*cost, "cost_per_task") : nullptr, "total_cost");
-        insertBenchmark(result, *key, {*score, speed, costPerTask});
+        insertBenchmark(result, *key, {*score, speed});
       }
     }
     return result;
