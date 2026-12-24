@@ -23,6 +23,7 @@
 
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <sys/event.h>
 #else
 extern char** environ;
 #endif
@@ -33,7 +34,8 @@ namespace uos::mac_handoff {
     using Clock = std::chrono::steady_clock;
     constexpr std::string_view workerArgument = "--mac-service-worker";
     constexpr char controlPath[] = ".handoff.sock";
-    constexpr int startDeadlineMs = 5000;
+    constexpr int handoffStartMs = 5000;
+    constexpr int initialStartMs = 30000;
     volatile std::sig_atomic_t stopping = 0;
 
     void stop(int) { stopping = 1; }
@@ -214,25 +216,33 @@ namespace uos::mac_handoff {
         return WIFEXITED(status) && WEXITSTATUS(status) == 0;
       }
 
+      bool awaitExit(int timeoutMs) const {
+#ifdef __APPLE__
+        const auto queue = ownedDescriptor(::kqueue());
+        struct kevent registration {};
+        struct kevent exited {};
+        EV_SET(&registration, static_cast<uintptr_t>(pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+        const timespec timeout{timeoutMs / 1000, (timeoutMs % 1000) * 1'000'000L};
+        const int count = ::kevent(queue.get(), &registration, 1, &exited, 1, &timeout);
+        return (count == 1 && (!(exited.flags & EV_ERROR) || exited.data == ESRCH)) || (count == -1 && errno == ESRCH);
+#else
+        pollfd event{control.get(), POLLIN, 0};
+        return ::poll(&event, 1, timeoutMs) > 0 && (event.revents & (POLLHUP | POLLERR));
+#endif
+      }
+
       void terminate() {
         if (pid < 0) return;
         // A staged worker has not accepted a public connection. TERM still
         // gives it an opportunity to close startup state and the writer lock.
         if (::kill(pid, SIGTERM) != 0 && errno != ESRCH) systemFailure("terminate Mac gateway worker");
-        if (!active) {
-          pollfd event{control.get(), 0, 0};
-          const auto deadline = Clock::now() + std::chrono::milliseconds(startDeadlineMs);
-          while (Clock::now() < deadline) {
-            const int signal = ::poll(&event, 1, 100);
-            if (signal > 0 && (event.revents & (POLLHUP | POLLERR))) break;
-          }
-          (void)::kill(pid, SIGKILL);
-        }
-        reap();
+        if (!active && !awaitExit(handoffStartMs)) (void)::kill(pid, SIGKILL);
+        (void)reap();
       }
+
     };
 
-    Worker startWorker(int listener, const fs::path& state, const fs::path& package) {
+    Worker startWorker(int listener, const fs::path& state, const fs::path& package, int timeoutMs = handoffStartMs) {
       int channels[2];
       if (::socketpair(AF_UNIX, SOCK_STREAM, 0, channels) != 0) systemFailure("create gateway worker channel");
       Descriptor right(channels[1]);
@@ -268,9 +278,12 @@ namespace uos::mac_handoff {
       if (result != 0) throw std::system_error(result, std::generic_category(), "start immutable Mac gateway worker");
       child.reset();
       Worker worker{pid, std::move(parent)};
-      if (receiveByte(worker.control.get(), Clock::now() + std::chrono::milliseconds(startDeadlineMs)) != ready) {
+      const auto started = Clock::now();
+      const auto deadline = started + std::chrono::milliseconds(timeoutMs);
+      if (receiveByte(worker.control.get(), deadline) != ready) {
+        const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
         worker.terminate();
-        throw std::runtime_error("Mac gateway worker did not become ready");
+        throw std::runtime_error("Mac gateway worker " + std::to_string(pid) + " did not become ready after " + std::to_string(elapsed) + " ms");
       }
       return worker;
     }
@@ -351,7 +364,9 @@ namespace uos::mac_handoff {
     auto identity = identityAtStart;
     Worker worker;
     try {
-      worker = startWorker(listener.get(), state, package);
+      // At initial launch nobody is retiring. Later handoffs bound startup
+      // more tightly because new HTTP connections are already queued.
+      worker = startWorker(listener.get(), state, package, initialStartMs);
       startAccepting(worker);
       while (!stopping) {
         pollfd events[] = {{control.get(), POLLIN, 0}, {worker.control.get(), POLLIN, 0}};
