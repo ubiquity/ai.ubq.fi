@@ -523,7 +523,6 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
     EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
     co_await send(1, cacheA, session);
     EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
-    co_await send(0, cacheA, session);
     co_await send(0, cacheA, "separate-fixture-session");
     EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
     co_await send(0, cacheB, session, true);

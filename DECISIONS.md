@@ -30,6 +30,10 @@ Native Codex streams for direct Claude and `ubiquity/orchestrator` commit SSE he
 
 The macOS build driver used `-O0`. Release and test builds now use `-O2`.
 
+## 2026-12-24 — A second confirmed zero cache read warns without waiting for a baseline
+
+The owner amended the 2026-12-23 prompt-cache warning rule. Within one authenticated principal and session, each successful, delivered request that reports zero cache reads is a confirmed miss, including the first cold request and a request whose input shrank after context compaction. The second confirmed zero raises the warning, even when the model or account cohort changed between the two. Near-total misses with a nonzero cache read still require the same serving provider, exact model and account cohort and input at least as large as the previous request. A hit before the second miss leaves the first miss counted, a hit after a warning clears the episode, and only the winning durable transition for a warning still attempts one notification.
+
 ## 2026-12-23 — Warn when the same gateway session repeatedly misses the prompt cache
 
 The Mac owner's gateway counts distinct successful, delivered Responses and Chat Completions requests per authenticated principal and session after establishing a usage baseline. On the same serving provider, exact model and account cohort, a request with input at least as large as the previous request counts as a miss if it reads zero or reads less than half the previous cached-plus-written input. First observations, changes in serving cohort and smaller requests establish a new baseline. The Codex turn metadata session ID takes precedence over explicit session headers and the UUID prompt cache key fallback. A hit before the second miss leaves the first miss counted. A hit after a warning clears the episode so two new misses can raise it again. Unknown or invalid usage does not contribute.

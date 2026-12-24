@@ -268,7 +268,9 @@ namespace uos::cache::prompt_cache_warning {
           const auto entry = co_await owner->kv->get(key);
           Session next = readSession(entry.value, now).value_or(Session{});
           const bool comparable = next.cohort == observation.cohort && observation.input >= next.previousInput;
-          const bool miss = comparable && (observation.cached == 0 || observation.cached < next.previousPrefix / 2);
+          // A delivered zero-cache response is a confirmed miss on the session, including the first cold request and after a context shrink.
+          // Near-total nonzero misses still need the same cohort and a non-shrinking context baseline.
+          const bool miss = observation.cached == 0 || (comparable && observation.cached < next.previousPrefix / 2);
           const bool raise = miss && next.misses == 1;
           if (miss) {
             next.misses = std::min(next.misses + 1, rt::Number::MAX_SAFE_INTEGER);

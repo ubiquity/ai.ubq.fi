@@ -183,18 +183,48 @@ ASYNC_TEST("cache warning counts loss of a previously written prefix across rest
   EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
 }
 
-ASYNC_TEST("cache warnings establish a baseline on cold starts, context shrinks and cohort changes") {
+ASYNC_TEST("cache warnings count a cold zero and context shrink on the second confirmed zero") {
   Fixture fixture;
   co_await fixture.start();
   const warning::Usage cold{"fixture-provider", "fixture-model", "reported", 156'888, 0, 156'888, "account-a"};
   const warning::Usage compacted{"fixture-provider", "fixture-model", "reported", 10'000, 0, 10'000, "account-a"};
   co_await observe(cold).wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
   co_await observe(compacted).wait();
-  auto switched = cold;
+  const auto raised = co_await view();
+  EXPECT_EQ(rt::getNumber(raised, "active_count"), 1);
+  const auto* warnings = rt::getArray(raised, "warnings");
+  ASSERT(warnings && warnings->size() == 1);
+  EXPECT_EQ(rt::getNumber(warnings->front(), "miss_requests"), 2);
+  EXPECT_EQ(rt::getNumber(warnings->front(), "input_tokens"), 10'000);
+  EXPECT_EQ(rt::getNumber(warnings->front(), "cached_input_tokens"), 0);
+  const auto firstRef = reference(raised);
+  auto switched = compacted;
   switched.model = "other-model";
   co_await observe(switched).wait();
   switched.accountCohortId = "account-b";
   co_await observe(switched).wait();
+  co_await warning::flushNotificationsForTest().wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 1);
+  EXPECT_EQ(reference(co_await view()), firstRef);
+  EXPECT_EQ(fixture.posts, 1U);
+  const warning::Usage recovered{"fixture-provider", "other-model", "reported", 10'000, 8'000, 2'000, "account-b"};
+  co_await observe(recovered).wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+}
+
+ASYNC_TEST("cache warnings keep near-total nonzero misses within the same cohort baseline") {
+  Fixture fixture;
+  co_await fixture.start();
+  const warning::Usage warm{"fixture-provider", "fixture-model", "reported", 150'000, 148'372, 1'628, "account-a"};
+  const warning::Usage shrunk{"fixture-provider", "fixture-model", "reported", 10'000, 1'000, 9'000, "account-a"};
+  co_await observe(warm).wait();
+  co_await observe(shrunk).wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+  co_await observe(shrunk).wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+  auto switched = shrunk;
+  switched.accountCohortId = "account-b";
   co_await observe(switched).wait();
   EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
   co_await observe(switched).wait();
@@ -237,8 +267,6 @@ ASYNC_TEST("cache warning storage ignores malformed state and never replaces a c
   auto corrupting = fixture.kv->set(key, rt::KvValue("corrupt row"));
   EXPECT((co_await std::move(corrupting)).ok);
   co_await fixture.restart();
-  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
-  co_await observe(miss).wait();
   EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
   co_await observe(miss).wait();
   EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
