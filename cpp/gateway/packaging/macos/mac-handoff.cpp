@@ -39,6 +39,8 @@ namespace uos::mac_handoff {
     constexpr int initialStartMs = 30000;
     constexpr int retirementExitMs = 1500;
     constexpr int forcedExitMs = 1000;
+    // Leaves the supervisor time to exit inside launchd's 180-second limit.
+    constexpr int shutdownDrainMs = 170'000;
     constexpr char environmentDeferred[] = "ENV selected Mac gateway environment changed or could not be verified; approved restart required\n";
     volatile std::sig_atomic_t stopping = 0;
 
@@ -251,10 +253,10 @@ namespace uos::mac_handoff {
       }
     }
 
-    bool readable(int fd, Clock::time_point deadline) {
+    bool readable(int fd, Clock::time_point deadline, bool interruptible = true) {
       for (;;) {
         const auto remaining = std::chrono::duration_cast<std::chrono::milliseconds>(deadline - Clock::now()).count();
-        if (stopping || remaining <= 0) return false;
+        if ((interruptible && stopping) || remaining <= 0) return false;
         pollfd event{fd, POLLIN, 0};
         const int available = ::poll(&event, 1, static_cast<int>(remaining));
         if (available < 0 && errno == EINTR) continue;
@@ -299,7 +301,8 @@ namespace uos::mac_handoff {
         // On Darwin this is the process event, independent of any bytes or
         // EOF on that worker's Unix control socket.
         const int event = exitNotification.get() >= 0 ? exitNotification.get() : control.get();
-        (void)readable(event, deadline);
+        // A stopping supervisor must still outlive the worker it is draining.
+        (void)readable(event, deadline, false);
         return reapExited();
       }
 
@@ -310,7 +313,8 @@ namespace uos::mac_handoff {
       void terminate() {
         if (pid < 0) return;
         signal(SIGTERM);
-        if (awaitExit(handoffStartMs)) return;
+        // An active worker may still be finishing client streams.
+        if (awaitExit(active ? shutdownDrainMs : handoffStartMs)) return;
         if (!active) {
           signal(SIGKILL);
           (void)awaitExit(forcedExitMs);
