@@ -1,9 +1,9 @@
 // Port of src/deepseek/waterfall-handler.ts.
 #include "uos/deepseek/waterfall_handler.hpp"
+#include "uos/bounded_response_body.hpp"
 #include "uos/deepseek/context_admission_failure.hpp"
 #include "uos/deepseek/handlers.hpp"
 #include "uos/provider/lithos_handlers.hpp"
-#include "uos/provider/lithos_rate_limits.hpp"
 #include "uos/provider/openrouter_handlers.hpp"
 #include "uos/provider/metered_access.hpp"
 #include "uos/provider/presentation.hpp"
@@ -13,23 +13,25 @@
 #include "uos/responses_stream.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/string.hpp"
+#include "uos/rt/text_codec.hpp"
+#include "uos/upstream_wire.hpp"
+#include <algorithm>
+#include <initializer_list>
 namespace uos::deepseek::waterfall_handler {
 namespace {
   namespace wf = waterfall;
   namespace rs = responses_stream;
   namespace fs = responses_failover_stream;
   rt::Response withAttemptedProviders(rt::Response response, const std::vector<std::string>& attempted) {
-    const auto value = rt::join(attempted, ",");
-    if (context_admission_failure::isLocalContextAdmissionFailure(response)) { response.headers().set("x-uos-attempted-providers", value); return response; }
-    auto headers = response.headers(); headers.set("x-uos-attempted-providers", value);
-    return rt::Response(rt::bodyInit(response.body()), {.status = response.status(), .statusText = response.statusText(), .headers = headers});
+    response.headers().set("x-uos-attempted-providers", rt::join(attempted, ","));
+    return response;
   }
   rt::Response unsupportedEffortResponse(const std::string& effort) {
     std::vector<std::string> levels; for (const auto level : wf::DEEPSEEK_WATERFALL_REASONING_LEVELS) levels.emplace_back(level);
     return http::openaiError(400, "The model '" + std::string(wf::DEEPSEEK_WATERFALL_MODEL_ID) + "' supports reasoning efforts " + rt::join(levels, ", ") + "; '" + effort + "' is not supported.", "unsupported_reasoning_effort", {.param = std::optional<std::string>("reasoning.effort")});
   }
   rt::Response unavailableResponse() { return http::openaiError(503, "No DeepSeek waterfall provider is enabled and configured.", "deepseek_waterfall_unavailable", {.type = "server_error"}); }
-  rt::Response transportFailureResponse(const std::string& provider) { return http::openaiError(502, "DeepSeek waterfall provider '" + provider + "' failed before responding.", "deepseek_waterfall_transport_failure", {.type = "server_error"}); }
+  rt::Response exhaustedResponse() { return http::openaiError(503, "No eligible DeepSeek waterfall provider could serve the request.", "deepseek_waterfall_unavailable", {.type = "server_error"}); }
   rt::Response streamFailureResponse(const std::string& provider) { return http::openaiError(502, "DeepSeek waterfall provider '" + provider + "' ended its stream before producing output.", "deepseek_waterfall_stream_failure", {.type = "server_error"}); }
   rt::Task<rt::Response> dispatchPaidHop(DeepSeekWaterfallPaidTail tail, DeepSeekWaterfallDispatchInput input) {
     auto paidBody = input.rawBody; paidBody["model"] = input.model; auto headers = input.req.headers(); headers.delete_("content-length");
@@ -43,42 +45,158 @@ namespace {
   }
   DeepSeekWaterfallDispatch defaultDispatchFor(DeepSeekWaterfallPaidTail paidTail) {
     return [paidTail](const DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
-      if (input.provider == "surplus" || input.provider == "openlux") return dispatchPaidHop(paidTail, input);
+      if (wf::DEEPSEEK_WATERFALL_PAID_PIN.get(input.provider)) return dispatchPaidHop(paidTail, input);
       if (input.provider == "openrouter") return provider::openrouter_handlers::handleOpenRouterResponses(input.req, input.rawRecord, input.model, input.usageContext);
       if (input.provider == "lithos") {
-        provider::lithos_handlers::HandleLithosResponsesOptions options; options.refusalWaitPolicy = provider::lithos_rate_limits::LITHOS_IMMEDIATE_FAILOVER_WAIT_POLICY;
+        const provider::lithos_handlers::HandleLithosResponsesOptions options{.singleAttempt = true};
         return provider::lithos_handlers::handleLithosResponses(input.req, input.rawRecord, input.model, input.usageContext, options);
       }
       return handlers::handleDeepSeekResponses(input.req, input.rawRecord, input.model, input.usageContext);
     };
   }
-  struct Gated { bool committed; rt::Response response; };
-  rt::Task<Gated> gateStreamingHop(rt::Response response, rt::AbortSignal signal) {
-    if (!response.ok() || !response.body() || !rt::includes(response.headers().get("content-type").value_or(""), "text/event-stream")) co_return Gated{true, response};
-    auto iterator = rs::readResponsesStream(*response.body(), signal); std::optional<fs::PreparedResponsesStream> prepared; rt::Reason error;
-    try { auto task = fs::prepareResponsesStreamForCommit(iterator); rt::Promise<fs::PreparedResponsesStream> pending(std::move(task)); prepared = co_await pending.wait(); }
-    catch (...) { error = std::current_exception(); }
-    if (error) { if (signal.aborted()) std::rethrow_exception(error); co_return Gated{false, response}; }
-    if (!prepared->semantic && prepared->terminal && (prepared->terminal->type == "response.failed" || prepared->terminal->type == "error")) {
-      try { co_await iterator.return_(); } catch (...) {} co_await rt::microtask(); co_return Gated{false, response};
+  enum class AvailabilityFailure { transient, credential, quotaOrCapacity };
+
+  struct HopFailure {
+    AvailabilityFailure kind;
+    std::variant<double, std::string> reason;
+  };
+
+  using HopResult = std::variant<rt::Response, HopFailure>;
+
+  bool matchesError(const json::object& error, std::initializer_list<std::string_view> values) {
+    for (const auto* field : {"code", "type"}) {
+      const auto value = rt::getString(error, field).value_or("");
+      if (std::find(values.begin(), values.end(), value) != values.end()) return true;
     }
-    co_return Gated{true, responses_replay::replayPreparedResponses(std::move(response), *prepared)};
+    return false;
   }
-  struct HopResult { bool delivered; rt::Response response; std::variant<double, std::string> failure; };
-  rt::Task<HopResult> attemptHop(DeepSeekWaterfallDispatch dispatch, std::string provider, std::string model,
-    rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody, const openai_telemetry::UsageContext* context) {
-    std::optional<HopResult> result; rt::Reason error;
+
+  bool isGatewayPolicyError(const json::object& error) {
+    const auto code = rt::getString(error, "code").value_or("");
+    return code.starts_with("api_key_") || code.starts_with("paid_fallback_") || code.starts_with("metered_route_") ||
+      code == "metered_monthly_cap_exceeded" || code == "paid_model_not_admitted";
+  }
+
+  bool isClientError(const json::object& error) {
+    return matchesError(error, {"invalid_request_error", "invalid_request", "context_length_exceeded", "model_not_found",
+                                "content_policy_violation", "permission_denied", "unsupported_value", "validation_error"});
+  }
+
+  std::optional<AvailabilityFailure> availabilityFailure(std::optional<double> status, const json::object& error) {
+    if (isGatewayPolicyError(error) || (status && !wf::isDeepSeekWaterfallAvailabilityStatus(*status))) return std::nullopt;
+
+    // Authentication failures and quota/capacity refusals give different
+    // authority to cross the paid tier boundary. Generic 403 and 429 are
+    // ambiguous. Require structured evidence, never infer from message text.
+    if (status == 401 || matchesError(error, {"authentication_error", "auth_invalid", "invalid_api_key", "unauthorized"}))
+      return AvailabilityFailure::credential;
+    if (matchesError(error, {"insufficient_quota", "insufficient_credit", "local:insufficient_quota", "quota_exhausted",
+                             "capacity_exhausted", "capacity_unavailable", "provider_overloaded", "model_overloaded"}))
+      return AvailabilityFailure::quotaOrCapacity;
+    if (status == 403 || isClientError(error)) return std::nullopt;
+    if (status || matchesError(error, {"rate_limit_error", "rate_limit_exceeded", "too_many_requests", "server_error", "internal_error",
+                                        "internal_server_error", "upstream_error", "timeout", "overloaded_error", "service_unavailable",
+                                        "gateway_timeout", "empty_upstream_completion", "deepseek_upstream_stream_error",
+                                        "lithos_upstream_stream_error", "openrouter_upstream_stream_error"}))
+      return AvailabilityFailure::transient;
+    return std::nullopt;
+  }
+
+  rt::Task<json::object> readErrorObject(rt::Response response, rt::AbortSignal signal) {
     try {
-      auto record = rawRecord; record["model"] = model; const DeepSeekWaterfallDispatchInput input{provider, req, record, rawBody, model, context};
-      auto task = dispatch(input); rt::Promise<rt::Response> pending(std::move(task)); const auto response = co_await pending.wait();
-      if (context_admission_failure::isLocalContextAdmissionFailure(response)) co_return HopResult{true, response, 0.0};
-      if (wf::isDeepSeekWaterfallRetryStatus(response.status())) co_return HopResult{false, response, static_cast<double>(response.status())};
-      auto gatedTask = gateStreamingHop(response, req.signal()); rt::Promise<Gated> gatedPending(std::move(gatedTask)); const auto gated = co_await gatedPending.wait();
-      if (!gated.committed) co_return HopResult{false, streamFailureResponse(provider), std::string("stream")};
-      co_return HopResult{true, gated.response, 0.0};
-    } catch (...) { error = std::current_exception(); }
-    if (req.signal().aborted()) std::rethrow_exception(error);
-    co_return HopResult{false, transportFailureResponse(provider), std::string("transport")};
+      const bounded_response_body::ReadBoundedResponseBodyOptions options{signal, std::nullopt, std::nullopt, "DeepSeek waterfall refusal classification"};
+      const auto body = co_await bounded_response_body::readBoundedResponseBody(response.clone(), options);
+      if (body.complete) {
+        const auto payload = rt::jsonParse(rt::decodeUtf8(body.bytes));
+        if (const auto* error = rt::getObject(payload, "error")) co_return *error;
+      }
+    } catch (...) {}
+    co_return json::object{};
+  }
+
+  std::optional<double> streamFailureStatus(const json::object& error, const json::object& event) {
+    for (const auto* record : {&error, &event}) {
+      for (const auto* field : {"status", "status_code", "code"}) {
+        if (const auto status = rt::getNumber(*record, field); status && *status >= 400 && *status <= 599) return status;
+      }
+    }
+    return std::nullopt;
+  }
+
+  rt::Task<HopResult> gateStreamingHop(rt::Response response, rt::AbortSignal signal, std::string provider) {
+    if (!rt::includes(response.headers().get("content-type").value_or(""), "text/event-stream")) co_return response;
+    const HopFailure retryStreamFailure{AvailabilityFailure::transient, std::string("stream")};
+    const auto body = response.body();
+    if (!body) co_return retryStreamFailure;
+    auto iterator = rs::readResponsesStream(*body, signal);
+    std::optional<fs::PreparedResponsesStream> prepared;
+    rt::Reason readFailure;
+    try {
+      rt::Promise<fs::PreparedResponsesStream> pending(fs::prepareResponsesStreamForCommit(iterator));
+      prepared = co_await pending.wait();
+    } catch (...) { readFailure = std::current_exception(); }
+    if (readFailure) {
+      if (signal.aborted()) std::rethrow_exception(readFailure);
+      co_return retryStreamFailure;
+    }
+    if (!prepared->semantic && prepared->terminal) {
+      const auto& terminal = *prepared->terminal;
+      if (terminal.type == "response.failed" || terminal.type == "error") {
+        const auto* error = rs::responsesFailurePayload(terminal);
+        const auto status = error ? streamFailureStatus(*error, terminal.value) : std::nullopt;
+        const auto failure = error ? availabilityFailure(status, *error) : std::nullopt;
+        if (failure) {
+          try { co_await iterator.return_(); } catch (...) {}
+          co_await rt::microtask();
+          const auto reason = status ? std::variant<double, std::string>(*status) : std::variant<double, std::string>(std::string("stream"));
+          co_return HopFailure{*failure, reason};
+        }
+        const bool rejection = error && (isGatewayPolicyError(*error) || isClientError(*error) ||
+          (status && *status < 500));
+        if (!rejection) {
+          try { co_await iterator.return_(); } catch (...) {}
+          co_await rt::microtask();
+          co_return streamFailureResponse(provider);
+        }
+        // Keep client rejections without replaying any provisional output.
+        std::erase_if(prepared->buffered, [](const auto& event) { return event.type != "response.created" && !event.terminal; });
+      } else if (terminal.type == "response.completed") {
+        try { co_await iterator.return_(); } catch (...) {}
+        co_await rt::microtask();
+        co_return retryStreamFailure;
+      }
+    }
+    const auto telemetry = openai_telemetry::responseTelemetry.get(response);
+    auto replay = responses_replay::replayPreparedResponses(std::move(response), std::move(*prepared));
+    if (telemetry) replay = openai_telemetry::attachResponseTelemetry(std::move(replay), *telemetry);
+    co_return replay;
+  }
+
+  rt::Task<HopResult> attemptHop(DeepSeekWaterfallDispatch dispatch, const DeepSeekWaterfallHop& hop,
+    rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody, const openai_telemetry::UsageContext* context) {
+    rt::Reason dispatchFailure;
+    try {
+      rawRecord["model"] = hop.model;
+      const DeepSeekWaterfallDispatchInput input{hop.provider, req, rawRecord, rawBody, hop.model, context};
+      rt::Promise<rt::Response> pending(dispatch(input));
+      auto response = co_await pending.wait();
+      if (context_admission_failure::isLocalContextAdmissionFailure(response)) co_return response;
+      if (!response.ok()) {
+        const auto status = response.status();
+        const auto policy = response.headers().get("RateLimit-Policy").value_or("");
+        if (!wf::isDeepSeekWaterfallAvailabilityStatus(status) || policy.starts_with("\"api-key\"")) co_return response;
+        const auto error = co_await readErrorObject(response, req.signal());
+        const auto failure = availabilityFailure(status, error);
+        if (!failure) co_return response;
+        upstream_wire::cancelResponseBody(response);
+        co_return HopFailure{*failure, static_cast<double>(status)};
+      }
+      co_return co_await gateStreamingHop(std::move(response), req.signal(), hop.provider);
+    } catch (const api_key_policy::ApiKeyQuotaDispatchError& error) {
+      co_return upstream_wire::apiKeyQuotaDispatchErrorResponse(error);
+    } catch (...) { dispatchFailure = std::current_exception(); }
+    if (req.signal().aborted()) std::rethrow_exception(dispatchFailure);
+    co_return HopFailure{AvailabilityFailure::transient, std::string("transport")};
   }
   const std::string& modelFor(const flash_aliases::DeepSeekFlashAliases::Models& models, const std::string& provider) {
     if (provider == "lithos") return models.lithos;
@@ -87,6 +205,66 @@ namespace {
     if (provider == "surplus") return models.surplus;
     return models.openlux;
   }
+  void resetAbandonedAttempt(const openai_telemetry::UsageContext* context) {
+    if (!context || !context->responseTelemetry) return;
+    auto& telemetry = *context->responseTelemetry;
+    telemetry.failureKind.reset();
+    telemetry.errorCode.reset();
+    telemetry.upstreamStatus.reset();
+    telemetry.streamTerminalType.reset();
+    telemetry.syntheticTerminalType.reset();
+    telemetry.providerRequestId.reset();
+    telemetry.responseCreatedObserved = false;
+    telemetry.semanticOutputObserved.reset();
+    telemetry.firstSemanticCommitmentMs.reset();
+    telemetry.streamTerminalMs.reset();
+    telemetry.inputTokens.reset();
+    telemetry.cachedInputTokens.reset();
+    telemetry.cacheWriteInputTokens.reset();
+    telemetry.outputTokens.reset();
+    telemetry.totalTokens.reset();
+    telemetry.usageObserved = false;
+    telemetry.usageTelemetryStatus = "missing";
+    telemetry.completed = false;
+  }
+
+  struct AuthorizedPlan {
+    std::vector<DeepSeekWaterfallHop> hops;
+    std::optional<rt::Response> refusal;
+  };
+
+  rt::Task<AuthorizedPlan> authorizedPlan(const openai_telemetry::UsageContext* usageContext, const DeepSeekWaterfallOptions& options) {
+    std::optional<provider::selection::ProviderSelection> selection;
+    if (options.selection.isUndefined()) {
+      selection = co_await provider::selection::loadProviderSelectionCached();
+      co_await rt::microtask();
+    } else {
+      selection = options.selection.toOptional();
+    }
+    const std::function<bool(const std::string&)> enabled = options.enabled ? options.enabled :
+      std::function<bool(const std::string&)>([selection](const std::string&) {
+        return provider::selection::isProviderEnabled(provider::presentation::GATEWAY_PROVIDER_ID, selection);
+      });
+    const std::function<bool(const std::string&)> configured = options.configured ? options.configured :
+      std::function<bool(const std::string&)>(wf::deepSeekWaterfallProviderConfigured);
+    const auto providers = wf::deepSeekWaterfallPlan({enabled, configured});
+    const auto aliases = flash_aliases::currentDeepSeekFlashAliases();
+    const std::string keyId = usageContext && usageContext->keyId ? *usageContext->keyId : std::string();
+    AuthorizedPlan plan;
+    for (const auto& provider : providers) {
+      const auto& model = modelFor(aliases.models, provider);
+      auto decision = co_await provider::metered_access::authorize(keyId, provider, model);
+      if (decision.ok) plan.hops.push_back({provider, model});
+      else if (!plan.refusal) plan.refusal = std::move(decision.response);
+    }
+    co_return plan;
+  }
+
+}
+rt::Task<std::vector<DeepSeekWaterfallHop>> eligibleDeepSeekWaterfallHops(const openai_telemetry::UsageContext* usageContext) {
+  const DeepSeekWaterfallOptions options;
+  auto plan = co_await authorizedPlan(usageContext, options);
+  co_return std::move(plan.hops);
 }
 rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::object record) {
   const ::uos::types::ResponsesRequest body; auto task = handleDeepSeekWaterfallResponses(req, record, body); auto awaitedResult2 = co_await std::move(task); co_return awaitedResult2;
@@ -97,31 +275,33 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
 rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody,
   const openai_telemetry::UsageContext* usageContext, DeepSeekWaterfallOptions options) {
   const auto effort = wf::deepSeekWaterfallRequestedEffort(rawRecord); if (effort && !wf::isDeepSeekWaterfallReasoningLevel(*effort)) co_return unsupportedEffortResponse(*effort);
-  flash_aliases::warmDeepSeekFlashCatalogs(); const auto aliases = flash_aliases::currentDeepSeekFlashAliases();
-  std::optional<provider::selection::ProviderSelection> selection;
-  if (options.selection.isUndefined()) { selection = co_await provider::selection::loadProviderSelectionCached(); co_await rt::microtask(); } else selection = options.selection.toOptional();
-  const std::function<bool(const std::string&)> enabled = options.enabled ? options.enabled : std::function<bool(const std::string&)>([selection](const std::string&) { return provider::selection::isProviderEnabled(std::string(provider::presentation::GATEWAY_PROVIDER_ID), selection); });
-  const std::function<bool(const std::string&)> configured = options.configured ? options.configured : std::function<bool(const std::string&)>(wf::deepSeekWaterfallProviderConfigured);
-  const wf::DeepSeekWaterfallPlanInput planInput{enabled, configured}; auto plan = wf::deepSeekWaterfallPlan(planInput); if (plan.empty()) co_return unavailableResponse();
-  // Every waterfall hop is a metered provider. A key can use only the hops its
-  // explicit (provider, model) allowlist admits; no hop may fall through to an
-  // unapproved provider.
-  const std::string accessKeyId = usageContext && usageContext->keyId ? *usageContext->keyId : std::string();
-  std::vector<wf::DeepSeekWaterfallProvider> allowedPlan;
-  for (const auto& provider : plan) {
-    auto decision = co_await provider::metered_access::authorize(accessKeyId, provider, modelFor(aliases.models, provider));
-    if (decision.ok) allowedPlan.push_back(provider);
-  }
-  if (allowedPlan.empty()) co_return provider::metered_access::notAllowedResponse(plan.front(), modelFor(aliases.models, plan.front()));
-  plan = std::move(allowedPlan);
+  flash_aliases::warmDeepSeekFlashCatalogs();
+  const auto plan = co_await authorizedPlan(usageContext, options);
+  if (plan.hops.empty()) co_return plan.refusal ? *plan.refusal : unavailableResponse();
   const DeepSeekWaterfallPaidTail paidTail = options.paidTail ? options.paidTail : DeepSeekWaterfallPaidTail([](rt::Request request, const json::object& record, const ::uos::types::ResponsesRequest& body, const openai_telemetry::UsageContext* context, const responses_handler::ResponsesTailOptions& tailOptions) { return responses_handler::runOrdinaryResponsesTail(request, record, body, context, tailOptions); });
   const auto dispatch = options.dispatch ? options.dispatch : defaultDispatchFor(paidTail);
-  std::vector<std::string> attempted; std::optional<std::string> fallbackReason; auto finalResponse = unavailableResponse();
-  for (const auto& provider : plan) {
-    if (req.signal().aborted()) break;
-    auto task = attemptHop(dispatch, provider, modelFor(aliases.models, provider), req, rawRecord, rawBody, usageContext); rt::Promise<HopResult> pending(std::move(task)); const auto result = co_await pending.wait();
-    attempted.push_back(provider); openai_telemetry::recordAttemptedProvider(usageContext, provider); finalResponse = result.response; if (result.delivered) break;
-    if (!fallbackReason) fallbackReason = wf::deepSeekWaterfallFailureReason(provider, result.failure);
+  std::vector<std::string> attempted;
+  std::optional<std::string> fallbackReason;
+  auto finalResponse = exhaustedResponse();
+  bool paidTierAllowed = true;
+  for (const auto& hop : plan.hops) {
+    const bool paidTier = wf::DEEPSEEK_WATERFALL_PAID_PIN.get(hop.provider) != nullptr;
+    if ((paidTier && !paidTierAllowed) || req.signal().aborted()) break;
+    if (fallbackReason) resetAbandonedAttempt(usageContext);
+    const auto result = co_await attemptHop(dispatch, hop, req, rawRecord, rawBody, usageContext);
+    attempted.push_back(hop.provider);
+    openai_telemetry::recordAttemptedProvider(usageContext, hop.provider);
+    if (const auto* response = std::get_if<rt::Response>(&result)) {
+      finalResponse = *response;
+      break;
+    }
+    const auto& failure = std::get<HopFailure>(result);
+    if (!fallbackReason) fallbackReason = wf::deepSeekWaterfallFailureReason(hop.provider, failure.reason);
+    // Every attempted direct route needs current authoritative unavailability
+    // before paid admission. A paid refusal permits shopping the next paid
+    // tier only when it establishes quota or capacity exhaustion.
+    paidTierAllowed = paidTierAllowed && (failure.kind == AvailabilityFailure::quotaOrCapacity ||
+      (!paidTier && failure.kind == AvailabilityFailure::credential));
   }
   if (fallbackReason && usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->fallbackReason = fallbackReason;
   co_return withAttemptedProviders(finalResponse, attempted);

@@ -74,9 +74,9 @@ TEST("waterfall: aliases resolve the newest provider base without dropping any p
 TEST("waterfall: each paid hop is pinned to its own paid tier") {
   EXPECT_EQ(waterfall::DEEPSEEK_WATERFALL_PAID_PIN.size(), 2u); EXPECT_EQ(*waterfall::DEEPSEEK_WATERFALL_PAID_PIN.get("surplus"), std::vector<std::string>{"surplus"}); EXPECT_EQ(*waterfall::DEEPSEEK_WATERFALL_PAID_PIN.get("openlux"), std::vector<std::string>{"metered"});
 }
-TEST("waterfall: only infrastructure or serving statuses advance the chain") {
-  for (const auto status : {402, 403, 429, 500, 502, 504}) EXPECT(waterfall::isDeepSeekWaterfallRetryStatus(status));
-  for (const auto status : {200, 400, 404, 422}) EXPECT(!waterfall::isDeepSeekWaterfallRetryStatus(status));
+TEST("waterfall: serving statuses are candidates for availability classification") {
+  for (const auto status : {401, 402, 403, 408, 429, 500, 502, 504}) EXPECT(waterfall::isDeepSeekWaterfallAvailabilityStatus(status));
+  for (const auto status : {200, 400, 404, 413, 422, 499}) EXPECT(!waterfall::isDeepSeekWaterfallAvailabilityStatus(status));
 }
 TEST("waterfall: a Lithos refusal advances without spending the vendor reset window") {
   EXPECT_EQ(uos::provider::lithos_rate_limits::LITHOS_IMMEDIATE_FAILOVER_WAIT_POLICY.maxWaits, 0); EXPECT_EQ(uos::provider::lithos_rate_limits::LITHOS_IMMEDIATE_FAILOVER_WAIT_POLICY.totalCapMs, 0);

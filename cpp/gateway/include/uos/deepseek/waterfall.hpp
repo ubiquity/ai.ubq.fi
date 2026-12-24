@@ -40,7 +40,8 @@ namespace uos::deepseek::waterfall {
     std::function<bool(const DeepSeekWaterfallProvider&)> configured;
   };
   std::vector<DeepSeekWaterfallProvider> deepSeekWaterfallPlan(const DeepSeekWaterfallPlanInput& input);
-  bool isDeepSeekWaterfallRetryStatus(double status);
+  // Candidate HTTP statuses. The handler still classifies the provider evidence.
+  bool isDeepSeekWaterfallAvailabilityStatus(double status);
   std::optional<std::string> deepSeekWaterfallRequestedEffort(const json::object& rawRecord);
   std::string deepSeekWaterfallFailureReason(std::string_view provider, double failure);
   std::string deepSeekWaterfallFailureReason(std::string_view provider, std::string_view failure);

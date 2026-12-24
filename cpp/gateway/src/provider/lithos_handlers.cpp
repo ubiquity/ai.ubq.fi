@@ -137,7 +137,7 @@ namespace uos::provider::lithos_handlers {
     };
     struct LithosDispatchFailed { rt::Response response; rt::AbortSignal requestSignal; rt::AbortSignal downstreamSignal; };
     using LithosDispatchOutcome = std::variant<LithosDispatchOk, LithosDispatchFailed>;
-    struct LithosDispatchInput { json::object body; std::string modelRaw; rt::AbortSignal requestSignal; rt::AbortSignal downstreamSignal; const UsageContext* usageContext; std::shared_ptr<const UsageContext> ownedUsageContext{}; std::shared_ptr<rt::AbortController> ownedCancellation{}; };
+    struct LithosDispatchInput { json::object body; std::string modelRaw; rt::AbortSignal requestSignal; rt::AbortSignal downstreamSignal; const UsageContext* usageContext; std::shared_ptr<const UsageContext> ownedUsageContext{}; std::shared_ptr<rt::AbortController> ownedCancellation{}; bool singleAttempt = false; };
     struct LithosDispatchProgress {
       double attempt; std::string attemptModel; std::size_t ladderIndex; rt::OrderedSet<std::string> noRetryModels; double waitedMs; double elapsedWaitMs; double waits;
     };
@@ -211,7 +211,7 @@ namespace uos::provider::lithos_handlers {
       auto noRetryModels = progressed.noRetryModels;
       if (lithosRetryProhibited(attempt.headers())) noRetryModels.add(progressed.attemptModel);
       auto eligible = progressed; eligible.noRetryModels = noRetryModels;
-      auto failover = lithosFailoverProgress(input, eligible);
+      auto failover = input.singleAttempt ? std::nullopt : lithosFailoverProgress(input, eligible);
       // A refusal with a window deepens later requests to the next eligible rung.
       if (failover) { lithosOpenFailoverWindowFrom(input.modelRaw, attempt, failover->attemptModel, progressed.attemptModel); cancelResponseBody(attempt); co_return DispatchPassRetry{*failover}; }
       auto planned = lithosRefusalWait(attempt.headers(), progressed.waitedMs, progressed.waits, policy);
@@ -275,11 +275,12 @@ namespace uos::provider::lithos_handlers {
     }
     rt::Task<LithosDispatchResult> dispatchLithosUpstreamResult(rt::Request req, json::object body, std::string modelRaw,
       const UsageContext* usageContext, const RequestDeadline& deadline, bool streamed,
-      std::optional<LithosRefusalWaitPolicy> refusalWaitPolicy = std::nullopt) {
+      std::optional<LithosRefusalWaitPolicy> refusalWaitPolicy = std::nullopt, bool singleAttempt = false) {
       auto downstreamSignal = openai::downstreamSignalFor(req, usageContext);
       auto requestSignal = rt::AbortSignal::any({downstreamSignal, deadline.signal()});
       auto canonicalModel = lithosUpstreamModelFor(modelRaw).value_or(rt::trim(modelRaw));
-      auto ladder = lithosFailoverLadderFor(modelRaw); auto stickyTarget = lithosFailoverTargetAt(modelRaw, rt::dateNow());
+      auto ladder = lithosFailoverLadderFor(modelRaw);
+      auto stickyTarget = singleAttempt ? std::nullopt : lithosFailoverTargetAt(modelRaw, rt::dateNow());
       std::size_t ladderIndex = 0;
       if (stickyTarget) {
         const auto position = std::find(ladder.begin(), ladder.end(), *stickyTarget); if (position != ladder.end()) ladderIndex = static_cast<std::size_t>(position - ladder.begin()) + 1;
@@ -287,8 +288,10 @@ namespace uos::provider::lithos_handlers {
         recordLithosFailoverModel(usageContext, stickyTarget);
       }
       LithosDispatchInput input{std::move(body), canonicalModel, requestSignal, downstreamSignal, usageContext};
+      input.singleAttempt = singleAttempt;
       LithosDispatchProgress start{0, stickyTarget.value_or(canonicalModel), ladderIndex, {}, 0, 0, 0};
-      auto policy = refusalWaitPolicy.value_or(streamed ? LITHOS_STREAMED_REFUSAL_WAIT_POLICY : LITHOS_BUFFERED_REFUSAL_WAIT_POLICY);
+      auto policy = singleAttempt ? LITHOS_IMMEDIATE_FAILOVER_WAIT_POLICY :
+        refusalWaitPolicy.value_or(streamed ? LITHOS_STREAMED_REFUSAL_WAIT_POLICY : LITHOS_BUFFERED_REFUSAL_WAIT_POLICY);
       auto task = runLithosDispatch(input, start, policy, streamed); auto result = co_await std::move(task); co_return result;
     }
     std::string responseIdFor(const std::optional<std::string>& providerRequestId) {
@@ -400,7 +403,7 @@ namespace uos::provider::lithos_handlers {
     RecordRequestUsageDetails details{modelRaw, "responses", clientWantsStream, reasoningLabel}; auto requestUsage = recordRequestUsage(usageContext, details); co_await requestUsage.wait();
     auto createdAtSeconds = rt::Math::floor(rt::dateNow() / 1000);
     const auto deadline = std::make_shared<RequestDeadline>();
-    auto dispatchTask = dispatchLithosUpstreamResult(req, value.body, modelRaw, usageContext, *deadline, clientWantsStream, options.refusalWaitPolicy); auto dispatched = co_await std::move(dispatchTask);
+    auto dispatchTask = dispatchLithosUpstreamResult(req, value.body, modelRaw, usageContext, *deadline, clientWantsStream, options.refusalWaitPolicy, options.singleAttempt); auto dispatched = co_await std::move(dispatchTask);
     if (auto* pending = std::get_if<LithosPendingDispatch>(&dispatched)) {
       auto servedModel = std::make_shared<std::string>(modelRaw);
       auto upstream = pending->pending.then([servedModel](const LithosDispatchOutcome& outcome) {
@@ -412,7 +415,7 @@ namespace uos::provider::lithos_handlers {
         std::nullopt, usageContext, pending->downstreamSignal, pending->requestSignal, *upstreamModel, served, pending->cancel, deadline);
     }
     if (auto* failure = std::get_if<LithosDispatchFailed>(&dispatched)) {
-      if (clientWantsStream) co_return streamLithosResponses(failure->response, modelRaw, responseIdFor(std::nullopt), createdAtSeconds, echo, value.toolNames,
+      if (clientWantsStream && !options.singleAttempt) co_return streamLithosResponses(failure->response, modelRaw, responseIdFor(std::nullopt), createdAtSeconds, echo, value.toolNames,
         value.customToolNames, std::nullopt, usageContext, failure->downstreamSignal, failure->requestSignal, *upstreamModel, modelRaw, {}, deadline);
       co_return failure->response;
     }
