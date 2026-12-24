@@ -1891,6 +1891,27 @@ namespace {
     return candidates.front();
   }
 
+  bool subscriptionPlanIsComplete(
+      const orch::RuntimeCandidates& runtime, const std::vector<const orch::CandidateDefinition*>& ready,
+      const std::map<std::string, std::string>& skipped,
+      const std::optional<provider::selection::ProviderSelection>& selection,
+      const tel::UsageContext* context) {
+    for (const auto providerId : {"codex", "claude_code"}) {
+      if (!provider::selection::isProviderEnabled(providerId, selection)) continue;
+      if (std::string_view(providerId) == "claude_code" && (!context || !context->keyId || context->keyId->empty())) continue;
+      bool discovered = false;
+      for (const auto* candidate : runtime.definitions) {
+        if (candidate->provider != providerId) continue;
+        discovered = true;
+        if (std::find(ready.begin(), ready.end(), candidate) != ready.end()) continue;
+        const auto reason = skipped.find(std::string(candidate->id));
+        if (reason == skipped.end() || reason->second != "claude_key_not_allowed") return false;
+      }
+      if (!discovered) return false;
+    }
+    return true;
+  }
+
   json::object describeCandidate(const Candidate& candidate) {
     return json::object{
       {"model", candidate.route.model}, {"provider", candidate.route.provider}, {"effort", candidate.route.effort},
@@ -1988,11 +2009,21 @@ rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object recor
     if (candidate) candidates.push_back(std::move(*candidate));
     else skipped.emplace(wf::DEEPSEEK_WATERFALL_MODEL_ID, "reasoning_effort_unavailable");
   }
-  const auto lower = std::stable_partition(candidates.begin(), candidates.end(), [floor](const auto& value) {
-    return passesCapabilityFloor(value, floor);
+  const auto meteredStart = std::stable_partition(candidates.begin(), candidates.end(), [](const auto& value) {
+    return value.route.funding == Funding::subscription;
   });
-  rankCandidates(candidates, lower);
-  rankCandidates(candidates, candidates.end(), lower);
+  const auto rankWithinFunding = [&](auto begin, auto end) {
+    const auto lower = std::stable_partition(begin, end, [floor](const auto& value) {
+      return passesCapabilityFloor(value, floor);
+    });
+    rankCandidates(candidates, lower, begin);
+    rankCandidates(candidates, end, lower);
+  };
+  rankWithinFunding(candidates.begin(), meteredStart);
+  rankWithinFunding(meteredStart, candidates.end());
+  bool subscriptionProof = !deepSeekHops.empty() &&
+    static_cast<std::size_t>(meteredStart - candidates.begin()) == ready.size() &&
+    subscriptionPlanIsComplete(runtime, ready, skipped, selection, context);
   json::array* trace = telemetry ? &telemetry->workerDecision->at("candidates").as_array() : nullptr;
   if (trace) {
     for (const auto& candidate : candidates) {
@@ -2016,12 +2047,17 @@ rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object recor
     const auto& candidate = candidates[index];
     if (downstream.aborted()) break;
     auto* row = trace ? &(*trace)[index].as_object() : nullptr;
+    if (candidate.deepSeek && !subscriptionProof) {
+      if (row) { (*row)["outcome"] = "skipped"; (*row)["reason"] = "subscription_unavailability_unproven"; }
+      continue;
+    }
     const auto* definition = candidate.deepSeek ? &deepSeekDefinition : runtime.byId.at(candidate.route.model);
     const bool preserveState = !candidate.deepSeek && pinned && *pinned == candidate.route.model && index == 0;
     auto attemptRecord = preserveState ? record : statelessRecord;
     const auto estimated = preserveState ? orch::estimatePromptTokens(attemptRecord) : promptTokens;
     if (estimated && definition->context_window > 0 && *estimated > definition->context_window) {
       ++contextMisses;
+      if (!candidate.deepSeek) subscriptionProof = false;
       if (row) { (*row)["outcome"] = "skipped"; (*row)["reason"] = "context_window"; }
       continue;
     }
@@ -2030,6 +2066,7 @@ rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object recor
     if (telemetry) {
       telemetry->workerAttemptStartedAtMs = attemptStarted;
       telemetry->workerSurplusMicrocredits.reset();
+      telemetry->workerSubscriptionUnavailable = false;
     }
     auto attempt = co_await orch::attemptCandidate(candidate.deepSeek ? deepSeekOptions : subscriptionOptions, req, *definition,
       orch::withCandidateEffort(std::move(attemptRecord), candidate.route.effort),
@@ -2064,6 +2101,11 @@ rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object recor
       co_return std::move(attempt.response);
     }
 
+    if (!candidate.deepSeek) {
+      const bool availabilityFailure = attempt.failure_class == orch::FailureClass::rate_limit ||
+        attempt.failure_class == orch::FailureClass::auth || attempt.failure_class == orch::FailureClass::upstream;
+      subscriptionProof = subscriptionProof && availabilityFailure && telemetry && telemetry->workerSubscriptionUnavailable;
+    }
     const auto failure = orch::failureClassName(attempt.failure_class);
     if (row) { (*row)["outcome"] = "attempted"; (*row)["reason"] = failure; }
     if (!fallbackReason) fallbackReason = "worker:" + candidate.route.model + ":" + failure;
@@ -2088,7 +2130,8 @@ rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object recor
   }
 
   if (telemetry && fallbackReason) telemetry->fallbackReason = fallbackReason;
-  if (contextMisses > 0 && contextMisses == candidates.size() && !downstream.aborted()) {
+  const auto considered = subscriptionProof ? candidates.size() : static_cast<std::size_t>(meteredStart - candidates.begin());
+  if (contextMisses > 0 && contextMisses == considered && !downstream.aborted()) {
     const deepseek::responses::DeepSeekResponsesFailure overflow{
       "The input exceeds the context window of every available worker candidate.", "input",
       std::string(orch::CONTEXT_LENGTH_EXCEEDED), "aggregate_context_overflow"};

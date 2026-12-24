@@ -1,6 +1,7 @@
 #include "uos/catalog/index.hpp"
 #include "uos/catalog/store.hpp"
 #include "uos/models/catalog.hpp"
+#include "uos/runtime/http_tasks.hpp"
 
 ASYNC_TEST("worker handler: both inference endpoints select a live tier and preserve client errors") {
   Fixture fixture;
@@ -136,12 +137,18 @@ ASYNC_TEST("worker handler: authorized DeepSeek waterfall serves and terminal me
   uos::handler::terminal_log::WithTerminalRequestLogInput logInput;
   logInput.route = "responses";
   logInput.requestId = "worker-deepseek-terminal";
+  const auto delivery = rt::withResolvers<void>();
+  const auto drain = uos::runtime::http_tasks::createRequestTaskDrain(delivery.promise);
+  logInput.deliveryCompleted = delivery.promise;
   logInput.startedAtMonotonicMs = rt::performanceNow();
   logInput.authenticatedRequest = false;
   auto logging = uos::handler::terminal_log::withTerminalRequestLog(std::move(response), std::move(logInput));
   auto logged = co_await logging.wait();
   const auto text = co_await logged.text();
   EXPECT(text.find("WORKER_DEEPSEEK") != std::string::npos);
+  delivery.resolve();
+  const auto drained = drain();
+  co_await drained.wait();
   std::size_t terminals = 0;
   for (const auto& call : logs.calls()) {
     if (call.args.size() < 2 || call.args[0] != "[ai.ubq.fi] request_terminal") continue;
@@ -291,5 +298,83 @@ ASYNC_TEST("worker handler: mixed Claude pool uses OAuth and preserves the globa
   EXPECT_EQ(current.active_generation, roster.active_generation + 2);
   EXPECT_EQ(seen, (std::vector<std::string>{"first-oauth", "first-oauth", "second-oauth"}));
   EXPECT(upstream.paid.empty());
+  co_await rt::sleep(1);
+}
+
+ASYNC_TEST("worker handler: subscriptions precede metered routes and transient or request errors cannot authorize spend") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-8.3-terra"}, false, true);
+  const auto setProviders = [&fixture](std::string_view providerId) -> rt::Task<void> {
+    co_await fixture.put(selection::PROVIDER_SELECTION_KV_KEY, json::object{
+      {"provider_ids", json::array{"ubiquity", "deepseek", providerId}}, {"updated_at_ms", rt::dateNow()}});
+    selection::resetProviderSelectionCacheForTest();
+  };
+  co_await setProviders("codex");
+  const rt::env::ScopedOverride providerKeys({{"DEEPSEEK_API_KEY", "fixture-deepseek-key"}, {"SURPLUS_API_KEY", std::nullopt}});
+  namespace metered = uos::provider::metered_access;
+  metered::setAllowMeteredForTest(false);
+  const auto restorePolicy = rt::scopeExit([] {
+    metered::setAllowMeteredForTest(std::nullopt);
+    metered::resetPolicyCacheForTest();
+  });
+  auto context = paid_context("worker-funding");
+  const metered::Policy policy{*context.keyId, {{"deepseek", "deepseek-flash"}}, std::nullopt, rt::dateNow()};
+  co_await metered::setPolicy(policy, fixture.store);
+
+  int refusal = 0;
+  std::size_t meteredCalls = 0;
+  FakeUpstream upstream([&](const std::string& model, const json::object&) {
+    if (refusal == 503) return providerRequestError(503, "transient", "provider_overloaded");
+    if (refusal == 422) return providerRequestError(422, "unsupported input", "unsupported_input");
+    return servedSse(model, "WORKER_SUBSCRIPTION");
+  });
+  upstream.claude_models = {"claude-fable-8-3"};
+  upstream.claude_handler = [](const json::object&) { return claudeLimited(true); };
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo info, rt::RequestInit init) -> rt::Task<rt::Response> {
+    if (urlOf(info) != uos::deepseek::index::DEEPSEEK_CHAT_COMPLETIONS_URL) co_return co_await upstream.fetch(std::move(info), std::move(init));
+    ++meteredCalls;
+    co_return rt::Response::json(json::object{{"id", "ds_funding"}, {"object", "chat.completion"}, {"created", 1'798'243'200},
+      {"model", "deepseek-flash"}, {"choices", json::array{json::object{
+        {"index", 0}, {"message", json::object{{"role", "assistant"}, {"content", "WORKER_AUTHORIZED_METERED"}}}, {"finish_reason", "stop"}}}},
+      {"usage", json::object{{"prompt_tokens", 12}, {"completion_tokens", 5}, {"total_tokens", 17}}}});
+  }));
+
+  for (const int status : {0, 503, 422}) {
+    refusal = status;
+    const auto key = "worker-funding-" + std::to_string(status);
+    context.requestId = key;
+    auto response = co_await uos::responses_handler::handleResponses(request(key, "high", false, "ubiquity/worker"), &context);
+    const auto text = co_await response.text();
+    if (status == 0) {
+      EXPECT_EQ(response.status(), 200);
+      EXPECT(text.find("WORKER_SUBSCRIPTION") != std::string::npos);
+    } else {
+      EXPECT(response.status() >= 400);
+      const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+      ASSERT(telemetry && telemetry->workerDecision);
+      const auto* candidates = rt::getArray(*telemetry->workerDecision, "candidates");
+      ASSERT(candidates && candidates->size() == 2);
+      EXPECT_EQ(rt::getString(candidates->back(), "reason"), std::optional<std::string_view>("subscription_unavailability_unproven"));
+    }
+    EXPECT_EQ(meteredCalls, std::size_t{0});
+  }
+
+  co_await setProviders("claude_code");
+  upstream.claude_models_status = 503;
+  context.requestId = "worker-funding-catalog-unavailable";
+  auto unknown = co_await uos::responses_handler::handleResponses(
+    request("worker-funding-catalog-unavailable", "high", false, "ubiquity/worker"), &context);
+  EXPECT_EQ(unknown.status(), 503);
+  EXPECT_EQ(meteredCalls, std::size_t{0});
+
+  upstream.claude_models_status = 200;
+  uos::provider::claude_code_models::resetClaudeCodeModelsCacheForTest();
+  context.requestId = "worker-funding-authoritative";
+  auto paid = co_await uos::responses_handler::handleResponses(
+    request("worker-funding-authoritative", "high", false, "ubiquity/worker"), &context);
+  EXPECT_EQ(paid.status(), 200);
+  const auto text = co_await paid.text();
+  EXPECT(text.find("WORKER_AUTHORIZED_METERED") != std::string::npos);
+  EXPECT_EQ(meteredCalls, std::size_t{1});
   co_await rt::sleep(1);
 }
