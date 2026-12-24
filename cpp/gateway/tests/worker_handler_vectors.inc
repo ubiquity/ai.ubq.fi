@@ -110,7 +110,7 @@ ASYNC_TEST("worker handler: legacy benchmark cache refreshes once to nested thro
   for (const auto& benchmark : *benchmarks) {
     EXPECT(!rt::hasOwn(benchmark.as_object(), "cost_per_task"));
     EXPECT_EQ(rt::getNumber(benchmark, "output_tokens_per_second"), std::optional<double>(
-      rt::getString(benchmark, "id") == std::optional<std::string_view>("gpt-6-2-sol-medium") ? 66 : 52));
+      rt::getString(benchmark, "id") == std::optional<std::string_view>("gpt-6.2-sol-medium") ? 66 : 52));
   }
 
   context.requestId = "worker-refresh-second";
