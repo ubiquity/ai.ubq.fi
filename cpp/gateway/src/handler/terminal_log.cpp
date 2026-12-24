@@ -225,14 +225,18 @@ namespace uos::handler::terminal_log {
       }();
       rt::console::info("[ai.ubq.fi] request_terminal", std::move(recordText));
       const bool completed = !data.streamReadFailure && telemetry && telemetry->completed;
+      auto cacheWarningWrite = rt::Promise<void>::resolve();
       if (completed && data.response.ok() && data.deliveryOutcome == "delivered" && input.request) {
         const auto model = telemetry->orchestratorDecision && telemetry->orchestratorDecision->servedModel
           ? *telemetry->orchestratorDecision->servedModel : telemetry->model.value_or("unknown");
-        cache::prompt_cache_warning::recordCompleted(*input.request, {
+        cacheWarningWrite = cache::prompt_cache_warning::recordCompleted(*input.request, {
           provider, model, telemetry->usageTelemetryStatus, telemetry->inputTokens, telemetry->cachedInputTokens, telemetry->cacheWriteInputTokens,
         });
       }
-      if (input.authenticatedRequest == false) co_return;
+      if (input.authenticatedRequest == false) {
+        co_await cacheWarningWrite.wait();
+        co_return;
+      }
       cache::telemetry_gate::PromptCacheTelemetryEvent telemetryEvent{
         .provider = provider, .model = telemetry ? telemetry->model : std::nullopt, .route = input.route, .status = static_cast<double>(data.response.status()),
         .completed = completed, .usageTelemetryStatus = telemetry ? telemetry->usageTelemetryStatus : "missing",
@@ -240,7 +244,7 @@ namespace uos::handler::terminal_log {
       };
       auto telemetryWrite = input.recordTelemetry ? invokeWriter(std::move(input.recordTelemetry), telemetryEvent)
                                                  : rt::Promise(cache::telemetry_gate::recordPromptCacheTelemetry(telemetryEvent));
-      // Only aggregate analytics is queued; durable gates and required evidence stay awaited.
+      // Aggregate analytics is optional. The delivered terminal drains durable warning and accounting writes.
       cache::prompt_analytics_core::PromptCacheAnalyticsEvent analyticsEvent{
         .provider = provider, .model = rt::orNull(telemetry ? telemetry->model : std::nullopt), .route = input.route,
         .status = static_cast<double>(data.response.status()), .completed = completed,
@@ -260,7 +264,7 @@ namespace uos::handler::terminal_log {
       const auto usageRollupWrite = (input.recordUsageRollup ? invokeWriter(std::move(input.recordUsageRollup), rollupInput)
         : rt::Promise(paid_fallback::rollups::recordTerminalUsageRollup(rollupInput))).catch_([](rt::Reason) { return false; });
       if (skipsAdminError(input, data.response.status(), provider)) {
-        const auto writes = settleWrites(telemetryWrite, cacheAnalyticsWrite, usageRollupWrite);
+        const auto writes = settleWrites(cacheWarningWrite, telemetryWrite, cacheAnalyticsWrite, usageRollupWrite);
         co_await writes.wait();
         co_return;
       }
@@ -292,7 +296,7 @@ namespace uos::handler::terminal_log {
         .authenticated = input.authenticatedRequest == true,
       };
       const auto adminErrorWrite = input.recordAdminError ? invokeWriter(std::move(input.recordAdminError), errorInput) : rt::Promise(admin::error_log::recordAdminError(errorInput));
-      const auto writes = settleWrites(telemetryWrite, cacheAnalyticsWrite, degradationWrite, adminErrorWrite, usageRollupWrite);
+      const auto writes = settleWrites(cacheWarningWrite, telemetryWrite, cacheAnalyticsWrite, degradationWrite, adminErrorWrite, usageRollupWrite);
       co_await writes.wait();
     }
 
