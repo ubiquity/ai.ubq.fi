@@ -481,8 +481,8 @@ namespace {
       auto task = runResponsesTail(req, std::move(rawRecord), nullptr, &*aliasContext, options);
       auto response = co_await std::move(task);
       if (response.ok() && !conversation.empty()) {
-        co_await synthetic::orchestrator::persistConversationPin(
-            models::family_latest::conversationPinKey(resolved->definition.id, conversation), resolved->model, rt::dateNow());
+        std::string pinKey = models::family_latest::conversationPinKey(resolved->definition.id, conversation);
+        co_await synthetic::orchestrator::persistConversationPin(std::move(pinKey), resolved->model, rt::dateNow());
       }
       co_return response;
     }

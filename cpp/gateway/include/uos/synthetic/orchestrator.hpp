@@ -547,7 +547,7 @@ namespace uos::synthetic::orchestrator {
     detail::rememberConversationPin(key, detail::Pin{std::string(model), now_ms + PIN_TTL_MS, now_ms}, now_ms);
   }
 
-  inline rt::Task<void> persistConversationPin(std::string_view key, std::string_view model, double now_ms) {
+  inline rt::Task<void> persistConversationPinOwned(std::string key, std::string model, double now_ms) {
     if (key.empty() || key.size() > detail::PIN_KEY_MAX_LENGTH || model.empty() || model.size() > detail::PIN_MODEL_MAX_LENGTH) co_return;
     const detail::Pin pin{std::string(model), now_ms + PIN_TTL_MS, now_ms};
     detail::rememberConversationPin(key, pin, now_ms);
@@ -575,7 +575,7 @@ namespace uos::synthetic::orchestrator {
     }
   }
 
-  inline rt::Task<std::optional<std::string>> resolveConversationPin(std::string_view key, double now_ms) {
+  inline rt::Task<std::optional<std::string>> resolveConversationPinOwned(std::string key, double now_ms) {
     if (key.empty() || key.size() > detail::PIN_KEY_MAX_LENGTH) co_return std::nullopt;
     if (const auto cached = conversationPin(key, now_ms)) co_return cached;
     try {
@@ -595,6 +595,14 @@ namespace uos::synthetic::orchestrator {
     } catch (...) {
       co_return std::nullopt;
     }
+  }
+
+  inline rt::Task<void> persistConversationPin(std::string_view key, std::string_view model, double now_ms) {
+    return persistConversationPinOwned(std::string(key), std::string(model), now_ms);
+  }
+
+  inline rt::Task<std::optional<std::string>> resolveConversationPin(std::string_view key, double now_ms) {
+    return resolveConversationPinOwned(std::string(key), now_ms);
   }
 
   inline std::optional<std::string> conversationPin(std::string_view key, double now_ms) {
@@ -732,7 +740,7 @@ namespace uos::synthetic::orchestrator {
     co_return co_await claudeCatalogConfigured();
   }
 
-  inline rt::Task<bool> catalogEnabled(const std::optional<provider::selection::ProviderSelection>& selection) {
+  inline rt::Task<bool> catalogEnabled(std::optional<provider::selection::ProviderSelection> selection) {
     if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return false;
     if (provider::selection::isProviderEnabled("codex", selection) && codexCatalogConfigured()) co_return true;
     if (provider::selection::isProviderEnabled("claude_code", selection)) co_return co_await claudeCatalogConfigured();

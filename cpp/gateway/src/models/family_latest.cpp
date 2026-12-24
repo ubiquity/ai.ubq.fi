@@ -37,8 +37,8 @@ namespace uos::models::family_latest {
     if (!isProviderEligible(definition->provider, selection)) co_return std::nullopt;
     std::optional<rt::Promise<std::optional<std::string>>> pinPromise;
     if (!conversationKey.empty()) {
-      pinPromise.emplace(::uos::synthetic::orchestrator::resolveConversationPin(
-          conversationPinKey(definition->id, conversationKey), rt::dateNow()));
+      std::string pinKey = conversationPinKey(definition->id, conversationKey);
+      pinPromise.emplace(::uos::synthetic::orchestrator::resolveConversationPin(std::move(pinKey), rt::dateNow()));
     }
     const auto catalogs = co_await loadEnabledProviderCatalogIds(selection);
     const auto& models = definition->provider == "codex" ? catalogs.codex : catalogs.claudeCode;

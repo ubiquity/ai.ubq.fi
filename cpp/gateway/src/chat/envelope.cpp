@@ -375,8 +375,8 @@ namespace {
     else { auto task = completions::completeChatCompletions(dispatched.preflight, model.model, context, dispatched.provider, dispatched.lifecycle, dispatched.signal, downstream, dispatched.combinedWarnings, dispatched.resolveCodexProbe); rt::Promise<rt::Response> completed(std::move(task)); response = co_await completed.wait(); }
     auto result = policy::withUosWarning(*response, dispatched.combinedWarnings);
     if (familyAlias && result.ok() && aliasDefinition && !aliasConversationKey.empty()) {
-      co_await synthetic::orchestrator::persistConversationPin(
-          models::family_latest::conversationPinKey(aliasDefinition->id, aliasConversationKey), model.model, rt::dateNow());
+      std::string pinKey = models::family_latest::conversationPinKey(aliasDefinition->id, aliasConversationKey);
+      co_await synthetic::orchestrator::persistConversationPin(std::move(pinKey), model.model, rt::dateNow());
     }
     co_return result;
   }
