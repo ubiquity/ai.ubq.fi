@@ -106,14 +106,14 @@ for include in shlex.split(capture(["pkg-config", "--cflags-only-I", *packages])
     cflags.extend(["-isystem", str(Path(include.removeprefix("-I")).resolve())])
 libs = shlex.split(capture(["pkg-config", "--libs", *packages]))
 sqlite = prefixes["sqlite"]
-flags = [compiler, "-std=c++20", "-stdlib=libc++", "-O0", "-g0", "-Wall", "-Wextra", "-Wshadow",
+flags = [compiler, "-std=c++20", "-stdlib=libc++", "-O2", "-g0", "-Wall", "-Wextra", "-Wshadow",
          "-Wconversion", "-Werror", "-DBOOST_JSON_NO_LIB", "-DBOOST_CONTAINER_NO_LIB", "-DBOOST_SYSTEM_NO_LIB",
          "-I", str(gateway / "include"), "-I", str(gateway), "-isystem", str(prefixes["boost"] / "include"),
          "--system-header-prefix=third_party/",
          "-isystem", str(sqlite / "include"), "-pthread", *cflags]
 flags.append("-DUOS_GATEWAY_NATIVE_LIBRARIES")
 release_identity_sources = {Path("src/release.cpp"), Path("tests/release_identity_test.cpp"), Path("tests/health_test.cpp")}
-vendor_c_flags = [c_compiler, "-std=c11", "-O0", "-g0"]
+vendor_c_flags = [c_compiler, "-std=c11", "-O2", "-g0"]
 vendor_cxx_flags = vendor_sources.vendor_flags(flags)
 libs += [str(sqlite / "lib/libsqlite3.dylib"), "-L" + str(prefixes["boost"] / "lib"), "-lboost_json", "-lboost_container"]
 # dyld fallback search is explicit and credential-free; native links use the exact dylib above.
@@ -132,7 +132,7 @@ provenance["dependency_artifacts"] = {str(p.resolve()): hashlib.sha256(p.read_by
 (run / "provenance.json").write_text(json.dumps(provenance, indent=2, default=str) + "\n")
 print("output:", build, "run:", run.name, flush=True)
 
-def invoke(command, log, timeout=300, *, environment=env, cwd=None):
+def invoke(command, log, timeout=1800, *, environment=env, cwd=None):
     start = time.monotonic()
     with log.open("w") as output:
         output.write(shlex.join(list(map(str, command))) + "\n")

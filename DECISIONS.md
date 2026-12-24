@@ -1,5 +1,17 @@
 # Gateway decisions
 
+## 2026-12-24 — Official DeepSeek leads the Flash waterfall
+
+The owner asked to use official DeepSeek while Lithos had no credit. `ubiquity/deepseek-flash` now tries official DeepSeek first, then Lithos, OpenRouter, Surplus and OpenLux. Lithos stays enabled as the first fallback.
+
+## 2026-12-24 — Codex stream headers commit at first dispatch
+
+Native Codex streams for direct Claude and `ubiquity/orchestrator` commit SSE headers when the first provider is dispatched. Codex cannot deliver a user message sent mid-turn until headers arrive, and the earlier exceptions held messages for up to 29 seconds. Candidate output stays gated, so fallback is unchanged. A final provider failure is encoded as `response.failed`, so Codex no longer receives the exact HTTP status or `Retry-After`; the owner accepted that trade.
+
+## 2026-12-24 — macOS releases compile with -O2
+
+The macOS build driver used `-O0`. Release and test builds now use `-O2`.
+
 ## 2026-12-23 — Warn when the same gateway session repeatedly misses the prompt cache
 
 The Mac owner's gateway counts distinct successful, delivered Responses and Chat Completions requests per authenticated principal and session when usage explicitly reports zero cached input tokens and positive input. The Codex turn metadata session ID takes precedence over explicit session headers and the UUID prompt cache key fallback. A hit before the second miss leaves the first miss counted. A hit after a warning clears the episode so two new misses can raise it again. Unknown or invalid usage does not contribute.

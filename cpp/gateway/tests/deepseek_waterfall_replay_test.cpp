@@ -444,23 +444,23 @@ ASYNC_TEST("deepseek waterfall: 1000 precommit reasoning deltas fail over before
   ProviderEnvironment environment(true, true);
   MeteredTestAccess metered;
   LithosWindowReset windows;
-  const auto failing = buildChatFixture("deepseek-ai/DeepSeek-V4.1-Flash", false, REASONING_DELTAS, "reject");
-  const auto serving = buildChatFixture("deepseek-flash", true, 12, "chunk", 2);
+  const auto failing = buildChatFixture("deepseek-flash", false, REASONING_DELTAS, "reject");
+  const auto serving = buildChatFixture("deepseek-ai/DeepSeek-V4.1-Flash", true, 12, "chunk", 2);
   auto failingState = std::make_shared<ScriptedChatStream>();
   failingState->frames = failing.frames;
   auto servingState = std::make_shared<ScriptedChatStream>();
   servingState->frames = serving.frames;
   servingState->gateAt = serving.semanticChunk + 1;
   std::vector<std::string> chatOrder;
-  const rt::GlobalFetchOverride fetch(fetchFor(servingState, failingState, &chatOrder));
+  const rt::GlobalFetchOverride fetch(fetchFor(failingState, servingState, &chatOrder));
 
   const auto body = waterfallRequestBody();
   auto options = failoverOptions();
   auto task = wf::handleDeepSeekWaterfallResponses(waterfallRequest(body), body, uos::types::ResponsesRequest{}, nullptr, options);
   const rt::Response response = co_await std::move(task);
   ASSERT_EQ(response.status(), 200);
-  EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), std::optional<std::string>("lithos,deepseek"));
-  EXPECT_EQ(chatOrder, (std::vector<std::string>{"lithos", "deepseek"}));
+  EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), std::optional<std::string>("deepseek,lithos"));
+  EXPECT_EQ(chatOrder, (std::vector<std::string>{"deepseek", "lithos"}));
   EXPECT_EQ(failingState->pulled, failing.frames.size());
   EXPECT_EQ(servingState->pulled, serving.semanticChunk + 1);
   servingState->gate.resolve();

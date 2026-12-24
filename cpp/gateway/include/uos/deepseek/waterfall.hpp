@@ -16,7 +16,7 @@ namespace uos::deepseek::waterfall {
   /** The pre-rename id remains accepted for clients and saved sessions. */
   inline constexpr std::string_view DEEPSEEK_WATERFALL_LEGACY_MODEL_ID = "ubiquity/deepseek-v4.1-flash";
   inline constexpr std::string_view DEEPSEEK_WATERFALL_DISPLAY_NAME = "Ubiquity DeepSeek Flash";
-  inline constexpr std::string_view DEEPSEEK_WATERFALL_DESCRIPTION = "Latest DeepSeek Flash waterfall: official DeepSeek, OpenRouter, LithosAI, Surplus, and OpenLux. Each hop uses the provider's latest alias and falls back only on infrastructure or serving failures.";
+  inline constexpr std::string_view DEEPSEEK_WATERFALL_DESCRIPTION = "Latest DeepSeek Flash waterfall: official DeepSeek, LithosAI, OpenRouter, Surplus, and OpenLux. Each hop uses the provider's latest alias and falls back only on infrastructure or serving failures.";
   // The gateway's 800,000-token window triggers compaction at 720,000 tokens,
   // below the observed aggregate admission rejection near 792,000.
   inline constexpr double DEEPSEEK_WATERFALL_CONTEXT_WINDOW_TOKENS = 800'000;
@@ -26,7 +26,7 @@ namespace uos::deepseek::waterfall {
   inline constexpr std::string_view DEEPSEEK_WATERFALL_DEFAULT_REASONING_LEVEL = "high";
   using DeepSeekWaterfallProvider = flash_aliases::DeepSeekFlashProvider;
   inline constexpr std::string_view DEEPSEEK_WATERFALL_PAID_MODEL_ID = "deepseek-v4.1-flash";
-  inline constexpr std::array<std::string_view, 5> DEEPSEEK_WATERFALL_ORDER{"lithos", "deepseek", "openrouter", "surplus", "openlux"};
+  inline constexpr std::array<std::string_view, 5> DEEPSEEK_WATERFALL_ORDER{"deepseek", "lithos", "openrouter", "surplus", "openlux"};
   inline const rt::OrderedMap<std::string, std::string> DEEPSEEK_WATERFALL_PROVIDER_MODEL{
     {"lithos", "deepseek-ai/DeepSeek-V4.1-Flash"}, {"deepseek", "deepseek-flash"}, {"openrouter", "~deepseek/deepseek-flash-latest"},
     {"surplus", "deepseek-v4.1-flash"}, {"openlux", "deepseek-v4.1-flash"}};

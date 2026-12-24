@@ -46,12 +46,12 @@ TEST("waterfall: the synthetic id is versionless and uses provider-owned latest 
   EXPECT_EQ(waterfall::DEEPSEEK_WATERFALL_MODEL_ID, "ubiquity/deepseek-flash"); EXPECT_EQ(waterfall::DEEPSEEK_WATERFALL_LEGACY_MODEL_ID, "ubiquity/deepseek-v4.1-flash");
   const auto& aliases = uos::deepseek::flash_aliases::DEEPSEEK_FLASH_FALLBACK_ALIASES.models;
   EXPECT_EQ(*waterfall::DEEPSEEK_WATERFALL_PROVIDER_MODEL.get("deepseek"), aliases.deepseek); EXPECT_EQ(*waterfall::DEEPSEEK_WATERFALL_PROVIDER_MODEL.get("lithos"), aliases.lithos); EXPECT_EQ(*waterfall::DEEPSEEK_WATERFALL_PROVIDER_MODEL.get("openrouter"), aliases.openrouter); EXPECT_EQ(*waterfall::DEEPSEEK_WATERFALL_PROVIDER_MODEL.get("surplus"), aliases.surplus); EXPECT_EQ(*waterfall::DEEPSEEK_WATERFALL_PROVIDER_MODEL.get("openlux"), aliases.openlux);
-  const std::vector<std::string_view> order(waterfall::DEEPSEEK_WATERFALL_ORDER.begin(), waterfall::DEEPSEEK_WATERFALL_ORDER.end()); EXPECT_EQ(order, (std::vector<std::string_view>{"lithos", "deepseek", "openrouter", "surplus", "openlux"}));
+  const std::vector<std::string_view> order(waterfall::DEEPSEEK_WATERFALL_ORDER.begin(), waterfall::DEEPSEEK_WATERFALL_ORDER.end()); EXPECT_EQ(order, (std::vector<std::string_view>{"deepseek", "lithos", "openrouter", "surplus", "openlux"}));
   EXPECT_EQ(waterfall::DEEPSEEK_WATERFALL_CONTEXT_WINDOW_TOKENS, 800'000);
 }
 TEST("waterfall: the plan keeps order and drops switched-off or uncredentialed hops") {
   const waterfall::DeepSeekWaterfallPlanInput all{[](const std::string&) { return true; }, [](const std::string&) { return true; }};
-  EXPECT_EQ(waterfall::deepSeekWaterfallPlan(all), (std::vector<std::string>{"lithos", "deepseek", "openrouter", "surplus", "openlux"}));
+  EXPECT_EQ(waterfall::deepSeekWaterfallPlan(all), (std::vector<std::string>{"deepseek", "lithos", "openrouter", "surplus", "openlux"}));
   const waterfall::DeepSeekWaterfallPlanInput narrowed{[](const std::string& provider) { return provider != "lithos"; }, [](const std::string& provider) { return provider != "deepseek"; }};
   EXPECT_EQ(waterfall::deepSeekWaterfallPlan(narrowed), (std::vector<std::string>{"openrouter", "surplus", "openlux"}));
   int configuredCalls = 0; const waterfall::DeepSeekWaterfallPlanInput none{[](const std::string&) { return false; }, [&](const std::string&) { ++configuredCalls; return true; }}; EXPECT(waterfall::deepSeekWaterfallPlan(none).empty()); EXPECT_EQ(configuredCalls, 0);
