@@ -694,7 +694,7 @@ namespace uos::provider::claude_code {
         const auto* error = rt::getObject(body, "error");
         if (!error || rt::getString(*error, "type") != "invalid_request_error") return false;
         auto message = rt::toLowerCase(rt::getString(*error, "message").value_or(""));
-        static const rt::Regex FIELD(R"(^messages(?:\.[0-9]+|\[[0-9]+\])(?:\.role)?:\s*)");
+        static const rt::Regex FIELD(R"(^messages(?:(?:\.[0-9]+|\[[0-9]+\])(?:\.role)?)?:\s*)");
         if (const auto match = FIELD.exec(message)) message.erase(0, (*match)[0]->size());
         // Position, tool-order, TTL and other validation errors are not
         // evidence that the model rejects the role itself.
@@ -977,6 +977,11 @@ namespace uos::provider::claude_code {
     builderOptions.omitHostedWebSearch = true;
     std::string reason;
     std::optional<surplus_claude_request::SurplusClaudeRequest> built = surplus_claude_request::buildSurplusClaudeRequest(body, maxOutputTokens, builderOptions, &reason);
+    if (!built && options.useNativeSystemMessages && reason == "prompt_cache:ttl_order") {
+      builderOptions.useNativeSystemMessages = false;
+      reason.clear();
+      built = surplus_claude_request::buildSurplusClaudeRequest(body, maxOutputTokens, builderOptions, &reason);
+    }
     if (!built) {
       if (failureReason && failureReason->empty()) *failureReason = reason.empty() ? "claude_code:not_representable" : reason;
       return std::nullopt;
