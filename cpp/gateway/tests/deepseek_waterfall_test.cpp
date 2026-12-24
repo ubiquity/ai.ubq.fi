@@ -81,6 +81,15 @@ TEST("waterfall: serving statuses are candidates for availability classification
 TEST("waterfall: a Lithos refusal advances without spending the vendor reset window") {
   EXPECT_EQ(uos::provider::lithos_rate_limits::LITHOS_IMMEDIATE_FAILOVER_WAIT_POLICY.maxWaits, 0); EXPECT_EQ(uos::provider::lithos_rate_limits::LITHOS_IMMEDIATE_FAILOVER_WAIT_POLICY.totalCapMs, 0);
 }
+TEST("waterfall: a Lithos 402 quota park expires at its bounded window") {
+  namespace limits = uos::provider::lithos_rate_limits;
+  limits::clearLithosFailoverWindows();
+  limits::lithosOpenQuotaCooldown(1'000, 500);
+  EXPECT(limits::lithosQuotaCoolingDown(1'499));
+  EXPECT(!limits::lithosQuotaCoolingDown(1'500));
+  limits::clearLithosFailoverWindows();
+  EXPECT(!limits::lithosQuotaCoolingDown(1'499));
+}
 TEST("waterfall: the requested effort reads both wire fields and stays inside the advertised set") {
   EXPECT_EQ(waterfall::deepSeekWaterfallRequestedEffort({{"reasoning", uos::json::object{{"effort", " max "}}}}), std::optional<std::string>("max")); EXPECT_EQ(waterfall::deepSeekWaterfallRequestedEffort({{"reasoning_effort", "low"}}), std::optional<std::string>("low")); EXPECT(!waterfall::deepSeekWaterfallRequestedEffort({}));
   EXPECT_EQ(waterfall::deepSeekWaterfallRequestedEffort({{"reasoning", uos::json::object{{"effort", " "}}}, {"reasoning_effort", " high "}}), std::optional<std::string>("high"));

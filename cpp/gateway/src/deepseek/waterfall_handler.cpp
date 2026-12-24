@@ -4,6 +4,7 @@
 #include "uos/deepseek/context_admission_failure.hpp"
 #include "uos/deepseek/handlers.hpp"
 #include "uos/provider/lithos_handlers.hpp"
+#include "uos/provider/lithos_rate_limits.hpp"
 #include "uos/provider/openrouter_handlers.hpp"
 #include "uos/provider/metered_access.hpp"
 #include "uos/provider/presentation.hpp"
@@ -12,6 +13,7 @@
 #include "uos/responses_failover_stream.hpp"
 #include "uos/responses_replay.hpp"
 #include "uos/responses_stream.hpp"
+#include "uos/rt/clock.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/text_codec.hpp"
@@ -71,6 +73,7 @@ namespace {
   struct HopFailure {
     AvailabilityFailure kind;
     std::variant<double, std::string> reason;
+    bool retrySameProvider = false;
   };
 
   using HopResult = std::variant<rt::Response, HopFailure>;
@@ -156,7 +159,8 @@ namespace {
     return first;
   }
 
-  rt::Task<HopResult> gateStreamingHop(rt::Response response, rt::AbortSignal signal, std::string provider) {
+  rt::Task<HopResult> gateStreamingHop(rt::Response response, rt::AbortSignal signal, std::string provider,
+    const openai_telemetry::UsageContext* context) {
     if (!rt::includes(response.headers().get("content-type").value_or(""), "text/event-stream")) co_return response;
     const HopFailure retryStreamFailure{AvailabilityFailure::transient, std::string("stream")};
     const auto body = response.body();
@@ -183,10 +187,13 @@ namespace {
         const auto status = error ? streamFailureStatus(*error, terminal.value) : std::nullopt;
         const auto failure = error ? availabilityFailure(status, *error) : std::nullopt;
         if (failure) {
+          if (provider == "lithos" && status == 402 && matchesError(*error, {"insufficient_quota", "insufficient_credit"}))
+            provider::lithos_rate_limits::lithosOpenQuotaCooldown(rt::dateNow());
           try { co_await iterator.return_(); } catch (...) {}
           co_await rt::microtask();
           const auto reason = status ? std::variant<double, std::string>(*status) : std::variant<double, std::string>(std::string("stream"));
-          co_return HopFailure{*failure, reason};
+          const bool deadline = context && context->responseTelemetry && context->responseTelemetry->streamTerminalType == "deadline";
+          co_return HopFailure{*failure, reason, provider == "deepseek" && matchesError(*error, {"deepseek_upstream_stream_error"}) && !deadline};
         }
         const bool rejection = error && (isGatewayPolicyError(*error) || isClientError(*error) ||
           (status && *status < 500));
@@ -235,10 +242,12 @@ namespace {
         }
         const auto failure = availabilityFailure(status, error);
         if (!failure) co_return response;
+        if (hop.provider == "lithos" && status == 402 && matchesError(error, {"insufficient_quota", "insufficient_credit"}))
+          provider::lithos_rate_limits::lithosOpenQuotaCooldown(rt::dateNow());
         upstream_wire::cancelResponseBody(response);
         co_return HopFailure{*failure, static_cast<double>(status)};
       }
-      co_return co_await gateStreamingHop(std::move(response), signal, hop.provider);
+      co_return co_await gateStreamingHop(std::move(response), signal, hop.provider, context);
     } catch (const api_key_policy::ApiKeyQuotaDispatchError& error) {
       if (signal.aborted()) co_return waterfallAbortResponse(signal, context);
       co_return upstream_wire::apiKeyQuotaDispatchErrorResponse(error);
@@ -342,24 +351,37 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
     dispatchContext->downstreamSignal = signal;
   }
   bool paidTierAllowed = true;
-  for (const auto& hop : plan.hops) {
+  std::size_t deepSeekStreamRetries = 0;
+  for (std::size_t hopIndex = 0; hopIndex < plan.hops.size();) {
+    const auto& hop = plan.hops[hopIndex];
     const bool paidTier = wf::DEEPSEEK_WATERFALL_PAID_PIN.get(hop.provider) != nullptr;
     if (signal.aborted() || (paidTier && !paidTierAllowed)) break;
+    if (hop.provider == "lithos" && provider::lithos_rate_limits::lithosQuotaCoolingDown(rt::dateNow())) {
+      ++hopIndex;
+      continue;
+    }
     if (fallbackReason) resetAbandonedAttempt(usageContext);
     const auto result = co_await attemptHop(dispatch, hop, req, rawRecord, rawBody, dispatchContext ? &*dispatchContext : nullptr, signal);
-    attempted.push_back(hop.provider);
+    if (std::find(attempted.begin(), attempted.end(), hop.provider) == attempted.end()) attempted.push_back(hop.provider);
     openai_telemetry::recordAttemptedProvider(usageContext, hop.provider);
     if (const auto* response = std::get_if<rt::Response>(&result)) {
+      if (deepSeekStreamRetries > 0 && hop.provider == "deepseek") fallbackReason.reset();
       finalResponse = *response;
       break;
     }
     const auto& failure = std::get<HopFailure>(result);
     if (!fallbackReason) fallbackReason = wf::deepSeekWaterfallFailureReason(hop.provider, failure.reason);
+    if (hop.provider == "deepseek" && failure.retrySameProvider && deepSeekStreamRetries < 1 && !signal.aborted()) {
+      ++deepSeekStreamRetries;
+      if (usageContext && usageContext->responseTelemetry) ++usageContext->responseTelemetry->inStreamRetries;
+      continue;
+    }
     // Every attempted direct route needs current authoritative unavailability
     // before paid admission. A paid refusal permits shopping the next paid
     // tier only when it establishes quota or capacity exhaustion.
     paidTierAllowed = paidTierAllowed && (failure.kind == AvailabilityFailure::quotaOrCapacity ||
       (!paidTier && failure.kind == AvailabilityFailure::credential));
+    ++hopIndex;
   }
   if (fallbackReason && usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->fallbackReason = fallbackReason;
   if (signal.aborted()) {

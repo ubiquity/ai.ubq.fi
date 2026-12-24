@@ -87,6 +87,11 @@ namespace uos::provider::lithos_rate_limits {
       return windows;
     }
 
+    double& lithosQuotaUnavailableUntilMs() {
+      static double until = 0;
+      return until;
+    }
+
     void reportWindowMemory() {
       const auto& windows = lithosFailoverWindows();
       std::size_t bytes = 0;
@@ -236,7 +241,16 @@ namespace uos::provider::lithos_rate_limits {
     reportWindowMemory();
   }
 
-  void clearLithosFailoverWindows() { lithosFailoverWindows().clear(); reportWindowMemory(); }
+  void clearLithosFailoverWindows() { lithosFailoverWindows().clear(); lithosQuotaUnavailableUntilMs() = 0; reportWindowMemory(); }
+
+  void lithosOpenQuotaCooldown(double nowMs, double waitMs) {
+    if (!std::isfinite(nowMs) || !std::isfinite(waitMs) || waitMs <= 0) return;
+    const double deadlineMs = nowMs + waitMs;
+    if (!std::isfinite(deadlineMs)) return;
+    lithosQuotaUnavailableUntilMs() = std::max(lithosQuotaUnavailableUntilMs(), deadlineMs);
+  }
+
+  bool lithosQuotaCoolingDown(double nowMs) { return std::isfinite(nowMs) && nowMs < lithosQuotaUnavailableUntilMs(); }
 
   void recordLithosFailoverModel(const openai_telemetry::UsageContext* usageContext, const std::optional<std::string>& model) {
     if (usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->rateLimitFailoverModel = model;
