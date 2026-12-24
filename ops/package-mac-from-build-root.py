@@ -9,13 +9,16 @@ metadata. It is intentionally local and owner-only.
 """
 
 import argparse
+import fcntl
 import hashlib
 import importlib.util
 import json
 import os
+import re
 import shutil
 import subprocess
 import sys
+import tempfile
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -57,23 +60,43 @@ def find_provenance(build_root):
     return candidates[-1]
 
 
+def verify_source(source, identity):
+    if not re.fullmatch(r"[0-9a-f]{40}", identity):
+        fail("expected a full lowercase source commit")
+    head, tree = capture("git", "rev-parse", "HEAD", "HEAD^{tree}", cwd=source).splitlines()
+    if head != identity or capture("git", "status", "--porcelain", "--untracked-files=all", "--ignored", cwd=source):
+        fail("packaging source is not a clean checkout of the captured commit")
+    return tree
+
+
 def verify_inputs(profile, gateway):
+    sys.path.insert(0, str(gateway / "tools"))
+    import vendor_sources
+
+    known = capture("git", "ls-files", "-z", "--", "entrypoints", "include", "runtime", "src", "tests", "tools", cwd=gateway)
+    registered = {relative for relative in known.split("\0") if relative}
+    registered.add(str(vendor_sources.REGISTRY))
+    registered.update(str(relative) for library in vendor_sources.selected(gateway) for relative in library.inputs)
+    if profile["inputs"].keys() != registered:
+        fail("build receipt input inventory does not match the captured checkout")
     mismatched = []
-    missing = []
     for relative, expected in profile["inputs"].items():
         path = gateway / relative
-        if not path.is_file():
-            missing.append(relative)
-        elif digest(path) != expected:
+        if not path.is_file() or not path.resolve().is_relative_to(gateway) or digest(path) != expected:
             mismatched.append(relative)
-    if missing or mismatched:
-        fail("build root is stale; missing=" + repr(missing[:5]) + " mismatched=" + repr(mismatched[:5]))
+    if mismatched:
+        fail("build root is stale; mismatched=" + repr(mismatched[:5]))
 
 
-def verify_release_identity(profile, identity):
+def verify_release_identity(profile, identity, tree):
+    source = profile.get("source_identity", {})
+    if (source.get("commit"), source.get("tree")) != (identity, tree):
+        fail("build receipt source commit or tree differs from the captured checkout")
     release_commit = profile.get("arguments", {}).get("release_commit")
     if release_commit != identity:
         fail(f"build root release identity is {release_commit!r}, expected {identity!r}; rebuild it with --release-commit")
+    if not (source.get("worktree_clean") and profile.get("identity_unchanged") and profile.get("inputs_unchanged")):
+        fail("build receipt does not prove unchanged inputs through completion")
 
 
 def static_libraries():
@@ -90,6 +113,11 @@ def static_libraries():
 
 def compile_wrapper(profile, gateway, work, identity, source):
     flags = list(profile["flags"])
+    includes = [index + 1 for index, flag in enumerate(flags) if flag == "-I"]
+    if len(includes) != 2:
+        fail("build receipt does not identify the two gateway include roots")
+    flags[includes[0]] = str(gateway / "include")
+    flags[includes[1]] = str(gateway)
     if profile.get("sdk"):
         flags.extend(["-isysroot", profile["sdk"]])
     flags.extend([f"-ffile-prefix-map={source}=.", f"-fdebug-prefix-map={source}=."])
@@ -226,15 +254,22 @@ def main():
         fail(f"output already exists: {output}")
     if not sqlite_object.is_file():
         fail(f"missing SQLite object: {sqlite_object}")
-    profile = json.loads(find_provenance(build_root).read_text())
-    verify_inputs(profile, gateway)
-    verify_release_identity(profile, args.identity)
-    objects = compile_wrapper(profile, gateway, work, args.identity, source)
-    binary = link_binary(profile, work, build_root, objects, sqlite_object)
+    tree = verify_source(source, args.identity)
+    with (build_root / ".build.lock").open("a") as build_lock:
+        fcntl.flock(build_lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        profile = json.loads(find_provenance(build_root).read_text())
+        verify_release_identity(profile, args.identity, tree)
+        verify_inputs(profile, gateway)
+        objects = compile_wrapper(profile, gateway, work, args.identity, source)
+        binary = link_binary(profile, work, build_root, objects, sqlite_object)
     verify_binary(binary, args.identity)
     previous = args.previous_release.resolve() if args.previous_release else None
     stage, epoch = stage_release(gateway, source, work, binary, args.identity, previous)
-    archive_stage(gateway, stage, output, epoch)
+    with tempfile.TemporaryDirectory(prefix=".uos-gateway.", dir=output.parent) as scratch:
+        staged_archive = Path(scratch) / output.name
+        archive_stage(gateway, stage, staged_archive, epoch)
+        verify_source(source, args.identity)
+        os.link(staged_archive, output)
     print(json.dumps({
         "identity": args.identity,
         "archive": str(output),
