@@ -208,6 +208,19 @@ namespace uos::mac_handoff {
 #endif
     }
 
+    bool socketListening(int fd) {
+#ifdef __APPLE__
+      // Darwin rejects getsockopt(SO_ACCEPTCONN), but reports the same flag here.
+      struct socket_fdinfo info {};
+      const int size = static_cast<int>(sizeof(info));
+      return ::proc_pidfdinfo(::getpid(), fd, PROC_PIDFDSOCKETINFO, &info, size) == size && (info.psi.soi_options & SO_ACCEPTCONN) != 0;
+#else
+      int listening = 0;
+      socklen_t size = sizeof(listening);
+      return ::getsockopt(fd, SOL_SOCKET, SO_ACCEPTCONN, &listening, &size) == 0 && listening != 0;
+#endif
+    }
+
     bool identityValid(std::string_view identity) {
       return identity.size() == 40 && identity.find_first_not_of("0123456789abcdef") == std::string_view::npos;
     }
@@ -423,11 +436,9 @@ namespace uos::mac_handoff {
   void verifyWorkerDescriptors() {
     sockaddr_in address {};
     socklen_t addressSize = sizeof(address);
-    int listening = 0;
-    socklen_t optionSize = sizeof(listening);
     require(::getsockname(listenerDescriptor, reinterpret_cast<sockaddr*>(&address), &addressSize) == 0 && address.sin_family == AF_INET &&
               ntohs(address.sin_port) == servicePort && address.sin_addr.s_addr == htonl(INADDR_ANY) &&
-              ::getsockopt(listenerDescriptor, SOL_SOCKET, SO_ACCEPTCONN, &listening, &optionSize) == 0 && listening,
+              socketListening(listenerDescriptor),
             "invalid inherited Mac gateway listener");
     sockaddr_storage peer {};
     socklen_t size = sizeof(peer);
