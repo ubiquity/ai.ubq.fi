@@ -1,7 +1,6 @@
 #!/usr/bin/env python3
 """Exercise the native Mac supervisor over real inherited loopback sockets."""
 
-import asyncio
 from concurrent.futures import ThreadPoolExecutor
 import contextlib
 import http.client
@@ -10,7 +9,6 @@ from pathlib import Path
 import signal
 import socket
 import sqlite3
-import struct
 import subprocess
 import sys
 import tempfile
@@ -25,116 +23,7 @@ OLD = "1" * 40
 NEW = "2" * 40
 BROKEN = "3" * 40
 
-FIXTURE = r'''
-#include "mac-handoff.hpp"
-#include <cstdio>
-#include <cstdlib>
-#include <fcntl.h>
-#include <string_view>
-#include <unistd.h>
-
-int main(int argc, char** argv) {
-  try {
-    if (argc != 4) return 64;
-    if (std::string_view(argv[1]) == "--mac-service-worker") {
-      const char* script = std::getenv("HANDOFF_FIXTURE");
-      if (!script) return 64;
-      const int writer = uos::mac_handoff::lockWriter(argv[2]);
-      if (fcntl(writer, F_SETFD, 0) < 0) return 70;
-      execl("/usr/bin/python3", "python3", "-B", script, "worker", argv[2], argv[3], nullptr);
-      return 70;
-    }
-    const char* port = std::getenv("HANDOFF_PORT");
-    if (!port) return 64;
-    return uos::mac_handoff::supervise(argv[2], argv[3], INADDR_LOOPBACK, static_cast<std::uint16_t>(std::stoi(port)));
-  } catch (const std::exception& error) {
-    std::fprintf(stderr, "%s\n", error.what());
-    return 1;
-  }
-}
-'''
-
-
-async def fixture_worker(state, package):
-    if package.name == BROKEN:
-        return
-    with sqlite3.connect(state / ".data/fixture.sqlite") as db:
-        db.execute("INSERT INTO activations VALUES (?)", (package.name,))
-        db.commit()
-        await serve_fixture_worker(state, package, db)
-
-
-async def serve_fixture_worker(state, package, db):
-    channels = socket.socket(fileno=4)
-    channels.setblocking(False)
-    listener = socket.socket(fileno=3)
-    listener.setblocking(False)
-    loop = asyncio.get_running_loop()
-    idle = asyncio.Event()
-    idle.set()
-    active = set()
-
-    async def response(reader, writer):
-        try:
-            head = await reader.readuntil(b"\r\n\r\n")
-            path = head.split(b" ")[1].decode("ascii")
-            if path.startswith("/events/"):
-                stream_id = path.rsplit("/", 1)[1]
-                start = f"data: start {package.name}\n\n".encode()
-                end = f"data: complete {stream_id}\n\n".encode()
-                writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Type: text/event-stream\r\n"
-                             + f"Content-Length: {len(start) + len(end)}\r\n\r\n".encode() + start)
-                await writer.drain()
-                while not (state / "release-streams").exists():
-                    await asyncio.sleep(0.01)
-                db.execute("INSERT INTO streams VALUES (?, ?)", (stream_id, package.name))
-                db.commit()
-                writer.write(end)
-            else:
-                body = package.name.encode()
-                writer.write(b"HTTP/1.1 200 OK\r\nConnection: close\r\nContent-Length: 40\r\n\r\n" + body)
-            await writer.drain()
-        finally:
-            writer.close()
-            await writer.wait_closed()
-
-    def completed(task):
-        active.remove(task)
-        if not active:
-            idle.set()
-
-    def accepted(reader, writer):
-        idle.clear()
-        task = asyncio.create_task(response(reader, writer))
-        active.add(task)
-        task.add_done_callback(completed)
-
-    async def control():
-        await loop.sock_sendall(channels, b"R")
-        if await loop.sock_recv(channels, 1) != b"A":
-            return
-        server = await asyncio.start_server(accepted, sock=listener, backlog=511)
-        try:
-            while await loop.sock_recv(channels, 1) == b"Q":
-                # The fake honors the same Q/B/D protocol. This short timeout
-                # keeps the busy-control case quick and leaves production's
-                # deadline to the native HTTP host.
-                (state / "quiesce-requested").touch()
-                try:
-                    while active:
-                        await asyncio.wait_for(idle.wait(), timeout=2)
-                except asyncio.TimeoutError:
-                    await loop.sock_sendall(channels, b"B")
-                    continue
-                server.close()
-                await server.wait_closed()
-                await loop.sock_sendall(channels, b"D")
-                return
-        finally:
-            server.close()
-            await server.wait_closed()
-
-    await control()
+FIXTURE = Path(__file__).resolve().with_name("fixtures") / "mac_gateway_handoff.cpp"
 
 
 def request_control(service, pid, command):
@@ -166,11 +55,9 @@ class MacGatewayHandoffTest(unittest.TestCase):
                 directory.mkdir(parents=True)
             with sqlite3.connect(state / ".data/fixture.sqlite") as db:
                 db.executescript("CREATE TABLE activations(identity TEXT); CREATE TABLE streams(id TEXT UNIQUE, identity TEXT);")
-            fixture = root / "fixture.cpp"
-            fixture.write_text(FIXTURE)
             binary = root / "fixture"
             subprocess.run(["/usr/bin/clang++", "-std=c++20", "-Wall", "-Wextra", "-Wshadow", "-Wconversion", "-Werror",
-                            "-I", str(MACOS), str(fixture), str(MACOS / "mac-handoff.cpp"), "-o", str(binary)],
+                            "-I", str(MACOS), str(FIXTURE), str(MACOS / "mac-handoff.cpp"), "-lsqlite3", "-o", str(binary)],
                            check=True, timeout=120)
             for identity in (OLD, NEW, BROKEN):
                 release = service / "releases" / identity / "bin"
@@ -181,8 +68,7 @@ class MacGatewayHandoffTest(unittest.TestCase):
                 available.bind(("127.0.0.1", 0))
                 port = available.getsockname()[1]
             env = {"PATH": "/usr/bin:/bin", "HOME": str(root / "home"), "TMPDIR": str(root / "tmp"),
-                   "HANDOFF_FIXTURE": str(Path(__file__).resolve()), "HANDOFF_PORT": str(port),
-                   "PYTHONPATH": str(MACOS.parents[3])}
+                   "HANDOFF_PORT": str(port)}
             with (root / "service.log").open("w+") as log:
                 service_process = subprocess.Popen([str(deploy_fixture.SANDBOX_EXEC), "-p", deploy_fixture.SANDBOX_PROFILE, str(binary),
                                                     "--mac-service", str(state), str(service / "releases" / OLD)],
@@ -286,7 +172,4 @@ class MacGatewayHandoffTest(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    if len(sys.argv) == 4 and sys.argv[1] == "worker":
-        asyncio.run(fixture_worker(Path(sys.argv[2]), Path(sys.argv[3])))
-    else:
-        unittest.main()
+    unittest.main()
