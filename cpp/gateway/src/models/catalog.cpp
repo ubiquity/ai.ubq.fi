@@ -412,6 +412,14 @@ rt::Task<rt::Response> handlePublicModelCatalog() {
   auto kp = kv::getKv(); auto database = co_await kp.wait();
   std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
   auto selected = sel::filterCatalogEntriesByProviderSelection(catalog.models, selection);
+  // The configured route entry is visible only when a subscription provider that
+  // can serve the orchestrator is enabled, matching the exact-version, list and
+  // capabilities projections. Admin snapshots keep the configured entry.
+  if (!synthetic::orchestrator::catalogEnabled(selection)) {
+    std::erase_if(selected, [](const PublicModelCatalogEntry& entry) {
+      return std::string_view(entry.id) == synthetic::orchestrator::MODEL_ID;
+    });
+  }
   appendFamilyLatestCatalogEntries(selected, selection, wl, visibleCodexIds);
   auto data = codex_models_whitelist::filterWhitelistedModelMap(selected, wl);
   std::stable_sort(data.begin(), data.end(), [](const auto& a, const auto& b) { return rt::localeCompare(a.id, b.id) < 0; });
