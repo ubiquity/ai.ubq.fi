@@ -10,6 +10,7 @@ CUSTOM_MODULE_KEYS = {
     "cpp/gateway/src/admin/gemini_quota.cpp",
     "cpp/gateway/src/admin/metered_access.cpp",
     "cpp/gateway/src/admin/subscriptions.cpp",
+    "cpp/gateway/src/cache/prompt_cache_warning.cpp",
     "cpp/gateway/src/codex/auth_import.cpp",
     "cpp/gateway/src/models/family_latest.cpp",
     "cpp/gateway/src/provider/gemini.cpp",
