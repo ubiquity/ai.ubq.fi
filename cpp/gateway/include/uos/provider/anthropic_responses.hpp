@@ -9,6 +9,7 @@
 #include "uos/rt/prelude.hpp"
 
 #include <optional>
+#include <functional>
 #include <string>
 
 namespace uos::provider::anthropic_responses {
@@ -20,6 +21,7 @@ namespace uos::provider::anthropic_responses {
     std::optional<std::string> reasoningReplayScope = std::nullopt;
     std::optional<std::string> provider = std::nullopt;
     std::optional<rt::OrderedMap<std::string, anthropic_response_wire::ClaudeToolName>> toolNames = std::nullopt;
+    std::function<void()> onCompleted{};
   };
 
   /**
@@ -34,4 +36,7 @@ namespace uos::provider::anthropic_responses {
 
   /** Preserve upstream HTTP status and provenance; normalize JSON and progressive SSE. */
   [[nodiscard]] rt::Task<rt::Response> normalizeAnthropicResponsesResponse(rt::Response response, AnthropicResponsesOptions options);
+
+  /** Withhold native output through its terminal. A null result means the attempt used a tool. */
+  [[nodiscard]] rt::Task<std::optional<rt::Response>> bufferToolFreeMessages(rt::Response response, std::optional<rt::AbortSignal> signal);
 }

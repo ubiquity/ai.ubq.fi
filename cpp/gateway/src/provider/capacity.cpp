@@ -1145,7 +1145,8 @@ namespace uos::provider::capacity {
       rt::Promise<json::value> building(withClaude(withAnalyticsHistory(emptyUnavailableView(rt::dateNow()), context->remoteHistory), context));
       body = co_await building.wait();
     }
-    if (auto warnings = cache::prompt_cache_warning::snapshot()) body->as_object()["prompt_cache_warnings"] = std::move(*warnings);
+    auto readingWarnings = cache::prompt_cache_warning::snapshot();
+    if (auto warnings = co_await std::move(readingWarnings)) body->as_object()["prompt_cache_warnings"] = std::move(*warnings);
     co_return http::json(200, *body, noStore());
   }
 }

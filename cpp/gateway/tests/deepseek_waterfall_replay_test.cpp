@@ -4,12 +4,15 @@
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
 #include "uos/deepseek/waterfall_handler.hpp"
+#include "uos/models/openrouter_models.hpp"
 #include "uos/provider/lithos.hpp"
 #include "uos/provider/lithos_handlers.hpp"
 #include "uos/provider/lithos_rate_limits.hpp"
 #include "uos/provider/metered_access.hpp"
+#include "uos/provider/openrouter.hpp"
 #include "uos/responses_replay.hpp"
 #include "uos/responses_stream.hpp"
+#include "uos/rt/clock.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/json.hpp"
@@ -47,11 +50,11 @@ namespace {
 
   struct ProviderEnvironment {
     rt::env::ScopedOverride environment;
-    explicit ProviderEnvironment(bool useDeepseek, bool useLithos)
+    explicit ProviderEnvironment(bool useDeepseek, bool useLithos, bool useOpenRouter = false)
         : environment({
             {"DEEPSEEK_API_KEY", useDeepseek ? std::optional<std::string>("deepseek-waterfall-replay-key") : std::nullopt},
             {"LITHOSAI_API_KEY", useLithos ? std::optional<std::string>("lithos-waterfall-replay-key") : std::nullopt},
-            {"OPENROUTER_API_KEY", std::nullopt},
+            {"OPENROUTER_API_KEY", useOpenRouter ? std::optional<std::string>("openrouter-waterfall-replay-key") : std::nullopt},
             {"SURPLUS_API_KEY", std::nullopt},
             {"METERED_API_KEY", std::nullopt},
             {"OPENLUX_API_KEY", std::nullopt},
@@ -173,9 +176,10 @@ namespace {
     };
   }
 
-  rt::Request waterfallRequest(const json::object& body) {
+  rt::Request waterfallRequest(const json::object& body, std::optional<rt::AbortSignal> signal = std::nullopt) {
     return rt::Request("https://ai.ubq.fi/v1/responses",
-                       {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+                       {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}},
+                        .body = rt::jsonStringify(body), .signal = signal});
   }
 
   wf::DeepSeekWaterfallOptions singleProviderOptions(std::string provider) {
@@ -489,4 +493,435 @@ ASYNC_TEST("deepseek waterfall: 1000 precommit reasoning deltas fail over before
   EXPECT_EQ(events.back().type, std::string("response.completed"));
   co_await h::settleHarness();
   co_await rt::sleep(1.0);
+}
+
+namespace {
+  namespace access = uos::provider::metered_access;
+  namespace telemetry = uos::openai_telemetry;
+  namespace waterfall = uos::deepseek::waterfall;
+
+  rt::Response providerRefusal(int status, std::string code, std::string message = "fixture refusal") {
+    return rt::Response::json(json::object{{"error", json::object{{"code", std::move(code)}, {"message", std::move(message)}}}}, {.status = status});
+  }
+
+  rt::Response responsesFixture(std::string_view id, std::initializer_list<json::object> events) {
+    std::string body;
+    const auto append = [&](const json::object& event) {
+      body += "event: " + std::string(rt::getString(event, "type").value()) + "\ndata: " + rt::jsonStringify(event) + "\n\n";
+    };
+    append({{"type", "response.created"}, {"response", json::object{{"id", id}}}});
+    for (const auto& event : events) append(event);
+    return rt::Response(body, {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  }
+
+  json::object streamRefusal(std::string code, std::string message = "fixture refusal") {
+    return {{"type", "response.failed"}, {"response", json::object{{"status", "failed"},
+      {"error", json::object{{"code", std::move(code)}, {"message", std::move(message)}}}}}};
+  }
+
+  rt::Response servingResponse() {
+    return responsesFixture("resp_serving", {
+      {{"type", "response.output_text.delta"}, {"delta", "FALLBACK_ANSWER"}},
+      {{"type", "response.completed"}, {"response", json::object{{"id", "resp_serving"}, {"status", "completed"}}}},
+    });
+  }
+
+  wf::DeepSeekWaterfallOptions scriptedOptions(wf::DeepSeekWaterfallDispatch dispatch) {
+    wf::DeepSeekWaterfallOptions options;
+    options.selection = nullptr;
+    options.configured = [](const std::string&) { return true; };
+    options.dispatch = std::move(dispatch);
+    return options;
+  }
+
+  rt::Task<rt::Response> postWaterfall(wf::DeepSeekWaterfallOptions options, const telemetry::UsageContext* context = nullptr) {
+    const auto body = waterfallRequestBody();
+    co_return co_await wf::handleDeepSeekWaterfallResponses(waterfallRequest(body), body, body, context, options);
+  }
+
+  struct OpenRouterCatalogReset {
+    OpenRouterCatalogReset() { uos::models::openrouter_models::resetOpenRouterModelsCacheForTest(); }
+    ~OpenRouterCatalogReset() {
+      uos::models::openrouter_models::setOpenRouterModelsFetchForTest({});
+      uos::models::openrouter_models::resetOpenRouterModelsCacheForTest();
+    }
+  };
+}
+
+ASYNC_TEST("deepseek waterfall: official HTTP 401 and Lithos HTTP 402 reach the next eligible provider") {
+  h::Fixture fixture;
+  ProviderEnvironment environment(true, true, true);
+  LithosWindowReset windows;
+  OpenRouterCatalogReset catalog;
+  namespace models = uos::models::openrouter_models;
+  const auto aliases = uos::deepseek::flash_aliases::currentDeepSeekFlashAliases();
+  const auto catalogResponse = [](const std::string& model) {
+    return rt::Response::json(json::object{{"data", json::array{json::object{{"id", model}}}}});
+  };
+  models::setOpenRouterModelsFetchForTest(rt::Fetch([catalogResponse, model = aliases.models.openrouter](rt::RequestInfo, rt::RequestInit) {
+    return catalogResponse(model);
+  }));
+  access::setAllowMeteredForTest(false);
+  const auto restorePolicy = rt::scopeExit([] { access::setAllowMeteredForTest(std::nullopt); });
+  const access::Policy policy{
+    .key_id = "waterfall-authorized-fallback",
+    .allowlist = {{"deepseek", aliases.models.deepseek}, {"lithos", aliases.models.lithos},
+                  {"openrouter", aliases.models.openrouter}, {"surplus", aliases.models.surplus}},
+    .monthly_limit_microcredits = std::nullopt,
+    .updated_at_ms = rt::dateNow(),
+  };
+  co_await access::setPolicy(policy, h::kvStub);
+  std::vector<std::string> requests;
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) -> rt::Response {
+    const auto url = urlOf(input);
+    if (url == uos::provider::lithos::LITHOS_CHAT_COMPLETIONS_URL) {
+      requests.push_back("lithos");
+      return providerRefusal(402, "insufficient_quota", "PRIVATE_LITHOS_FAILURE");
+    }
+    if (url == uos::deepseek::index::DEEPSEEK_CHAT_COMPLETIONS_URL) {
+      requests.push_back("deepseek");
+      return providerRefusal(401, "invalid_api_key", "PRIVATE_DEEPSEEK_FAILURE");
+    }
+    if (url == uos::provider::openrouter::OPENROUTER_RESPONSES_URL) {
+      requests.push_back("openrouter");
+      const auto* body = init.body ? std::get_if<std::string>(&*init.body) : nullptr;
+      EXPECT(body != nullptr);
+      if (body) {
+        const auto request = rt::jsonParse(*body);
+        EXPECT_EQ(rt::getString(request, "model"), aliases.models.openrouter);
+      }
+      return servingResponse();
+    }
+    return rt::Response::json(json::object{{"data", json::array{}}});
+  }));
+
+  wf::DeepSeekWaterfallOptions options;
+  options.selection = nullptr;
+  options.configured = [](const std::string& provider) {
+    return provider == "surplus" || waterfall::deepSeekWaterfallProviderConfigured(provider);
+  };
+  std::size_t paidDispatches = 0;
+  options.paidTail = [&](rt::Request, const json::object&, const uos::types::ResponsesRequest&, const telemetry::UsageContext*,
+                         const uos::responses_handler::ResponsesTailOptions&) -> rt::Task<rt::Response> {
+    ++paidDispatches;
+    co_return servingResponse();
+  };
+  telemetry::UsageContext context;
+  context.keyId = policy.key_id;
+  context.responseTelemetry = telemetry::createResponseTelemetryState();
+  const auto response = co_await postWaterfall(options, &context);
+  const auto output = co_await response.text();
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(requests, (std::vector<std::string>{"deepseek", "lithos", "openrouter"}));
+  EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), "deepseek,lithos,openrouter");
+  EXPECT_EQ(response.headers().get("x-uos-upstream"), "openrouter");
+  EXPECT_EQ(context.responseTelemetry->fallbackReason, "deepseek_waterfall:deepseek:401");
+  EXPECT(context.responseTelemetry->completed);
+  EXPECT_EQ(context.responseTelemetry->streamTerminalType, "response.completed");
+  EXPECT(!context.responseTelemetry->failureKind);
+  EXPECT(!context.responseTelemetry->upstreamStatus);
+  EXPECT(output.find("FALLBACK_ANSWER") != std::string::npos);
+  EXPECT(output.find("PRIVATE_") == std::string::npos);
+  EXPECT(output.find("response.failed") == std::string::npos);
+  EXPECT_EQ(paidDispatches, std::size_t{0});
+
+  // The key still allows this exact alias and a paid hop, but stale route
+  // discovery is not evidence that permits crossing that boundary.
+  models::resetOpenRouterModelsCacheForTest();
+  models::setOpenRouterModelsFetchForTest(rt::Fetch([catalogResponse](rt::RequestInfo, rt::RequestInit) {
+    return catalogResponse("fixture/unrelated");
+  }));
+  requests.clear();
+  context.responseTelemetry = telemetry::createResponseTelemetryState();
+  const auto unavailable = co_await postWaterfall(options, &context);
+  const auto unavailableOutput = co_await unavailable.text();
+  EXPECT_EQ(unavailable.status(), 503);
+  EXPECT_EQ(unavailable.headers().get("x-uos-attempted-providers"), "deepseek,lithos,openrouter");
+  EXPECT_EQ(requests, (std::vector<std::string>{"deepseek", "lithos"}));
+  EXPECT_EQ(paidDispatches, std::size_t{0});
+  EXPECT(unavailableOutput.find("deepseek_waterfall_unavailable") != std::string::npos);
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: exhausted authorized routes never dispatch an unapproved configured provider") {
+  h::Fixture fixture;
+  ProviderEnvironment environment(true, true, true);
+  OpenRouterCatalogReset catalog;
+  access::setAllowMeteredForTest(false);
+  const auto restorePolicy = rt::scopeExit([] { access::setAllowMeteredForTest(std::nullopt); });
+  const auto aliases = uos::deepseek::flash_aliases::currentDeepSeekFlashAliases();
+  const access::Policy policy{.key_id = "waterfall-limited-key", .allowlist = {{"lithos", aliases.models.lithos},
+    {"deepseek", aliases.models.deepseek}, {"openrouter", "some-other-model"}}, .monthly_limit_microcredits = std::nullopt, .updated_at_ms = rt::dateNow()};
+  co_await access::setPolicy(policy, h::kvStub);
+  telemetry::UsageContext context;
+  context.keyId = policy.key_id;
+  const auto eligible = co_await wf::eligibleDeepSeekWaterfallHops(&context);
+  ASSERT_EQ(eligible.size(), std::size_t{2});
+  EXPECT_EQ(eligible[0].provider, "deepseek");
+  EXPECT_EQ(eligible[0].model, aliases.models.deepseek);
+  EXPECT_EQ(eligible[1].provider, "lithos");
+  EXPECT_EQ(eligible[1].model, aliases.models.lithos);
+
+  std::vector<std::string> requests;
+  auto options = scriptedOptions([&](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+    requests.push_back(input.provider);
+    if (input.provider == "lithos") co_return providerRefusal(402, "insufficient_quota");
+    if (input.provider == "deepseek") co_return providerRefusal(401, "invalid_api_key", "PRIVATE_DEEPSEEK_FAILURE");
+    co_return servingResponse();
+  });
+  const auto response = co_await postWaterfall(options, &context);
+  EXPECT_EQ(response.status(), 503);
+  EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), "deepseek,lithos");
+  EXPECT_EQ(requests, (std::vector<std::string>{"deepseek", "lithos"}));
+  const auto output = co_await response.text();
+  EXPECT(output.find("deepseek_waterfall_unavailable") != std::string::npos);
+  EXPECT(output.find("PRIVATE_") == std::string::npos);
+
+  context.keyId = "waterfall-denied-key";
+  const auto denied = co_await postWaterfall(options, &context);
+  const auto denial = co_await denied.text();
+  EXPECT_EQ(denied.status(), 403);
+  EXPECT(denial.find("metered_route_not_allowed") != std::string::npos);
+  EXPECT_EQ(requests.size(), std::size_t{2});
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: HTTP 200 SSE quota failures discard provisional events") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  auto options = scriptedOptions([](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+    if (input.provider == "lithos") co_return responsesFixture("resp_discarded", {
+      {{"type", "response.reasoning_summary_text.delta"}, {"delta", "PROVISIONAL_REASONING"}},
+      streamRefusal("insufficient_quota"),
+    });
+    if (input.provider == "deepseek") co_return responsesFixture("resp_discarded_2", {
+      {{"type", "error"}, {"error", json::object{{"code", 401}, {"message", "PRIVATE_DEEPSEEK_FAILURE"}}}},
+    });
+    co_return servingResponse();
+  });
+  const auto response = co_await postWaterfall(options);
+  const auto output = co_await response.text();
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), "deepseek,lithos,openrouter");
+  EXPECT(output.find("FALLBACK_ANSWER") != std::string::npos);
+  EXPECT(output.find("PROVISIONAL_REASONING") == std::string::npos);
+  EXPECT(output.find("PRIVATE_DEEPSEEK_FAILURE") == std::string::npos);
+  EXPECT(output.find("resp_discarded") == std::string::npos);
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: client errors with quota-like text stop before another request") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  auto options = scriptedOptions([](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+    if (input.provider != "deepseek") co_return servingResponse();
+    co_return responsesFixture("resp_rejected", {
+      {{"type", "response.reasoning_summary_text.delta"}, {"delta", "PROVISIONAL_REASONING"}},
+      streamRefusal("invalid_request_error", "Invalid input mentioned insufficient quota"),
+    });
+  });
+  const auto streamed = co_await postWaterfall(options);
+  EXPECT_EQ(streamed.headers().get("x-uos-attempted-providers"), "deepseek");
+  const auto output = co_await streamed.text();
+  EXPECT(output.find("invalid_request_error") != std::string::npos);
+  EXPECT(output.find("PROVISIONAL_REASONING") == std::string::npos);
+  EXPECT(output.find("FALLBACK_ANSWER") == std::string::npos);
+
+  options.dispatch = [](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+    if (input.provider != "deepseek") co_return servingResponse();
+    co_return providerRefusal(403, "forbidden", "Invalid input mentioned insufficient quota");
+  };
+  const auto forbidden = co_await postWaterfall(options);
+  EXPECT_EQ(forbidden.status(), 403);
+  EXPECT_EQ(forbidden.headers().get("x-uos-attempted-providers"), "deepseek");
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: paid transitions require authoritative availability evidence") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  struct Scenario { int directStatus; std::string paidCode; int paidStatus; std::string attempts; int status; };
+  const std::vector<Scenario> scenarios{
+    {502, "insufficient_credit", 402, "deepseek,lithos,openrouter", 503},
+    {402, "invalid_api_key", 401, "deepseek,lithos,openrouter,surplus", 503},
+    {402, "upstream_error", 429, "deepseek,lithos,openrouter,surplus", 503},
+    {402, "insufficient_credit", 402, "deepseek,lithos,openrouter,surplus,openlux", 200},
+  };
+  for (const auto& scenario : scenarios) {
+    const auto options = scriptedOptions([&](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+      if (input.provider == "surplus") co_return providerRefusal(scenario.paidStatus, scenario.paidCode);
+      if (input.provider == "openlux") co_return servingResponse();
+      if (input.provider == "lithos") co_return providerRefusal(scenario.directStatus, scenario.directStatus == 402 ? "insufficient_quota" : "upstream_error");
+      co_return providerRefusal(401, "invalid_api_key");
+    });
+    const auto response = co_await postWaterfall(options);
+    EXPECT_EQ(response.status(), scenario.status);
+    EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), scenario.attempts);
+    const auto output = co_await response.text();
+    EXPECT_EQ(output.find("FALLBACK_ANSWER") != std::string::npos, scenario.status == 200);
+  }
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: transient HTTP and SSE evidence cannot authorize paid continuation") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  enum class RefusalWire { http, stream, outerStreamStatus, streamTimeout, streamOverload };
+  struct Scenario {
+    std::string provider;
+    RefusalWire wire;
+    int status;
+    std::string code;
+  };
+  const std::vector<Scenario> scenarios{
+    {"deepseek", RefusalWire::http, 503, "provider_overloaded"},
+    {"deepseek", RefusalWire::http, 408, "invalid_api_key"},
+    {"deepseek", RefusalWire::stream, 504, "insufficient_quota"},
+    {"deepseek", RefusalWire::outerStreamStatus, 503, "invalid_api_key"},
+    {"deepseek", RefusalWire::streamTimeout, 0, "invalid_api_key"},
+    {"surplus", RefusalWire::http, 503, "capacity_unavailable"},
+    {"surplus", RefusalWire::http, 408, "insufficient_credit"},
+    {"surplus", RefusalWire::stream, 502, "insufficient_credit"},
+    {"surplus", RefusalWire::outerStreamStatus, 408, "insufficient_credit"},
+    {"surplus", RefusalWire::streamTimeout, 0, "insufficient_credit"},
+    {"surplus", RefusalWire::streamOverload, 0, "insufficient_credit"},
+  };
+  for (const auto& scenario : scenarios) {
+    const auto options = scriptedOptions([&](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+      if (input.provider == scenario.provider) {
+        if (scenario.wire == RefusalWire::http) co_return providerRefusal(scenario.status, scenario.code);
+        json::object error{{"code", scenario.code}};
+        json::object terminal{{"type", "error"}};
+        if (scenario.wire == RefusalWire::stream) error["status_code"] = scenario.status;
+        if (scenario.wire == RefusalWire::outerStreamStatus) {
+          error["status"] = 402;
+          terminal["status_code"] = std::to_string(scenario.status);
+        }
+        if (scenario.wire == RefusalWire::streamTimeout) error["type"] = "upstream_timeout";
+        if (scenario.wire == RefusalWire::streamOverload) error["type"] = "provider_overloaded";
+        terminal["error"] = std::move(error);
+        co_return responsesFixture("resp_transient", {terminal});
+      }
+      if (input.provider == "surplus" || input.provider == "openlux") co_return servingResponse();
+      co_return providerRefusal(402, "insufficient_quota");
+    });
+    const auto response = co_await postWaterfall(options);
+    EXPECT_EQ(response.status(), 503);
+    const std::string expected = scenario.provider == "surplus" ? "deepseek,lithos,openrouter,surplus" : "deepseek,lithos,openrouter";
+    EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), expected);
+    const auto output = co_await response.text();
+    EXPECT(output.find("deepseek_waterfall_unavailable") != std::string::npos);
+    EXPECT(output.find("FALLBACK_ANSWER") == std::string::npos);
+  }
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: both request and downstream lease aborts stop provider attempts") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  struct Scenario { bool lease; bool beforeDispatch; };
+  for (const auto& scenario : {Scenario{false, false}, Scenario{false, true}, Scenario{true, false}, Scenario{true, true}}) {
+    const rt::AbortController requestAbort;
+    const rt::AbortController leaseAbort;
+    telemetry::UsageContext context;
+    context.downstreamSignal = leaseAbort.signal();
+    context.responseTelemetry = telemetry::createResponseTelemetryState();
+    const auto abort = [&] {
+      if (scenario.lease) leaseAbort.abort(rt::timeoutErrorReason());
+      else requestAbort.abort();
+    };
+    std::vector<std::string> requests;
+    const auto options = scriptedOptions([&](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+      requests.push_back(input.provider);
+      ASSERT(input.usageContext && input.usageContext->downstreamSignal);
+      EXPECT(!input.usageContext->downstreamSignal->aborted());
+      abort();
+      EXPECT(input.usageContext->downstreamSignal->aborted());
+      co_return providerRefusal(503, "provider_overloaded");
+    });
+    const auto body = waterfallRequestBody();
+    if (scenario.beforeDispatch) abort();
+    const auto response = co_await wf::handleDeepSeekWaterfallResponses(
+      waterfallRequest(body, requestAbort.signal()), body, body, &context, options);
+    EXPECT_EQ(response.status(), scenario.lease ? 504 : 499);
+    EXPECT_EQ(context.responseTelemetry->streamTerminalType, scenario.lease ? "deadline" : "cancelled");
+    const auto expected = scenario.beforeDispatch ? std::vector<std::string>{} : std::vector<std::string>{"deepseek"};
+    EXPECT_EQ(requests, expected);
+    if (!scenario.beforeDispatch) EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), "deepseek");
+  }
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: an error after semantic output cannot dispatch another provider") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  auto options = scriptedOptions([](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+    if (input.provider != "deepseek") co_return servingResponse();
+    co_return responsesFixture("resp_committed", {
+      {{"type", "response.output_text.delta"}, {"delta", "COMMITTED_ANSWER"}},
+      streamRefusal("insufficient_quota"),
+    });
+  });
+  const auto response = co_await postWaterfall(options);
+  const auto output = co_await response.text();
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), "deepseek");
+  EXPECT(output.find("COMMITTED_ANSWER") != std::string::npos);
+  EXPECT(output.find("response.failed") != std::string::npos);
+  EXPECT(output.find("FALLBACK_ANSWER") == std::string::npos);
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: Lithos rate limits cannot reuse credentials on an unapproved sibling model") {
+  h::Fixture fixture;
+  ProviderEnvironment environment(false, true);
+  LithosWindowReset windows;
+  const auto aliases = uos::deepseek::flash_aliases::currentDeepSeekFlashAliases();
+  const auto& lithos = aliases.models.lithos;
+  // The waterfall's base tier has no siblings. Exercise the same production
+  // single-attempt mode independently on a tier with a real active ladder.
+  const std::string ultra = "deepseek-ai/DeepSeek-V4.1-Flash-ultra";
+  namespace limits = uos::provider::lithos_rate_limits;
+  const auto ladder = limits::lithosFailoverLadderFor(ultra);
+  ASSERT(!ladder.empty());
+  const auto now = rt::dateNow();
+  limits::lithosOpenFailoverWindow(ultra, now, 60'000, ladder.front());
+  ASSERT_EQ(limits::lithosFailoverTargetAt(ultra, now), ladder.front());
+  std::vector<std::string> lithosModels;
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) -> rt::Response {
+    const auto url = urlOf(input);
+    if (url == uos::provider::lithos::LITHOS_CHAT_COMPLETIONS_URL) {
+      const auto* body = init.body ? std::get_if<std::string>(&*init.body) : nullptr;
+      EXPECT(body != nullptr);
+      if (body) lithosModels.emplace_back(rt::getString(rt::jsonParse(*body), "model").value_or(""));
+      auto refusal = providerRefusal(429, "rate_limit_exceeded");
+      refusal.headers().set("Retry-After", "60");
+      return refusal;
+    }
+    return rt::Response::json(json::object{{"data", json::array{}}});
+  }));
+  auto body = waterfallRequestBody();
+  body["model"] = ultra;
+  const uos::provider::lithos_handlers::HandleLithosResponsesOptions lithosOptions{.singleAttempt = true};
+  const auto ultraRefusal = co_await uos::provider::lithos_handlers::handleLithosResponses(
+    waterfallRequest(body), body, ultra, nullptr, lithosOptions);
+  EXPECT_EQ(ultraRefusal.status(), 429);
+  EXPECT_EQ(lithosModels, std::vector<std::string>{ultra});
+  lithosModels.clear();
+
+  access::setAllowMeteredForTest(false);
+  const auto restorePolicy = rt::scopeExit([] { access::setAllowMeteredForTest(std::nullopt); });
+  const access::Policy policy{.key_id = "waterfall-lithos-exact-model", .allowlist = {{"lithos", lithos}}, .monthly_limit_microcredits = std::nullopt, .updated_at_ms = rt::dateNow()};
+  co_await access::setPolicy(policy, h::kvStub);
+  telemetry::UsageContext context;
+  context.keyId = policy.key_id;
+  wf::DeepSeekWaterfallOptions options;
+  options.selection = nullptr;
+  const auto response = co_await postWaterfall(options, &context);
+  EXPECT_EQ(response.status(), 503);
+  EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), "lithos");
+  EXPECT_EQ(lithosModels, std::vector<std::string>{lithos});
+  const auto output = co_await response.text();
+  EXPECT(output.find("deepseek_waterfall_unavailable") != std::string::npos);
+  co_await h::settleHarness();
 }

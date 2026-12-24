@@ -907,7 +907,8 @@ namespace uos::provider::surplus_claude_request {
     }
 
     std::optional<CachePolicy> applyNativeCachePolicy(const JsonRecord& body, std::vector<JsonRecord>& system, std::vector<NativeMessage>& messages,
-                                                      std::vector<JsonRecord>& tools, bool stableAnchors, std::string* failureReason) {
+                                                      std::vector<JsonRecord>& tools, bool stableAnchors, const std::optional<std::string>& implicitCacheTtl,
+                                                      std::string* failureReason) {
       if (!supportedCachePolicy(body)) return std::nullopt;
       const json::value* options = rt::get(body, "prompt_cache_options");
       const auto explicitControls = explicitCacheBlocks(system, messages, tools);
@@ -926,6 +927,7 @@ namespace uos::provider::surplus_claude_request {
         } else {
           control = JsonRecord{};
           (*control)["type"] = "ephemeral";
+          if (implicitCacheTtl) (*control)["ttl"] = text(*implicitCacheTtl);
         }
         if (!control) return std::nullopt;
         const auto nonemptyText = [](const JsonRecord& block) {
@@ -1154,7 +1156,8 @@ namespace uos::provider::surplus_claude_request {
     if (format.rejected) return fail("text_format:unsupported");
     const std::optional<JsonRecord> choice = parallelToolChoice(body, *projection);
     if (!choice) return fail("tool_choice:unsupported");
-    const std::optional<CachePolicy> policy = applyNativeCachePolicy(body, *system, *messages, projection->tools, projection->directClaude, failureReason);
+    const std::optional<CachePolicy> policy =
+      applyNativeCachePolicy(body, *system, *messages, projection->tools, projection->directClaude, options.implicitCacheTtl, failureReason);
     if (!policy) return fail("prompt_cache:unsupported");
     const double maxTokenCount = rt::toNumber(*maxTokens);
     return SurplusClaudeRequest{

@@ -109,7 +109,9 @@ namespace uos::provider::claude_code_accounts {
   // `reason = "admin_selection"`, `expected?: ClaudeCodeAccountBinding`
   rt::Task<bool> selectClaudeCodeAccount(std::shared_ptr<rt::Kv> kv, std::string accountId);
   rt::Task<bool> selectClaudeCodeAccount(std::shared_ptr<rt::Kv> kv, std::string accountId, std::string reason);
-  rt::Task<bool> selectClaudeCodeAccount(std::shared_ptr<rt::Kv> kv, std::string accountId, std::string reason, std::optional<ClaudeCodeAccountBinding> expected);
+  // Worker selection fences both the active generation and the target's OAuth credential.
+  rt::Task<bool> selectClaudeCodeAccount(std::shared_ptr<rt::Kv> kv, std::string accountId, std::string reason,
+    std::optional<ClaudeCodeAccountBinding> expected, std::optional<std::uint64_t> workerOAuthGeneration = std::nullopt);
 
   // `accountId?: string`: std::nullopt is undefined (an empty string is falsy but not nullish, as in
   // the TS).

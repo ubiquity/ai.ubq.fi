@@ -11,8 +11,9 @@ namespace uos::runtime::http_early_sse {
     rt::WeakMap<rt::Request, std::shared_ptr<Entry>> readiness;
   }
 
-  std::function<void()> registerEarlySseHeaders(rt::Request request, decltype(Entry::commit) commit) {
-    readiness.set(request, std::make_shared<Entry>(Entry{std::move(commit), false}));
+  std::function<void()> registerEarlySseHeaders(rt::Request request, decltype(Entry::commit) commit,
+                                                decltype(Entry::startKeepalives) startKeepalives) {
+    readiness.set(request, std::make_shared<Entry>(Entry{std::move(commit), false, std::move(startKeepalives)}));
     return [request] { readiness.delete_(request); };
   }
 
@@ -31,5 +32,10 @@ namespace uos::runtime::http_early_sse {
   bool earlySseHeadersCommitted(const rt::Request& request) {
     const std::shared_ptr<Entry>* entry = readiness.find(request);
     return entry != nullptr && (*entry)->committed;
+  }
+
+  void startEarlySseKeepalives(const rt::Request& request, double intervalMs) {
+    const auto entry = readiness.get(request);
+    if (entry && (*entry)->committed && (*entry)->startKeepalives) (*entry)->startKeepalives(intervalMs);
   }
 }

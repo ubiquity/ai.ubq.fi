@@ -607,6 +607,8 @@ namespace {
   }
 }
 
+#include "worker_handler_vectors.inc"
+
 ASYNC_TEST("orchestrator handler: 429 falls through and the second turn keeps the served model") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
@@ -840,11 +842,18 @@ ASYNC_TEST("orchestrator handler: every cooling candidate returns 503 before ups
   });
   const rt::GlobalFetchOverride fetch(upstream.fetch);
 
-  auto context = paid_context("orchestrator-cooling");
-  auto task = uos::responses_handler::handleResponses(request("orchestrator-cooling", "medium"), &context);
-  const auto response = co_await std::move(task);
-  EXPECT_EQ(response.status(), 503);
-  EXPECT(response.headers().get("retry-after").has_value());
+  for (const bool streaming : {true, false}) {
+    auto req = request("orchestrator-cooling", "medium", streaming);
+    req.headers().set("x-codex-turn-metadata", R"({"session_id":"s","thread_id":"t","turn_id":"u"})");
+    auto context = paid_context("orchestrator-cooling");
+    const auto response = co_await uos::responses_handler::handleResponses(req, &context);
+    EXPECT_EQ(response.status(), 503);
+    EXPECT(response.headers().get("retry-after").has_value());
+    const auto body = co_await response.json();
+    const auto* error = rt::getObject(body, "error");
+    ASSERT(error);
+    EXPECT_EQ(rt::getString(*error, "code"), "orchestrator_cooling_down");
+  }
   EXPECT(upstream.models.empty());
   EXPECT(upstream.paid.empty());
   co_await rt::sleep(1);
@@ -1278,7 +1287,7 @@ ASYNC_TEST("orchestrator handler: a late developer reminder preserves the Claude
       EXPECT_EQ(rt::getString(markers[0], "path"), "tools[0]");
       EXPECT_EQ(rt::getString(markers[1], "path"), "system[1]");
       EXPECT_EQ(rt::getString(markers[2], "path"), first ? "messages[0].content[0]" : "messages[3].content[0]");
-      for (const auto& marker : markers) EXPECT_EQ(rt::getString(marker, "ttl"), "5m");
+      for (const auto& marker : markers) EXPECT_EQ(rt::getString(marker, "ttl"), "1h");
     }
     EXPECT_EQ(count, 1u);
   }
@@ -3869,6 +3878,124 @@ ASYNC_TEST("orchestrator handler: native Codex receives one compaction terminal 
   EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(ASTRA), std::string(SOL)}));
   EXPECT((co_await orchestrator::loadCooldowns()).empty());
   EXPECT(!response.headers().get("x-uos-orchestrator-served"));
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("orchestrator handler: cooldown skips allow compaction after local or upstream context overflow") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  co_await rewriteCodexSnapshot(fixture, [](json::array& models) {
+    auto& astra = models.front().as_object();
+    astra["context_window"] = 500;
+    astra["max_context_window"] = 500;
+  });
+  const double until = rt::dateNow() + 60'000;
+  co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"},
+                       json::object{{"rows", json::array{json::object{{"model", SOL}, {"failure_class", "rate_limit"}, {"until_ms", until}}}}});
+
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    EXPECT_EQ(model, ASTRA);
+    return providerRequestError(400, "Provider context rejection", "context_length_exceeded");
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const std::string key = "context-with-cooldown";
+  orchestrator::recordConversationPin(key, ASTRA, rt::dateNow());
+  std::string longInput;
+  for (int i = 0; i < 600; ++i) longInput += " hello";
+
+  for (const bool local : {true, false}) {
+    for (const bool streaming : {true, false}) {
+      upstream.models.clear();
+      const json::object body{{"model", orchestrator::MODEL_ID}, {"input", local ? longInput : "hello"}, {"stream", streaming},
+                              {"prompt_cache_key", key}};
+      const rt::Request req("https://ai.ubq.fi/v1/responses", {.method = "POST", .headers = rt::Headers{
+        {"content-type", "application/json"}, {"x-codex-turn-metadata", R"({"session_id":"s","thread_id":"t","turn_id":"u"})"}},
+        .body = rt::jsonStringify(body)});
+      auto context = paid_context(key);
+      std::size_t terminals = 0;
+      context.onTerminalUsage = [&](std::optional<uos::openai_telemetry::UsageTokens> usage, bool completed) {
+        EXPECT(!usage);
+        EXPECT(!completed);
+        ++terminals;
+      };
+      const auto response = co_await uos::responses_handler::handleResponses(req, &context);
+      EXPECT(!response.headers().get("retry-after"));
+      EXPECT(!response.headers().get("x-uos-orchestrator-served"));
+      if (streaming) {
+        ASSERT_EQ(response.status(), 200);
+        ASSERT(response.body());
+        auto iterator = uos::responses_stream::readResponsesStream(*response.body());
+        const auto created = co_await iterator.next();
+        const auto failed = co_await iterator.next();
+        ASSERT(created.value && failed.value);
+        EXPECT_EQ(created.value->type, "response.created");
+        EXPECT_EQ(failed.value->type, "response.failed");
+        const auto* error = uos::responses_stream::responsesFailurePayload(*failed.value);
+        ASSERT(error);
+        EXPECT_EQ(rt::getString(*error, "code"), orchestrator::CONTEXT_LENGTH_EXCEEDED);
+        EXPECT((co_await iterator.next()).done);
+        EXPECT_EQ(terminals, std::size_t{1});
+      } else {
+        ASSERT_EQ(response.status(), 400);
+        const auto payload = co_await response.json();
+        const auto* error = rt::getObject(payload, "error");
+        ASSERT(error);
+        EXPECT_EQ(rt::getString(*error, "code"), orchestrator::CONTEXT_LENGTH_EXCEEDED);
+        EXPECT_EQ(rt::getString(*error, "message"),
+                  "The input exceeds the context window of every available orchestrator candidate.");
+      }
+      const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+      ASSERT(telemetry && telemetry->orchestratorDecision);
+      const auto& candidates = telemetry->orchestratorDecision->candidates;
+      ASSERT_EQ(candidates.size(), std::size_t{2});
+      EXPECT_EQ(candidates[0].reason, "context_window");
+      EXPECT_EQ(candidates[0].outcome, local ? "skipped" : "attempted");
+      EXPECT_EQ(candidates[1].reason, "cooldown");
+      EXPECT_EQ(candidates[1].outcome, "skipped");
+      EXPECT_EQ(upstream.models.size(), local ? std::size_t{0} : std::size_t{1});
+      EXPECT_EQ(orchestrator::conversationPin(key, rt::dateNow()), std::optional<std::string>(ASTRA));
+    }
+  }
+  const auto cooldowns = co_await orchestrator::loadCooldowns();
+  ASSERT_EQ(cooldowns.size(), std::size_t{1});
+  EXPECT_EQ(cooldowns.front().model, SOL);
+  EXPECT_EQ(cooldowns.front().failure_class, "rate_limit");
+  EXPECT_EQ(cooldowns.front().until_ms, until);
+  EXPECT(upstream.paid.empty());
+}
+
+ASYNC_TEST("orchestrator handler: a non-context rejection prevents compaction alongside overflow and cooldown") {
+  constexpr std::string_view LUNA = "gpt-6-luna";
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL), std::string(LUNA)});
+  const double now = rt::dateNow();
+  co_await seedOrchestratorRanking(fixture, {{"gpt-6-2-sol", 99}, {"gpt-6-3-astra", 98}, {"gpt-6-luna", 97}}, now);
+  co_await fixture.put(rt::KvKey{"uos_ai", "orchestrator_model_health", "v1"},
+                       json::object{{"rows", json::array{json::object{{"model", LUNA}, {"failure_class", "rate_limit"},
+                                                                     {"until_ms", now + 60'000}}}}});
+  FakeUpstream upstream([](const std::string& model, const json::object&) {
+    if (model == SOL) return providerRequestError(422, "Original refusal", "original_refusal");
+    return providerRequestError(400, "Provider context rejection", "context_length_exceeded");
+  });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  for (const bool streaming : {true, false}) {
+    upstream.models.clear();
+    auto req = request("mixed-orchestrator-rejection", "medium", streaming);
+    req.headers().set("x-codex-turn-metadata", R"({"session_id":"s","thread_id":"t","turn_id":"u"})");
+    auto context = paid_context("mixed-orchestrator-rejection");
+    const auto response = co_await uos::responses_handler::handleResponses(req, &context);
+    EXPECT_EQ(response.status(), 422);
+    const auto payload = co_await response.json();
+    const auto* error = rt::getObject(payload, "error");
+    ASSERT(error);
+    EXPECT_EQ(rt::getString(*error, "code"), "original_refusal");
+    EXPECT_EQ(upstream.models, (std::vector<std::string>{std::string(SOL), std::string(ASTRA)}));
+  }
+  const auto cooldowns = co_await orchestrator::loadCooldowns();
+  ASSERT_EQ(cooldowns.size(), std::size_t{1});
+  EXPECT_EQ(cooldowns.front().model, LUNA);
+  EXPECT(orchestrator::pinCountForTest() == std::size_t{0});
   EXPECT(upstream.paid.empty());
 }
 

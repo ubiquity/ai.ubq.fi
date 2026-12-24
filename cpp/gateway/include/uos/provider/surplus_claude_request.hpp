@@ -40,6 +40,7 @@ namespace uos::provider::surplus_claude_request {
     std::optional<bool> omitHostedWebSearch{};
     /** Direct Claude defaults to native system messages, unless the model rejected that role. */
     bool useNativeSystemMessages = true;
+    std::optional<std::string> implicitCacheTtl{};
     friend bool operator==(const SurplusClaudeRequestOptions&, const SurplusClaudeRequestOptions&) = default;
   };
 

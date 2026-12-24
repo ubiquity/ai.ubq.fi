@@ -13,7 +13,7 @@ sys.dont_write_bytecode = True
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import measure
 from codex_catalog import check_revalidations, read_catalog
-from programmed import upstream
+from programmed import catalog, upstream
 
 
 class TerminalTests(unittest.TestCase):
@@ -87,6 +87,18 @@ class CatalogTests(unittest.TestCase):
             check_revalidations(mock.catalog_calls[-1:], version, mock.catalog.etag)
             with self.assertRaisesRegex(RuntimeError, "Expected conditional upstream 304s"):
                 check_revalidations(mock.catalog_calls, version, mock.catalog.etag)
+
+    def test_scripted_client_accepts_both_seeded_gateway_aliases(self):
+        models = catalog()["models"]
+        models.extend([{"slug": "ubiquity/orchestrator"}, {"slug": "ubiquity/worker"}])
+        body = measure.encode({"models": models})
+        connection = Mock()
+        connection.getresponse.return_value = Mock(status=200, read=Mock(return_value=body),
+            getheader=lambda name: {"x-uos-cache": "revalidated", "etag": '"served"'}[name])
+        with patch.object(measure, "connection", return_value=connection), \
+                patch("sessions.connection", return_value=connection):
+            seeded = measure.fetch_catalog(0, measure.VERSION, "revalidated")
+            self.assertEqual(measure.Scripted(0, measure.VERSION, "").catalog(seeded), body)
 
     def test_readback_requires_exact_identity_and_cache_state(self):
         def response(state, body=b"catalog", etag='"served"'):

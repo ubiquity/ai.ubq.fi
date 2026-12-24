@@ -142,6 +142,37 @@ ASYNC_TEST("early SSE refuses unread bodies and framing conflicts, commits once 
   EXPECT_EQ(tryCommitEarlySseHeaders(**observed, EarlySseHeaders{headers()}), false);
 }
 
+ASYNC_TEST("early SSE sends only keepalive comments while Claude compaction selects the response body") {
+  const ScopedLoopbackFetch loopback;
+  const auto release = rt::withResolvers<void>();
+  const auto server = serveHttp(loopbackOptions(), [ready = release.promise](rt::Request request, ServeHandlerInfo) -> rt::Task<rt::Response> {
+    auto reading = textOf(request);
+    co_await std::move(reading);
+    ASSERT(tryCommitEarlySseHeaders(request, EarlySseHeaders{headers()}));
+    uos::runtime::http_early_sse::startEarlySseKeepalives(request, 10);
+    co_await ready.wait();
+    co_return rt::Response("data: selected\n\n", {.headers = headers()});
+  });
+  const auto address = co_await server.ready.wait();
+  auto request = postBody();
+  request.signal = rt::AbortSignal::timeout(400);
+  auto fetching = rt::fetch("http://127.0.0.1:" + rt::numberToString(address.port), std::move(request));
+  const auto response = co_await std::move(fetching);
+  const auto reader = response.body()->getReader();
+  EXPECT_EQ(decode(co_await reader.read()), ": keepalive\n\n");
+  release.resolve();
+  std::string remaining;
+  for (;;) {
+    const auto chunk = co_await reader.read();
+    if (chunk.done) break;
+    const auto text = decode(chunk);
+    if (text != ": keepalive\n\n") remaining += text;
+  }
+  EXPECT_EQ(remaining, "data: selected\n\n");
+  auto stopping = shutdown(server);
+  co_await std::move(stopping);
+}
+
 ASYNC_TEST("pending selection sends no bytes and forwards the exact fragmented selected API event") {
   const ScopedLoopbackFetch loopback;
   auto select = rt::withResolvers<void>();

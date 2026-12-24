@@ -82,10 +82,15 @@ def fetch_catalog(port, version, expected_cache, *, lithos=False):
         conn.request("GET", "/v1/models?client_version=" + version, headers=Scripted(port, version, "").headers())
         data, identity = read_catalog(conn.getresponse(), expected_cache)
     rows = json.loads(data)["models"]
-    require((len(rows) == 16 if not lithos else len(rows) > 16) and rows[0]["slug"] == MODEL,
-            "Expected the exact-version models and any configured Lithos additions")
+    baseline_aliases = ["ubiquity/orchestrator", "ubiquity/worker"]
+    aliases = [row["slug"] for row in rows[15:]]
+    require(bool(rows) and rows[0]["slug"] == MODEL, "Exact-version catalog lost the fixture model")
     if lithos:
-        require(any(row["slug"] == live_growth.FLASH for row in rows[15:]), "Catalog omitted the public Flash model")
+        require(len(aliases) > len(baseline_aliases) and all(aliases.count(alias) == 1 for alias in baseline_aliases),
+                "Expected the gateway aliases and configured Lithos additions")
+        require(live_growth.FLASH in aliases, "Catalog omitted the public Flash model")
+    else:
+        require(aliases == baseline_aliases, "Expected the exact-version gateway aliases in order")
     original = rows[:15]
     return {"models": len(rows), **identity,
             "model_messages_bytes": sum(len(encode(row["model_messages"])) for row in original),

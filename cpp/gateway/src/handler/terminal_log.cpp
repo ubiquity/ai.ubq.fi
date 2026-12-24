@@ -15,6 +15,7 @@
 #include "uos/runtime/http_tasks.hpp"
 #include "uos/sentinel/incident_outbox.hpp"
 #include "uos/sentinel/replay_store.hpp"
+#include "uos/synthetic/worker_policy.hpp"
 #include "uos/upstream_auth.hpp"
 
 #include <boost/json/monotonic_resource.hpp>
@@ -82,6 +83,44 @@ namespace uos::handler::terminal_log {
       std::function<rt::Task<BodyObservation>()> resolveClientBodyObservation;
     };
 
+    json::object observeWorkerDelivery(const ResponseTelemetry& telemetry, bool delivered, bool interrupted) {
+      namespace worker = synthetic::worker;
+      auto decision = *telemetry.workerDecision;
+      decision["delivery_observed"] = delivered;
+      decision["billed_charge"] = nullptr;
+      const auto* served = rt::getObject(decision, "served");
+      if (!served || interrupted || rt::getBool(*served, "route_verified") != true) return decision;
+      const auto provider = rt::getString(*served, "provider");
+      const auto model = rt::getString(*served, "model");
+      const auto effort = rt::getString(*served, "effort");
+      const auto funding = rt::getString(*served, "funding");
+      const auto requestClass = rt::getString(decision, "request_class");
+      if (!provider || !model || !effort || !funding || !requestClass) return decision;
+      const auto fundingKind = *funding == "metered" ? worker::Funding::metered : worker::Funding::subscription;
+      std::optional<worker::Charge> charge;
+      if (fundingKind == worker::Funding::metered && *provider == "surplus" && telemetry.workerSurplusMicrocredits &&
+          worker::usableMeasurement(*telemetry.workerSurplusMicrocredits)) {
+        charge = worker::Charge{worker::ChargeUnit::surplus_microcredits, *telemetry.workerSurplusMicrocredits};
+        decision["billed_charge"] = worker::chargeJson(charge);
+      }
+      std::optional<double> fresh;
+      const bool validUsage = telemetry.usageTelemetryStatus != "invalid";
+      if (validUsage && telemetry.inputTokens && telemetry.cachedInputTokens) {
+        const double value = *telemetry.inputTokens - *telemetry.cachedInputTokens;
+        if (worker::usableMeasurement(value)) fresh = value;
+      }
+      decision["fresh_input_tokens"] = fresh ? json::value(*fresh) : json::value(nullptr);
+      const worker::Route route{std::string(*provider), std::string(*model), std::string(*effort), fundingKind, std::string(*requestClass)};
+      const double elapsed = telemetry.workerAttemptStartedAtMs ? rt::performanceNow() - *telemetry.workerAttemptStartedAtMs
+                                                                  : rt::Number::POSITIVE_INFINITY;
+      const worker::Observation sample{rt::dateNow(), delivered, elapsed,
+        validUsage ? telemetry.totalTokens : std::nullopt, charge, fresh,
+        validUsage ? telemetry.cachedInputTokens : std::nullopt, validUsage ? telemetry.cacheWriteInputTokens : std::nullopt,
+        validUsage ? telemetry.outputTokens : std::nullopt};
+      worker::recentObservations().append(route, sample, telemetry.workerObservationGroup);
+      return decision;
+    }
+
     rt::Task<void> logTerminalRequest(LogInput data) {
       auto& input = data.input;
       const auto& telemetryResponse = input.telemetryResponse ? *input.telemetryResponse : data.response;
@@ -107,6 +146,9 @@ namespace uos::handler::terminal_log {
       const std::optional<std::string> deliveryFailure = deliveryInterrupted
         ? std::optional<std::string>("downstream_delivery_interrupted")
         : std::nullopt;
+      const auto worker = telemetry && telemetry->workerDecision ? std::optional(observeWorkerDelivery(*telemetry,
+        telemetry->completed && data.response.ok() && data.deliveryOutcome == "delivered" && !data.streamReadFailure,
+        deliveryInterrupted || terminalType == "cancelled")) : std::nullopt;
       auto recordText = [&] {
         // The keys and ordinary string values fit in the scratch buffer. Larger fields can allocate upstream.
         alignas(std::max_align_t) unsigned char buffer[4096];
@@ -210,6 +252,7 @@ namespace uos::handler::terminal_log {
           orchestrator.emplace("served_model", decision.servedModel ? json::value(*decision.servedModel) : json::value(nullptr));
           terminal.emplace("orchestrator", std::move(orchestrator));
         }
+        if (worker) terminal.emplace("worker", *worker);
         putTelemetry("removed_provider_trigger_class", &ResponseTelemetry::removedProviderTriggerClass);
         putTelemetry("removed_provider_circuit_transition", &ResponseTelemetry::removedProviderCircuitTransition);
         putTelemetry("removed_provider_selected_model", &ResponseTelemetry::removedProviderSelectedModel);
@@ -225,14 +268,21 @@ namespace uos::handler::terminal_log {
       }();
       rt::console::info("[ai.ubq.fi] request_terminal", std::move(recordText));
       const bool completed = !data.streamReadFailure && telemetry && telemetry->completed;
+      auto cacheWarningWrite = rt::Promise<void>::resolve();
       if (completed && data.response.ok() && data.deliveryOutcome == "delivered" && input.request) {
-        const auto model = telemetry->orchestratorDecision && telemetry->orchestratorDecision->servedModel
-          ? *telemetry->orchestratorDecision->servedModel : telemetry->model.value_or("unknown");
-        cache::prompt_cache_warning::recordCompleted(*input.request, {
-          provider, model, telemetry->usageTelemetryStatus, telemetry->inputTokens, telemetry->cachedInputTokens, telemetry->cacheWriteInputTokens,
-        });
+        const auto& model = telemetry->orchestratorDecision && telemetry->orchestratorDecision->servedModel
+          ? telemetry->orchestratorDecision->servedModel : telemetry->model;
+        if (model) {
+          cacheWarningWrite = cache::prompt_cache_warning::recordCompleted(*input.request, {
+            provider, *model, telemetry->usageTelemetryStatus, telemetry->inputTokens, telemetry->cachedInputTokens, telemetry->cacheWriteInputTokens,
+            accountCohortId ? std::string_view(*accountCohortId) : std::string_view{},
+          });
+        }
       }
-      if (input.authenticatedRequest == false) co_return;
+      if (input.authenticatedRequest == false) {
+        co_await cacheWarningWrite.wait();
+        co_return;
+      }
       cache::telemetry_gate::PromptCacheTelemetryEvent telemetryEvent{
         .provider = provider, .model = telemetry ? telemetry->model : std::nullopt, .route = input.route, .status = static_cast<double>(data.response.status()),
         .completed = completed, .usageTelemetryStatus = telemetry ? telemetry->usageTelemetryStatus : "missing",
@@ -240,7 +290,7 @@ namespace uos::handler::terminal_log {
       };
       auto telemetryWrite = input.recordTelemetry ? invokeWriter(std::move(input.recordTelemetry), telemetryEvent)
                                                  : rt::Promise(cache::telemetry_gate::recordPromptCacheTelemetry(telemetryEvent));
-      // Only aggregate analytics is queued; durable gates and required evidence stay awaited.
+      // Aggregate analytics is optional. The delivered terminal drains durable warning and accounting writes.
       cache::prompt_analytics_core::PromptCacheAnalyticsEvent analyticsEvent{
         .provider = provider, .model = rt::orNull(telemetry ? telemetry->model : std::nullopt), .route = input.route,
         .status = static_cast<double>(data.response.status()), .completed = completed,
@@ -260,7 +310,7 @@ namespace uos::handler::terminal_log {
       const auto usageRollupWrite = (input.recordUsageRollup ? invokeWriter(std::move(input.recordUsageRollup), rollupInput)
         : rt::Promise(paid_fallback::rollups::recordTerminalUsageRollup(rollupInput))).catch_([](rt::Reason) { return false; });
       if (skipsAdminError(input, data.response.status(), provider)) {
-        const auto writes = settleWrites(telemetryWrite, cacheAnalyticsWrite, usageRollupWrite);
+        const auto writes = settleWrites(cacheWarningWrite, telemetryWrite, cacheAnalyticsWrite, usageRollupWrite);
         co_await writes.wait();
         co_return;
       }
@@ -292,7 +342,7 @@ namespace uos::handler::terminal_log {
         .authenticated = input.authenticatedRequest == true,
       };
       const auto adminErrorWrite = input.recordAdminError ? invokeWriter(std::move(input.recordAdminError), errorInput) : rt::Promise(admin::error_log::recordAdminError(errorInput));
-      const auto writes = settleWrites(telemetryWrite, cacheAnalyticsWrite, degradationWrite, adminErrorWrite, usageRollupWrite);
+      const auto writes = settleWrites(cacheWarningWrite, telemetryWrite, cacheAnalyticsWrite, degradationWrite, adminErrorWrite, usageRollupWrite);
       co_await writes.wait();
     }
 

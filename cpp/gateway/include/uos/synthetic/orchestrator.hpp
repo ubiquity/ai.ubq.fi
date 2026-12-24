@@ -13,6 +13,7 @@
 #include "uos/rt/kv_js.hpp"
 #include "uos/rt/number.hpp"
 #include "uos/rt/prelude.hpp"
+#include "uos/synthetic/worker_policy.hpp"
 #include "uos/rt/string.hpp"
 
 #include <algorithm>
@@ -591,9 +592,13 @@ namespace uos::synthetic::orchestrator {
     /** Where the effective scores came from: "artificial_analysis", "kv" or "builtin". */
     std::string source = "builtin";
     std::optional<CatalogContract> contract;
+    worker::Benchmarks workerBenchmarks{};
+    double workerBenchmarksGeneratedAtMs = 0;
+    double workerBenchmarksVersion = 0;
+    std::string workerBenchmarkSource = "unavailable";
   };
 
-  rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds = {});
+  rt::Task<Ranking> loadRanking(const std::vector<std::string>& knownStableIds = {}, bool wantsWorkerBenchmarks = false);
   /** Test seam: forget the process-local ranking memo so the next request re-reads KV. */
   void resetRankingForTest();
   rt::Task<std::vector<ModelCooldown>> loadCooldowns(const std::vector<const CandidateDefinition*>* candidates = nullptr);

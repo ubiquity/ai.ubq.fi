@@ -65,6 +65,8 @@ namespace uos::openai_telemetry {
     std::optional<KernelRepo> kernelRepo;
     std::optional<KernelOrg> kernelOrg;
     std::optional<bool> paidFallbackEnabled{};
+    /** A worker subscription attempt authorizes only an OAuth-backed Claude account. */
+    bool claudeOAuthOnly = false;
     rt::Nullable<std::string> idempotencyPrincipal{};
     std::optional<std::string> requestId{};
     /** Internal paid-attempt ledger identity; client correlation and request quota retain requestId. */
@@ -72,6 +74,9 @@ namespace uos::openai_telemetry {
     std::optional<double> startedAtMs{};
     std::optional<double> startedAtMonotonicMs{};
     std::optional<rt::AbortSignal> downstreamSignal{};
+    /** The caller's session identity and transport hook for a held Claude compaction. */
+    std::optional<std::string> compactionSession{};
+    std::function<void()> onClaudeCompactionBuffering{};
     // nullptr is undefined.
     std::shared_ptr<ResponseTelemetryState> responseTelemetry{};
     /** Commits an admitted API-key reservation exactly once before transport. */
@@ -198,6 +203,10 @@ namespace uos::openai_telemetry {
     json::array upstreamFailureEvents{};
     bool upstreamAuthFollowerStale = false;
     std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
+    std::optional<json::object> workerDecision{};
+    std::optional<std::string> workerObservationGroup{};
+    std::optional<double> workerAttemptStartedAtMs{};
+    std::optional<double> workerSurplusMicrocredits{};
     std::optional<json::array> claudeCacheBreakpoints{};
     /** Content-free "<item_type>:<branch>" reason for a Claude translation failure. */
     std::optional<std::string> translationFailureReason;
@@ -261,6 +270,12 @@ namespace uos::openai_telemetry {
     json::array upstreamFailureEvents{};
     bool upstreamAuthFollowerStale = false;
     std::optional<OrchestratorDecisionTelemetry> orchestratorDecision;
+    std::optional<json::object> workerDecision{};
+    // Internal proof for the current worker subscription attempt, reset before each dispatch.
+    bool workerSubscriptionUnavailable = false;
+    std::optional<std::string> workerObservationGroup{};
+    std::optional<double> workerAttemptStartedAtMs{};
+    std::optional<double> workerSurplusMicrocredits{};
     std::optional<json::array> claudeCacheBreakpoints{};
     friend bool operator==(const ResponseTelemetryState&, const ResponseTelemetryState&) = default;
     /** Content-free "<item_type>:<branch>" reason for a Claude translation failure. */
