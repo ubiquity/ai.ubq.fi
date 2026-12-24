@@ -180,9 +180,22 @@ namespace uos::paid_fallback::claude_code_route {
       const http::OpenaiErrorOptions options{.type = error.status >= 500 ? "server_error" : "invalid_request_error"};
       return routedClaudeResponse(http::openaiError(error.status, error.message, error.code, options), true);
     }
+    bool workerRequiresOAuth(const SubscriptionOptions& options) {
+      return options.usageContext && options.usageContext->claudeOAuthOnly;
+    }
+
+    telemetry::RoutedResponsesUpstream workerOAuthUnavailable() {
+      return claudeLocalError(claude::ClaudeCodeError(
+        "The worker requires an OAuth-backed Claude subscription.", "claude_code_worker_subscription_unavailable", 503));
+    }
+
     rt::Task<std::optional<api_key_policy::ApiKeyProviderDispatch>> beforeAccountDispatch(std::shared_ptr<rt::Kv> store,
       accounts::ClaudeCodeAccountBinding account, json::object body, SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime,
       std::optional<provider::selection::ProviderSelection> selection) {
+      if (workerRequiresOAuth(options) && account.credential.kind != "oauth") {
+        throw claude::ClaudeCodeError("The worker requires an OAuth-backed Claude subscription.",
+                                     "claude_code_worker_subscription_unavailable", 503);
+      }
       std::optional<api_key_policy::ApiKeyProviderDispatch> dispatch;
       if (!lifetime->dispatched) {
         if (options.usageContext && options.usageContext->beforeProviderDispatch) {
@@ -296,6 +309,9 @@ namespace uos::paid_fallback::claude_code_route {
       rt::Promise<PoolView> loading(poolView(store, options.model, options.env));
       const auto view = co_await loading.wait();
       if (!view.fresh) co_return PoolChoice{};
+      if (workerRequiresOAuth(options) && std::any_of(view.states.begin(), view.states.end(), [&](const auto& state) {
+            return accountEligible(selection, state) && state.account.credential.kind != "oauth";
+          })) co_return PoolChoice{.unavailable = workerOAuthUnavailable()};
       const auto active = std::find_if(view.states.begin(), view.states.end(), [&](const auto& state) { return state.account.account_id == view.roster.active_account_id; });
       const bool activeEligible = active != view.states.end() && accountEligible(selection, *active);
       if (activeEligible && !hasProof(*active, options.model)) co_return PoolChoice{.state = *active};
@@ -318,6 +334,9 @@ namespace uos::paid_fallback::claude_code_route {
       rt::Promise<PoolView> reloading(poolView(store, options.model, options.env));
       const auto latest = co_await reloading.wait();
       if (!latest.fresh) co_return std::string("preserve");
+      if (workerRequiresOAuth(options) && std::any_of(latest.states.begin(), latest.states.end(), [&](const auto& candidate) {
+            return accountEligible(selection, candidate) && candidate.account.credential.kind != "oauth";
+          })) co_return std::string("preserve");
       const auto anyEligible = [&] {
         return std::any_of(latest.states.begin(), latest.states.end(), [&](const auto& candidate) { return accountEligible(selection, candidate); });
       };
