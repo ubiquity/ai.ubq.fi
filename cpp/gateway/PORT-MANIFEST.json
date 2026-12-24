@@ -6,7 +6,9 @@
       "impl": "cpp/gateway/src/cache/prompt_cache_warning.cpp",
       "loc": 0,
       "ported": true,
-      "tests": ["tests/codex_serial_routing_http_test.cpp"]
+      "tests": [
+        "tests/codex_serial_routing_http_test.cpp"
+      ]
     },
     "cpp/gateway/src/models/family_latest.cpp": {
       "deps": [],
