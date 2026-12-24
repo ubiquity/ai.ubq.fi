@@ -198,16 +198,16 @@ for line in Path(os.environ["TEST_PS_FILE"]).read_text(encoding="utf-8").splitli
         continue
     pid, ppid, uid, started, command = line.split("|", 4)
     rows.append((int(pid), int(ppid), int(uid), started, command))
-if sys.argv[1:] == ["-axo", "pid=,ppid="]:
+if sys.argv[1:] == ["-axo", "pid=,ppid=,command="]:
     marker = os.environ.get("TEST_CRASH_WORKER")
-    for pid, ppid, *_ in rows:
-        if marker:
+    for pid, ppid, _uid, _started, command in rows:
+        if marker and "--mac-service-worker" in command:
             crash = Path(marker)
             if crash.exists():
                 pid += 1
             else:
                 crash.touch()
-        print(pid, ppid)
+        print(pid, ppid, command)
     raise SystemExit(0)
 pid_file = os.environ.get("TEST_DEPLOY_PID_FILE")
 if rows and pid_file and Path(pid_file).is_file():
@@ -1221,7 +1221,9 @@ Path(a.output).write_bytes(b'fixture archive')
         listener.write_text(f"COMMAND PID USER\nuos-gateway {pid} owner\n", encoding="utf-8")
         gateway_launchctl = self.root / "gateway-launchctl"
         gateway_launchctl.write_text(f"pid = {pid}\n", encoding="utf-8")
-        self.ps_file.write_text(f"20000|{pid}|{os.getuid()}|fixture|gateway-worker\n", encoding="utf-8")
+        # The launcher's own helper is a child of the same PID and must not count as a worker.
+        self.ps_file.write_text(f"19999|{pid}|{os.getuid()}|fixture|grep -aq -- --mac-service uos-gateway\n"
+                                f"20000|{pid}|{os.getuid()}|fixture|uos-gateway --mac-service-worker-v2 state release\n", encoding="utf-8")
         options = {
             "TEST_HEALTH_FROM_SELECTOR": "1",
             "TEST_LSOF_LISTENER_FILE": listener,

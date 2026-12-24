@@ -1286,15 +1286,12 @@ verify_listener() {
 }
 
 restart_worker_pid() {
-  ps -axo pid=,ppid= | awk -v supervisor="$1" '$2 == supervisor {print $1}'
+  # The launcher shares this PID and runs short-lived helpers before it execs the gateway.
+  ps -axo pid=,ppid=,command= | awk -v supervisor="$1" '$2 == supervisor && / --mac-service-worker/ {print $1}'
 }
 
 watch_restart() {
-  local expected="$1" supervisor worker="" observed
-  supervisor=$(launchctl kickstart -kp "$JOB") || return 1
-  case "$supervisor" in
-    ''|*[!0-9]*) line "kickstart did not identify the candidate supervisor"; return 1 ;;
-  esac
+  local expected="$1" supervisor="$2" worker="" observed
   while kill -0 "$supervisor" 2>/dev/null; do
     observed=$(restart_worker_pid "$supervisor") || return 1
     if [ -n "$worker" ] && [ "$observed" != "$worker" ]; then
@@ -1322,16 +1319,20 @@ watch_restart() {
 }
 
 restart_healthy() (
-  # Bound kickstart, process checks and health verification under one deadline.
+  # Kickstart waits for the old process to finish its streams, so the deadline covers only the candidate.
+  supervisor=$(launchctl kickstart -kp "$JOB") || exit 1
+  case "$supervisor" in
+    ''|*[!0-9]*) line "kickstart did not identify the candidate supervisor"; exit 1 ;;
+  esac
   export JOB SERVICE HEALTH_URL handoff_pid
   export -f line launch_agent_pid health_has handoff_command verify_listener restart_worker_pid watch_restart
-  python3 - "$1" <<'PYRESTART'
+  python3 - "$1" "$supervisor" <<'PYRESTART'
 import os
 import signal
 import subprocess
 import sys
 
-with subprocess.Popen(["/bin/bash", "-o", "pipefail", "-c", 'watch_restart "$1"', "watch-restart", sys.argv[1]],
+with subprocess.Popen(["/bin/bash", "-o", "pipefail", "-c", 'watch_restart "$1" "$2"', "watch-restart", *sys.argv[1:]],
                       start_new_session=True) as monitor:
     try:
         sys.exit(monitor.wait(timeout=20))
