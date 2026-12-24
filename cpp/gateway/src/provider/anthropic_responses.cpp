@@ -870,7 +870,9 @@ namespace uos::provider::anthropic_responses {
       co_return rt::Response(rt::BodyInit(std::move(body.bytes)), responseInitFrom(response, std::move(headers)));
     }
 
-    auto frames = readMessagesFrames(response, AnthropicResponsesOptions{.signal = signal}, rt::AbortController().signal());
+    AnthropicResponsesOptions options;
+    options.signal = signal;
+    auto frames = readMessagesFrames(response, options, rt::AbortController().signal());
     std::string buffered;
     bool toolUsed = false;
     bool terminal = false;
