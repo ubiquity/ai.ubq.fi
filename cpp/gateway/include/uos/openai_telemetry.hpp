@@ -74,6 +74,9 @@ namespace uos::openai_telemetry {
     std::optional<double> startedAtMs{};
     std::optional<double> startedAtMonotonicMs{};
     std::optional<rt::AbortSignal> downstreamSignal{};
+    /** The caller's session identity and transport hook for a held Claude compaction. */
+    std::optional<std::string> compactionSession{};
+    std::function<void()> onClaudeCompactionBuffering{};
     // nullptr is undefined.
     std::shared_ptr<ResponseTelemetryState> responseTelemetry{};
     /** Commits an admitted API-key reservation exactly once before transport. */

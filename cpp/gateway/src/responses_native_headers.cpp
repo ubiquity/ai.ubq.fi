@@ -6,6 +6,7 @@
 #include "uos/openai.hpp"
 #include "uos/provider/cerebras.hpp"
 #include "uos/request_policy.hpp"
+#include "uos/responses_stream.hpp"
 #include "uos/utils.hpp"
 #include "uos/bounded_response_body.hpp"
 #include "uos/lib/jev_compaction/codex_items.hpp"
@@ -63,14 +64,31 @@ std::optional<NativeHttpFailure> originalNativeHttpFailure(std::optional<rt::Req
 std::optional<openai_telemetry::UsageContext> nativeHeaderUsageContext(rt::Request req, const json::object& raw, const openai_telemetry::UsageContext* context) {
   const auto model = rt::trim(rt::getString(raw, "model").value_or(""));
   if (!context) return std::nullopt;
-  if (rt::getBool(raw, "stream") != true || !deepseek::context_admission_failure::isCodexNativeRequest(req) ||
-      provider::cerebras::cerebrasUpstreamModelFor(model)) return *context;
+  auto result = *context;
+  if (const auto metadata = lib::jev_compaction::codex_items::parseTurnMetadata(req.headers().get("x-codex-turn-metadata"))) {
+    if (const auto session = rt::getString(*metadata, "session_id"); session && !session->empty() && session->size() <= 128)
+      result.compactionSession = std::string(*session);
+  }
+  if (!result.compactionSession) {
+    for (const auto name : {"session-id", "session_id", "x-session-id"}) {
+      const auto session = req.headers().get(name);
+      if (session && !session->empty() && session->size() <= 128) {
+        result.compactionSession = session;
+        break;
+      }
+    }
+  }
+  if (rt::getBool(raw, "stream") != true || provider::cerebras::cerebrasUpstreamModelFor(model)) return result;
   // Claude and the orchestrator also commit headers at first dispatch: Codex cannot deliver a mid-turn user message until headers arrive.
   // Candidate output stays gated, so fallback is unaffected; a final failure is encoded as response.failed.
   rt::Headers headers{{"content-type", "text/event-stream"}, {"cache-control", "no-store"}};
   if (context->requestId && !context->requestId->empty()) headers.set("x-uos-request-id", *context->requestId);
   const auto knownHeaders = http::withCors(rt::Response(nullptr, {.headers = headers}), req).headers();
-  auto result = *context;
+  result.onClaudeCompactionBuffering = [req, knownHeaders] {
+    if (runtime::http_early_sse::tryCommitEarlySseHeaders(req, {knownHeaders}))
+      runtime::http_early_sse::startEarlySseKeepalives(req, responses_stream::SSE_KEEPALIVE_INTERVAL_MS);
+  };
+  if (!deepseek::context_admission_failure::isCodexNativeRequest(req)) return result;
   const auto beforeDispatch = context->beforeProviderDispatch;
   result.beforeProviderDispatch = [req, knownHeaders, source = std::optional(*context), beforeDispatch](std::string provider) {
     return beforeNativeDispatch(req, knownHeaders, source, beforeDispatch, std::move(provider));

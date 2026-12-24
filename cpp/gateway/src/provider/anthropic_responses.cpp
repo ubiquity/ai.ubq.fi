@@ -8,6 +8,7 @@
 #include "uos/rt/clock.hpp"
 #include "uos/rt/crypto.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/limits.hpp"
 #include "uos/rt/number.hpp"
 #include "uos/rt/regex.hpp"
 #include "uos/rt/stream.hpp"
@@ -270,6 +271,7 @@ namespace uos::provider::anthropic_responses {
       }
 
       bool done() const { return terminal; }
+      bool completed() const { return finalResponse && rt::getString(*finalResponse, "status") == "completed"; }
 
     private:
       JsonRecord envelope(std::string_view status) const {
@@ -713,6 +715,8 @@ namespace uos::provider::anthropic_responses {
             co_await yield(std::move(keepalive));
           } else {
             const std::vector<JsonRecord> translated = translator.push(std::get<MessagesFrameEvent>(*step.value).value);
+            if (options.onCompleted && translator.completed() && !consumerAbort.aborted() && (!options.signal || !options.signal->aborted()))
+              options.onCompleted();
             for (const JsonRecord& event : translated) {
               rt::ByteChunk encoded = rt::encodeUtf8(anthropic_response_wire::encodeClaudeResponsesEvent(event));
               co_await yield(std::move(encoded));
@@ -748,6 +752,23 @@ namespace uos::provider::anthropic_responses {
 
     rt::ResponseInit responseInitFrom(const rt::Response& response, rt::Headers headers) {
       return rt::ResponseInit{.status = response.status(), .statusText = response.statusText(), .headers = std::move(headers)};
+    }
+
+    bool isMessagesSse(const rt::Response& response) {
+      const auto contentType = response.headers().get("content-type");
+      return contentType && rt::includes(rt::toLowerCase(*contentType), "text/event-stream");
+    }
+
+    bool isToolBlock(const json::value& block) {
+      const auto type = rt::getString(block, "type");
+      return type == "tool_use" || type == "server_tool_use";
+    }
+
+    bool messageUsesTool(const json::value& message) {
+      if (rt::getString(message, "stop_reason") == "tool_use") return true;
+      if (const auto* content = rt::getArray(message, "content"))
+        for (const auto& block : *content) if (isToolBlock(block)) return true;
+      return false;
     }
 
     /** Normalize only recognizable native error JSON; leave other HTTP bodies intact. */
@@ -832,6 +853,62 @@ namespace uos::provider::anthropic_responses {
     }
   }
 
+  rt::Task<std::optional<rt::Response>> bufferToolFreeMessages(rt::Response response, std::optional<rt::AbortSignal> signal) {
+    rt::Headers headers(response.headers());
+    headers.delete_("content-length");
+    headers.delete_("content-encoding");
+    if (!isMessagesSse(response)) {
+      bounded_response_body::ReadBoundedResponseBodyOptions options;
+      options.signal = signal;
+      options.maxBytes = MAX_RESPONSES_SSE_EVENT_BYTES;
+      options.timeoutMs = inference_deadline::BUFFERED_INFERENCE_DEADLINE_MS;
+      auto reading = bounded_response_body::readBoundedResponseBody(response, options);
+      auto body = co_await std::move(reading);
+      if (signal && signal->aborted()) rt::rethrow(abortError(*signal));
+      if (!body.complete) throw malformed("Claude compaction response was incomplete or exceeded its bound.");
+      if (messageUsesTool(rt::jsonParse(rt::decodeUtf8(body.bytes)))) co_return std::nullopt;
+      co_return rt::Response(rt::BodyInit(std::move(body.bytes)), responseInitFrom(response, std::move(headers)));
+    }
+
+    auto frames = readMessagesFrames(response, AnthropicResponsesOptions{.signal = signal}, rt::AbortController().signal());
+    std::string buffered;
+    bool toolUsed = false;
+    bool terminal = false;
+    rt::Reason failure;
+    try {
+      while (!terminal) {
+        auto step = co_await frames.next();
+        if (step.done) throw malformed("Claude compaction stream ended without a terminal event.");
+        const auto* frame = std::get_if<MessagesFrameEvent>(&*step.value);
+        if (!frame) continue;
+        const auto& event = frame->value;
+        const auto type = rt::getString(event, "type");
+        terminal = type == "message_stop" || type == "error";
+        if (!toolUsed) {
+          const auto* block = rt::get(event, "content_block");
+          const auto* message = rt::get(event, "message");
+          const auto* delta = rt::get(event, "delta");
+          toolUsed = (block && isToolBlock(*block)) || (message && messageUsesTool(*message)) ||
+                     (delta && rt::getString(*delta, "stop_reason") == "tool_use");
+          if (toolUsed) {
+            buffered.clear();
+          } else {
+            const auto encoded = rt::jsonStringify(event);
+            constexpr std::size_t framingBytes = 8; // "data: " and two newlines.
+            if (encoded.size() + framingBytes > rt::limits::kHttpBodyBytes - buffered.size())
+              throw malformed("Claude compaction stream exceeded its buffer bound.");
+            buffered += "data: " + encoded + "\n\n";
+          }
+        }
+      }
+    } catch (...) { failure = std::current_exception(); }
+    co_await frames.return_();
+    if (failure) std::rethrow_exception(failure);
+    if (signal && signal->aborted()) rt::rethrow(abortError(*signal));
+    if (toolUsed) co_return std::nullopt;
+    co_return rt::Response(rt::BodyInit(std::move(buffered)), responseInitFrom(response, std::move(headers)));
+  }
+
   rt::Task<rt::Response> normalizeAnthropicResponsesResponse(rt::Response response, AnthropicResponsesOptions options) {
     if (!response.ok()) {
       auto normalizing = normalizeMessagesHttpError(response, options);
@@ -841,8 +918,7 @@ namespace uos::provider::anthropic_responses {
     rt::Headers headers(response.headers());
     headers.delete_("content-length");
     headers.delete_("content-encoding");
-    const std::optional<std::string> contentType = headers.get("content-type");
-    if (contentType && rt::includes(rt::toLowerCase(*contentType), "text/event-stream")) {
+    if (isMessagesSse(response)) {
       const rt::AbortController cancellation;
       auto state = std::make_shared<TranslatedStreamState>(TranslatedStreamState{.iterator = translatedMessagesStream(response, options, cancellation.signal()),
                                                                                  .cancellation = cancellation,
@@ -870,6 +946,7 @@ namespace uos::provider::anthropic_responses {
     }
     MessagesTranslator translator(options);
     const JsonRecord translated = translator.buffered(message);
+    if (options.onCompleted && translator.completed()) options.onCompleted();
     headers.set("content-type", "application/json");
     const rt::Response normalized(rt::BodyInit(rt::jsonStringify(json::value(translated))), responseInitFrom(response, std::move(headers)));
     co_return normalized;

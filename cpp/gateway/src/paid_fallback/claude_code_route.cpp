@@ -236,11 +236,16 @@ namespace uos::paid_fallback::claude_code_route {
       }
       co_return dispatch;
     }
-    struct DispatchResult { std::optional<claude::ClaudeCodeResponsesResult> result{}; std::optional<telemetry::RoutedResponsesUpstream> routed{}; };
+    struct DispatchResult {
+      std::optional<claude::ClaudeCodeResponsesResult> result{};
+      std::optional<telemetry::RoutedResponsesUpstream> routed{};
+      bool compactionGuarded = false;
+    };
     rt::Task<DispatchResult> dispatchAccount(std::shared_ptr<rt::Kv> store, accounts::ClaudeCodeAccountBinding account,
       json::object body, SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime,
       std::optional<provider::selection::ProviderSelection> selection) {
       rt::Reason failure;
+      bool compactionGuarded = false;
       try {
         NativeCapabilities capabilities;
         if (options.defaultReasoningEffort || requestedEffort(body)) {
@@ -256,6 +261,12 @@ namespace uos::paid_fallback::claude_code_route {
         fetchOptions.accountBinding = account; fetchOptions.kv = store; fetchOptions.env = options.env;
         fetchOptions.fetcher = options.fetcher; fetchOptions.signal = options.signal;
         fetchOptions.reasoningReplayScope = health::codexCacheScopeForUsageContext(options.usageContext).value_or("undefined") + ":" + account.account_id + ":" + account.account_cohort_id;
+        fetchOptions.compactionPrincipal = lifetime->keyId;
+        if (options.usageContext) fetchOptions.compactionSession = options.usageContext->compactionSession;
+        fetchOptions.onCompactionBuffering = [context = options.usageContext, &compactionGuarded] {
+          compactionGuarded = true;
+          if (context && context->onClaudeCompactionBuffering) context->onClaudeCompactionBuffering();
+        };
         fetchOptions.supportsNativeDisabledThinking = capabilities.supportsNativeDisabledThinking;
         fetchOptions.nativeReasoningEfforts = capabilities.nativeReasoningEfforts;
         fetchOptions.beforeDispatch = [store, account, body, options, lifetime, selection] {
@@ -273,7 +284,7 @@ namespace uos::paid_fallback::claude_code_route {
         if (options.usageContext) fetchOptions.sentinelUpstreamRecorder = options.usageContext->sentinelUpstreamRecorder;
         rt::Promise<claude::ClaudeCodeResponsesResult> fetching(claude::fetchClaudeCodeResponses(body, fetchOptions));
         const auto result = co_await fetching.wait();
-        co_return DispatchResult{result, std::nullopt};
+        co_return DispatchResult{result, std::nullopt, compactionGuarded};
       } catch (const api_key_policy::ApiKeyQuotaDispatchError&) { throw; }
       catch (...) { failure = std::current_exception(); }
       if (options.signal && options.signal->aborted()) {
@@ -293,7 +304,9 @@ namespace uos::paid_fallback::claude_code_route {
         rt::Promise<void> recording(health::bestEffortPaidFallbackBookkeeping("claude_code failure recording", record));
         co_await recording.wait();
       }
-      co_return DispatchResult{std::nullopt, claudeLocalError(*local)};
+      auto routed = claudeLocalError(*local);
+      if (compactionGuarded) routed.allowRemovedProviderRecovery = false;
+      co_return DispatchResult{std::nullopt, std::move(routed), compactionGuarded};
     }
     struct PoolChoice {
       std::optional<PoolState> state{};
@@ -415,7 +428,16 @@ namespace uos::paid_fallback::claude_code_route {
           if (result.explicit_breakpoint_count) telemetry.explicitBreakpointCount = *result.explicit_breakpoint_count;
           telemetry.claudeCacheBreakpoints = std::move(result.cache_breakpoints);
         }
-        co_return SubscriptionAttempt{routedClaudeResponse(result.response)};
+        auto routed = routedClaudeResponse(result.response);
+        if (attempted.compactionGuarded) routed.allowRemovedProviderRecovery = false;
+        co_return SubscriptionAttempt{std::move(routed)};
+      }
+      // A guarded attempt owns the single tool-less retry. Do not dispatch an
+      // additional account or provider after that retry has already failed.
+      if (attempted.compactionGuarded) {
+        auto routed = routedClaudeResponse(std::move(result.response));
+        routed.allowRemovedProviderRecovery = false;
+        co_return SubscriptionAttempt{std::move(routed)};
       }
       rt::Promise<std::string> advancing(advanceAfterOutcome(store, outcomeAccount, options, selection));
       const auto advance = co_await advancing.wait();

@@ -15,6 +15,8 @@
 #include <algorithm>
 #include <cstddef>
 #include <initializer_list>
+#include <iterator>
+#include <list>
 #include <mutex>
 #include <string_view>
 #include <unordered_map>
@@ -32,6 +34,70 @@ namespace uos::provider::claude_code {
     constexpr double CLAUDE_CODE_MAX_TRANSIENT_COOLDOWN_MS = 30 * 60'000;
     /** Bounded error text retained from upstream for classification and display. */
     constexpr double CLAUDE_CODE_ERROR_BODY_MAX_BYTES = 4'096;
+    constexpr std::size_t COMPACTION_CACHE_ENTRIES = 128;
+    constexpr std::size_t COMPACTION_CACHE_BYTES = 4 * 1024 * 1024;
+    constexpr double COMPACTION_CACHE_TTL_MS = 60 * 60'000;
+    constexpr std::string_view COMPACTION_TOOL_FIELDS[]{"tools", "tool_choice", "parallel_tool_calls"};
+
+    class CompactionToolCache {
+      struct Entry {
+        std::string key;
+        std::string fields;
+        double expiry;
+        std::size_t bytes() const { return key.size() + fields.size(); }
+      };
+      std::list<Entry> entries;
+      std::size_t bytes = 0;
+      std::mutex mutex;
+
+      auto erase(std::list<Entry>::iterator entry) {
+        bytes -= entry->bytes();
+        return entries.erase(entry);
+      }
+      auto find(std::string_view key, double now) {
+        auto match = entries.end();
+        for (auto entry = entries.begin(); entry != entries.end();) {
+          if (entry->expiry <= now) entry = erase(entry);
+          else {
+            if (entry->key == key) match = entry;
+            ++entry;
+          }
+        }
+        return match;
+      }
+
+    public:
+      std::optional<std::string> lookup(std::string_view key) {
+        const double now = rt::performanceNow();
+        const std::lock_guard lock(mutex);
+        const auto entry = find(key, now);
+        if (entry == entries.end()) return std::nullopt;
+        entries.splice(entries.begin(), entries, entry);
+        return entry->fields;
+      }
+      void remember(const std::string& key, const std::string& fields) {
+        const double now = rt::performanceNow();
+        const std::lock_guard lock(mutex);
+        const auto previous = find(key, now);
+        if (previous != entries.end()) erase(previous);
+        if (key.size() + fields.size() > COMPACTION_CACHE_BYTES) return;
+        entries.push_front(Entry{key, fields, now + COMPACTION_CACHE_TTL_MS});
+        bytes += entries.front().bytes();
+        while (entries.size() > COMPACTION_CACHE_ENTRIES || bytes > COMPACTION_CACHE_BYTES) erase(std::prev(entries.end()));
+      }
+    };
+
+    CompactionToolCache compactionTools;
+
+    std::optional<std::string> compactionToolKey(const ClaudeCodeAuthenticatedFetchOptions& options,
+                                                const std::optional<ClaudeCodeAccountBinding>& account,
+                                                const json::object& body, const std::string& model) {
+      if (!options.compactionPrincipal || options.compactionPrincipal->empty() || !account || account->account_cohort_id.empty()) return std::nullopt;
+      const auto promptKey = rt::getString(body, "prompt_cache_key").value_or("");
+      const std::string session = options.compactionSession.value_or("");
+      if (promptKey.empty() && session.empty()) return std::nullopt;
+      return rt::jsonStringify(json::array{*options.compactionPrincipal, session, std::string(promptKey), model, account->account_cohort_id});
+    }
 
     std::optional<std::string> nonEmptyString(const json::value* value) {
       if (value == nullptr || !value->is_string()) return std::nullopt;
@@ -1020,8 +1086,28 @@ namespace uos::provider::claude_code {
                             std::nullopt, "body:non_object");
     }
     auto& object = body.as_object();
-    const auto historyBoundary = projectDirectClaudeForeignHistory(object);
     const std::string model = rt::toString(rt::get(object, "model"));
+    const auto toolKey = compactionToolKey(options, options.accountBinding, object, model);
+    const auto* inputTools = rt::get(object, "tools");
+    const bool toolLess = !inputTools || (inputTools->is_array() && inputTools->get_array().empty());
+    std::optional<json::object> original;
+    const auto* toolChoice = rt::get(object, "tool_choice");
+    if (toolKey && toolLess && (!toolChoice || rt::getString(object, "tool_choice") == "auto")) {
+      if (const auto encoded = compactionTools.lookup(*toolKey)) {
+        const auto fields = rt::jsonParse(*encoded);
+        original = object;
+        for (const auto field : COMPACTION_TOOL_FIELDS) {
+          if (const auto* value = rt::get(fields, field)) rt::objectSet(object, field, *value);
+          else rt::objectDelete(object, field);
+        }
+      }
+    }
+    auto historyBoundary = projectDirectClaudeForeignHistory(object);
+    const auto restoreOriginal = [&] {
+      object = std::move(*original);
+      original.reset();
+      historyBoundary = projectDirectClaudeForeignHistory(object);
+    };
     BuildClaudeCodeRequestOptions buildOptions;
     buildOptions.reasoningReplayScope = options.reasoningReplayScope;
     buildOptions.supportsNativeDisabledThinking = options.supportsNativeDisabledThinking;
@@ -1045,7 +1131,16 @@ namespace uos::provider::claude_code {
         throw ClaudeCodeError("Claude Code Messages requests must use a JSON-serializable body.", "claude_code_request_invalid", 400);
       }
     };
-    auto native = build();
+    std::optional<surplus_claude_request::SurplusClaudeRequest> built;
+    try {
+      built = build();
+    } catch (const ClaudeCodeError&) {
+      if (!original) throw;
+      restoreOriginal();
+      built = build();
+    }
+    auto native = std::move(*built);
+    const bool verifyToolFree = original.has_value();
 
     std::optional<ClaudeCodeResolvedWorkspace> initialWorkspace;
     if (options.workspace == rt::undefined) {
@@ -1110,6 +1205,12 @@ namespace uos::provider::claude_code {
         // this request and must not be claimed twice.
         PerformClaudeCodeMessagesAttemptOptions retryAttempt = attemptOptions;
         retryAttempt.workspace = workspace;
+        if (original) {
+          // The remembered prefix belongs to the original account cohort and workspace.
+          restoreOriginal();
+          native = build();
+          retryAttempt.encodedBody = encode(native.body);
+        }
         retryAttempt.beforeDispatch = nullptr;
         retryAttempt.onDispatch = nullptr;
         rt::Promise<ClaudeCodeMessagesAttempt> retrying(performClaudeCodeMessagesAttempt(std::move(retryAttempt)));
@@ -1138,6 +1239,43 @@ namespace uos::provider::claude_code {
       attempt = co_await retrying.wait();
     }
 
+    if (verifyToolFree && attempt.classification.kind == "ok") {
+      if (options.onCompactionBuffering) options.onCompactionBuffering();
+      for (;;) {
+        std::optional<rt::Response> buffered;
+        try {
+          auto buffer = anthropic_responses::bufferToolFreeMessages(attempt.response, options.signal);
+          buffered = co_await std::move(buffer);
+        } catch (...) {
+          if (options.signal && options.signal->aborted()) throw;
+          throw ClaudeCodeError("Claude compaction returned an invalid or incomplete response.", "claude_code_compaction_invalid_response", 502);
+        }
+        if (buffered) {
+          attempt.response = std::move(*buffered);
+          break;
+        }
+        if (!original)
+          throw ClaudeCodeError("Claude compaction returned a tool call without tool declarations.", "claude_code_compaction_invalid_response", 502);
+        if (accountBinding) {
+          rt::Promise<bool> checking(claude_code_accounts::isClaudeCodeAccountCurrent(kv, *accountBinding));
+          if (!(co_await checking.wait()))
+            throw ClaudeCodeError("Claude account changed before the compaction retry.", "claude_code_request_invalid", 400);
+        }
+        restoreOriginal();
+        native = build();
+        auto retryAttempt = attemptOptions;
+        retryAttempt.encodedBody = encode(native.body);
+        retryAttempt.workspace = workspace;
+        // The discarded attempt was consumed by the upstream recorder. Reuse
+        // the transport reservation and settle only the selected response.
+        retryAttempt.beforeDispatch = nullptr;
+        retryAttempt.onDispatch = nullptr;
+        rt::Promise<ClaudeCodeMessagesAttempt> retrying(performClaudeCodeMessagesAttempt(std::move(retryAttempt)));
+        attempt = co_await retrying.wait();
+        if (attempt.classification.kind != "ok") break;
+      }
+    }
+
     anthropic_responses::AnthropicResponsesOptions normalizeOptions;
     normalizeOptions.model = model;
     normalizeOptions.requestId = attempt.requestId;
@@ -1146,6 +1284,14 @@ namespace uos::provider::claude_code {
     normalizeOptions.reasoningReplayScope = options.reasoningReplayScope;
     normalizeOptions.provider = "claude_code";
     normalizeOptions.toolNames = native.toolNames;
+    if (!toolLess && attempt.classification.kind == "ok" && rt::hasOwn(native.body, "tools")) {
+      if (auto key = compactionToolKey(options, accountBinding, object, model)) {
+        json::object fields;
+        for (const auto field : COMPACTION_TOOL_FIELDS)
+          if (const auto* value = rt::get(object, field)) rt::objectSet(fields, field, *value);
+        normalizeOptions.onCompleted = [key = std::move(*key), fields = rt::jsonStringify(fields)] { compactionTools.remember(key, fields); };
+      }
+    }
     rt::Promise<rt::Response> normalizing(anthropic_responses::normalizeAnthropicResponsesResponse(attempt.response, std::move(normalizeOptions)));
     const rt::Response delivered = co_await normalizing.wait();
     co_return ClaudeCodeResponsesResult{

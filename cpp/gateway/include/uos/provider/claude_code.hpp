@@ -201,6 +201,10 @@ namespace uos::provider::claude_code {
     std::optional<rt::AbortSignal> signal{};
     /** Private authenticated identity for signed native reasoning replay; never sent upstream. */
     std::optional<std::string> reasoningReplayScope{};
+    /** Authenticated key and request session for in-process compaction tool reuse. */
+    std::optional<std::string> compactionPrincipal{};
+    std::optional<std::string> compactionSession{};
+    std::function<void()> onCompactionBuffering{};
     /** Positive disabled-thinking proof for this exact credential/workspace model. */
     std::optional<bool> supportsNativeDisabledThinking{};
     std::optional<std::vector<std::string>> nativeReasoningEfforts{};

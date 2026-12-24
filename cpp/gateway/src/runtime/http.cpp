@@ -1904,11 +1904,13 @@ namespace uos::runtime::http {
       std::weak_ptr<ServerResponse> outgoing;
       rt::EventListener abortListener;
       IncomingListener eventListener;
+      rt::Timeout keepalive;
 
       explicit Readiness(rt::AbortSignal signal_) : signal(std::move(signal_)) {}
 
       void stop() {
         pending = false;
+        rt::clearInterval(keepalive);
         signal.removeEventListener("abort", abortListener);
         if (auto target = outgoing.lock()) {
           target->removeListener("close", eventListener);
@@ -1941,6 +1943,19 @@ namespace uos::runtime::http {
         responseHeaders(rt::Response(nullptr, std::move(init)), *target);
         target->flushHeaders();
         return true;
+      }, [weak](double intervalMs) {
+        const auto current = weak.lock();
+        if (!current || !current->pending || current->keepalive.active()) return;
+        current->keepalive = rt::setInterval([weak] {
+          const auto state = weak.lock();
+          if (!state || !state->pending) return;
+          const auto target = state->outgoing.lock();
+          if (!target || responseInterrupted(*target, state->signal)) {
+            state->stop();
+          } else if (target->writableLength() == 0) {
+            target->write(": keepalive\n\n");
+          }
+        }, intervalMs);
       });
       signal.addEventListener("abort", readiness->abortListener, {.once = true});
       outgoing->once("close", readiness->eventListener);
