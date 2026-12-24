@@ -11,6 +11,7 @@
 #include "uos/rt/fetch.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/limits.hpp"
 #include "uos/rt/regex.hpp"
 #include "uos/rt/stream.hpp"
 #include "uos/rt/text_codec.hpp"
@@ -477,4 +478,53 @@ ASYNC_TEST("lithos stream sessions release their reader lock even when the upstr
   EXPECT_EQ(first.done, true);
   co_await iterator.return_();
   EXPECT_EQ(*cancelAttempted, true);
+}
+
+
+ASYNC_TEST("lithos SSE accepts a large mixed-ending frame below the 4 MiB bound and rejects oversized frames") {
+  const std::size_t singleLineBytes = 1100 * 1024;
+  const std::string singleContent(singleLineBytes, 'a');
+  json::array singleChoices;
+  singleChoices.push_back(json::object{{"index", 0}, {"delta", json::object{{"content", singleContent}}}});
+  const std::string singleLine = "data: " + rt::jsonStringify(json::value(chunk(json::value(std::move(singleChoices)))));
+  ASSERT(singleLine.size() > rt::limits::kRegexSubjectBytes);
+  ASSERT(singleLine.size() < static_cast<std::size_t>(4 * 1024 * 1024));
+
+  // A second large frame keeps each data line below 1 MiB while the total frame
+  // stays above 1 MiB. The newlines are JSON whitespace between tokens.
+  json::array multiChoices;
+  multiChoices.push_back(json::object{{"index", 0}, {"delta", json::object{{"content", "hi"}}}});
+  const std::string multiPayload = rt::jsonStringify(json::value(chunk(json::value(std::move(multiChoices)))));
+  const std::size_t choicesAt = multiPayload.find("\"choices\"");
+  ASSERT(choicesAt != std::string::npos);
+  std::string multiLine = "data: " + multiPayload.substr(0, choicesAt);
+  for (int line = 0; line < 1000; ++line) multiLine += "\ndata: " + std::string(1100, ' ');
+  multiLine += "\ndata: " + multiPayload.substr(choicesAt);
+  ASSERT(multiLine.size() > rt::limits::kRegexSubjectBytes);
+  ASSERT(multiLine.size() < static_cast<std::size_t>(4 * 1024 * 1024));
+
+  const auto checkFrame = [&](const std::string& frame, std::string_view expected, const std::string& ending) -> rt::Task<void> {
+    auto collecting = collectFrames(sseResponse(frame + ending + "data: [DONE]" + ending), std::nullopt);
+    const std::vector<json::object> frames = co_await std::move(collecting);
+    ASSERT_EQ(frames.size(), std::size_t{1});
+    const auto* parsedChoices = rt::getArray(frames[0], "choices");
+    ASSERT(parsedChoices && parsedChoices->size() == 1);
+    const auto* delta = rt::getObject((*parsedChoices)[0], "delta");
+    ASSERT(delta);
+    EXPECT_EQ(rt::getString(*delta, "content"), std::optional<std::string_view>(expected));
+  };
+  for (const std::string ending : {"\n\n", "\r\r", "\r\n\r\n", "\r\n\n", "\n\r\n", "\r\n\r", "\n\r", "\r\r\n"}) {
+    co_await checkFrame(singleLine, singleContent, ending);
+    co_await checkFrame(multiLine, "hi", ending);
+  }
+
+  const std::string hostile = "data: " + std::string(static_cast<std::size_t>(4 * 1024 * 1024) + 1, 'x');
+  const rt::AsyncGenerator<json::object> oversized = lithos::iterateLithosChatCompletionStream(sseResponse(hostile), MODEL);
+  auto rejected = rejectionOf(oversized.next());
+  const rt::Reason reason = co_await std::move(rejected);
+  const std::optional<LithosErrorFields> error = lithosErrorOf(reason);
+  ASSERT(error.has_value());
+  EXPECT_EQ(error->code, std::string("lithos_upstream_invalid_response"));
+  EXPECT_EQ(error->status, 502.0);
+  expectMatch(error->message, "Upstream SSE frame exceeded the gateway bound.", __LINE__);
 }

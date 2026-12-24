@@ -553,12 +553,16 @@ namespace uos::provider::lithos {
      * frame would truncate the answer the client is assembling.
      */
     std::optional<LithosStreamFrame> parseLithosSseEventBlock(std::string_view raw, const std::string& requestedModel, const std::optional<std::string>& servedModel) {
-      static const rt::Regex LEADING_SPACE("^ ");
       std::vector<std::string> data;
       for (const std::string& line : rt::split(raw, LITHOS_SSE_LINE_BOUNDARY())) {
         if (line.empty()) continue;
         if (line == "data") data.push_back("");
-        else if (line.starts_with("data:")) data.push_back(rt::replace(rt::slice(line, 5), LEADING_SPACE, ""));
+        else if (line.starts_with("data:")) {
+          // SSE removes at most one leading space after the field colon.
+          std::string_view payload = std::string_view(line).substr(5);
+          if (payload.starts_with(' ')) payload.remove_prefix(1);
+          data.emplace_back(payload);
+        }
       }
       if (data.empty()) return std::nullopt;
       const std::string payload = rt::join(data, "\n");
