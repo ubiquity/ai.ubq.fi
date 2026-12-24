@@ -197,3 +197,99 @@ ASYNC_TEST("worker handler: Console credentials never serve a worker subscriptio
   EXPECT(upstream.paid.empty());
   co_await rt::sleep(1);
 }
+
+ASYNC_TEST("worker handler: mixed Claude pool uses OAuth and preserves the global activation rules") {
+  Fixture fixture;
+  const std::string claudeModel = "claude-fable-8-2";
+  const std::string codexModel = "gpt-8.2-terra";
+  co_await fixture.seed({codexModel}, false, true);
+  namespace accounts = uos::provider::claude_code_accounts;
+  auto roster = co_await accounts::loadClaudeCodeAccountStore(fixture.store);
+  ASSERT_EQ(roster.accounts.size(), std::size_t{1});
+  const auto first = roster.accounts.front();
+  auto console = first;
+  console.account_id = "44444444-4444-4444-8444-444444444444";
+  console.account_cohort_id = "55555555-5555-4555-8555-555555555555";
+  console.evidence_generation = "66666666-6666-4666-8666-666666666666";
+  console.credential_fingerprint = std::string(64, 'c');
+  console.credential.kind = "api_key";
+  console.credential.secret = "sk-ant-api-worker-mixed-fixture";
+  console.workspace = std::nullopt;
+  auto second = first;
+  second.account_id = "77777777-7777-4777-8777-777777777777";
+  second.account_cohort_id = "88888888-8888-4888-8888-888888888888";
+  second.evidence_generation = "99999999-9999-4999-8999-999999999999";
+  second.credential_fingerprint = std::string(64, 'd');
+  second.credential.secret = "worker-fixture-second-oauth";
+  second.workspace->id = "wrkspc_worker_second";
+  // Put Console first among standby accounts so an unfiltered rollover would select it.
+  roster.accounts.push_back(console);
+  roster.accounts.push_back(second);
+  co_await fixture.put(accounts::CLAUDE_CODE_ACCOUNTS_KEY, json::value_from(roster));
+  const auto selectedConsole = co_await accounts::selectClaudeCodeAccount(fixture.store, console.account_id,
+    "authoritative_unavailability", first, roster.active_generation);
+  EXPECT(!selectedConsole);
+  const auto staleGeneration = co_await accounts::selectClaudeCodeAccount(fixture.store, second.account_id,
+    "authoritative_unavailability", first, roster.active_generation + 1);
+  EXPECT(!staleGeneration);
+  co_await seedOrchestratorRanking(fixture, {{"claude-fable-8-2", 90}, {"gpt-8-2-terra", 45}}, rt::dateNow());
+
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model, "WORKER_CODEX"); });
+  upstream.claude_models = {claudeModel};
+  bool exhaustFirst = false;
+  std::vector<std::string> seen;
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo info, rt::RequestInit init) -> rt::Task<rt::Response> {
+    if (urlOf(info) != "https://api.anthropic.com/v1/messages") co_return co_await upstream.fetch(std::move(info), std::move(init));
+    const auto bearer = init.headers ? init.headers->get("authorization") : std::nullopt;
+    if (bearer == "Bearer " + first.credential.secret) {
+      seen.emplace_back("first-oauth");
+      if (exhaustFirst) co_return claudeLimited(true);
+      co_return claudeServedSse(claudeModel, "WORKER_FIRST_OAUTH");
+    }
+    if (bearer == "Bearer " + second.credential.secret) {
+      seen.emplace_back("second-oauth");
+      co_return claudeServedSse(claudeModel, "WORKER_SECOND_OAUTH");
+    }
+    seen.emplace_back("unexpected-credential");
+    co_return rt::Response("unexpected Claude credential", {.status = 500});
+  }));
+
+  auto context = paid_context("worker-mixed-active");
+  context.paidFallbackEnabled = false;
+  auto firstResponse = co_await uos::responses_handler::handleResponses(
+    request("worker-mixed-active", "high", true, "ubiquity/worker"), &context);
+  EXPECT_EQ(firstResponse.status(), 200);
+  const auto firstText = co_await firstResponse.text();
+  EXPECT(firstText.find("WORKER_FIRST_OAUTH") != std::string::npos);
+  auto current = co_await accounts::loadClaudeCodeAccountStore(fixture.store);
+  EXPECT_EQ(current.active_account_id, std::optional<std::string>(first.account_id));
+  EXPECT_EQ(current.active_generation, roster.active_generation);
+  EXPECT_EQ(seen, (std::vector<std::string>{"first-oauth"}));
+
+  exhaustFirst = true;
+  context.requestId = "worker-mixed-exhausted";
+  auto rollover = co_await uos::responses_handler::handleResponses(
+    request("worker-mixed-exhausted", "high", true, "ubiquity/worker"), &context);
+  EXPECT_EQ(rollover.status(), 200);
+  const auto rolloverText = co_await rollover.text();
+  EXPECT(rolloverText.find("WORKER_SECOND_OAUTH") != std::string::npos);
+  current = co_await accounts::loadClaudeCodeAccountStore(fixture.store);
+  EXPECT_EQ(current.active_account_id, std::optional<std::string>(second.account_id));
+  EXPECT_EQ(current.active_generation, roster.active_generation + 1);
+  EXPECT_EQ(seen, (std::vector<std::string>{"first-oauth", "first-oauth", "second-oauth"}));
+
+  const auto manual = co_await accounts::selectClaudeCodeAccount(fixture.store, console.account_id);
+  ASSERT(manual);
+  context.requestId = "worker-mixed-console-active";
+  auto fallback = co_await uos::responses_handler::handleResponses(
+    request("worker-mixed-console-active", "high", true, "ubiquity/worker"), &context);
+  EXPECT_EQ(fallback.status(), 200);
+  const auto fallbackText = co_await fallback.text();
+  EXPECT(fallbackText.find("WORKER_CODEX") != std::string::npos);
+  current = co_await accounts::loadClaudeCodeAccountStore(fixture.store);
+  EXPECT_EQ(current.active_account_id, std::optional<std::string>(console.account_id));
+  EXPECT_EQ(current.active_generation, roster.active_generation + 2);
+  EXPECT_EQ(seen, (std::vector<std::string>{"first-oauth", "first-oauth", "second-oauth"}));
+  EXPECT(upstream.paid.empty());
+  co_await rt::sleep(1);
+}
