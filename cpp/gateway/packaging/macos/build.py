@@ -179,6 +179,9 @@ def build(work, output, jobs):
             mac_service = work / "mac-service.o"
             run(*compile_flags, "-c", GATEWAY / "packaging/macos/mac-service.cpp", "-o", mac_service, env=build_env)
             objects.append(mac_service)
+            mac_handoff = work / "mac-handoff.o"
+            run(*compile_flags, "-c", GATEWAY / "packaging/macos/mac-handoff.cpp", "-o", mac_handoff, env=build_env)
+            objects.append(mac_handoff)
         run(*compile_flags, *definitions, "-c", source, "-o", entry, env=build_env)
         startup = work / "startup.o"
         run(*compile_flags, "-c", GATEWAY / "runtime/startup.cpp", "-o", startup, env=build_env)

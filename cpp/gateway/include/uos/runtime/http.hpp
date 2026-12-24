@@ -263,6 +263,9 @@ namespace uos::runtime::http {
       // events: RangeError ERR_OUT_OF_RANGE for a bad port, Error EADDRINUSE
       // "Failed to start server. Is port <n> in use?", ...
       void listen(double port, std::string hostname, std::function<void()> callback);
+      // Own an already listening IPv4 TCP descriptor.
+      void listenInherited(int descriptor, std::function<void()> callback);
+      void resumeInheritedListener();
       // `server.address()`: std::nullopt before listening and after close().
       std::optional<AddressInfo> address() const;
       // `server.close()`: stops accepting and closes idle connections; "close"
@@ -381,6 +384,7 @@ namespace uos::runtime::http {
     // A fixed metadata event at a transport-owned rejection boundary. No
     // request target, header, payload or client-supplied identifier is exposed.
     std::function<void(const TransportRequestRejection&)> onTransportRejection{};
+    std::optional<int> inheritedListener{};
   };
 
   // export type HttpServer = Readonly<{ addr: NetAddr; ready; finished; shutdown; ref; unref }>;
@@ -392,6 +396,9 @@ namespace uos::runtime::http {
     std::function<rt::Promise<void>()> shutdown;
     std::function<void()> ref;
     std::function<void()> unref;
+    // Keep serving until no connections, upgrades or durable request tasks remain.
+    std::function<rt::Promise<bool>(double timeoutMs)> shutdownWhenIdle;
+    std::function<void()> resumeInheritedListener;
   };
 
   // export function serveHttp(handler: ServeHandler): HttpServer;

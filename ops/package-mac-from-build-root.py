@@ -125,11 +125,13 @@ def compile_wrapper(profile, gateway, work, identity, source):
     version_object = work / "gateway-version.o"
     service_object = work / "mac-service.o"
     startup_object = work / "startup.o"
+    handoff_object = work / "mac-handoff.o"
     run([*flags, "-Dmain=uosGatewayMain", "-c", str(gateway / "entrypoints/gateway.cpp"), "-o", str(gateway_object)])
     run([*flags, f'-DUOS_PACKAGE_GIT_COMMIT="{identity}"', "-c", str(gateway / "packaging/macos/gateway-version.cpp"), "-o", str(version_object)])
     run([*flags, "-c", str(gateway / "packaging/macos/mac-service.cpp"), "-o", str(service_object)])
     run([*flags, "-c", str(gateway / "runtime/startup.cpp"), "-o", str(startup_object)])
-    return gateway_object, version_object, service_object, startup_object
+    run([*flags, "-c", str(gateway / "packaging/macos/mac-handoff.cpp"), "-o", str(handoff_object)])
+    return gateway_object, version_object, service_object, startup_object, handoff_object
 
 
 def link_binary(profile, work, build_root, objects, sqlite_object):

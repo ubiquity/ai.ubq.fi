@@ -70,8 +70,9 @@ Options:
   --skip-admin-smoke    Skip the post-activation /admin/models/refresh check.
   -h, --help            Show this help.
 
-The service remains on the previous release if health does not report the new
-identity within 180 seconds. Logs and the source identity are written under
+The service rolls back if activation cannot verify the new release. If an
+existing handoff-capable worker remains busy, it keeps serving and deployment
+exits 22. The first upgrade of a legacy process requires a restart. Logs and the source identity are written under
 .data/cpp-gateway/.
 EOF
 }
@@ -1089,6 +1090,7 @@ write_status extract
 release="$SERVICE/releases/$identity"
 verify_release() {
   local dir="$1" version probe lib linked
+  [ ! -L "$dir" ] && [ -d "$dir/bin" ] && [ ! -L "$dir/bin" ] || die "release directory is invalid: $dir"
   [ -f "$dir/VERSION" ] && [ ! -L "$dir/VERSION" ] || die "release has no regular VERSION: $dir"
   [ -f "$dir/bin/uos-gateway" ] && [ ! -L "$dir/bin/uos-gateway" ] && [ -x "$dir/bin/uos-gateway" ] || die "release has no regular executable: $dir/bin/uos-gateway"
   if ! python3 - "$dir" "$identity" <<'PYVERIFY'
@@ -1177,12 +1179,20 @@ new_target="releases/$identity"
 [ -n "$current_target" ] || die "current release selector is missing"
 
 health_has() {
-  local body
-  body=$(curl -sS --max-time 3 "$HEALTH_URL" 2>/dev/null || true)
-  case "$body" in
-    *'"git_sha":"'"$1"'"'*) return 0 ;;
-    *) return 1 ;;
-  esac
+  curl -fsSi --max-time 2 --noproxy '*' "$HEALTH_URL" 2>/dev/null | python3 -c '
+import json, sys
+sha = sys.argv[1]
+try:
+    head, body = sys.stdin.buffer.read().split(b"\r\n\r\n", 1)
+    headers = dict(line.lower().split(b":", 1) for line in head.split(b"\r\n")[1:])
+    release = json.loads(body)["release"]
+    deployment = "mac-" + sha
+    if (release["git_sha"], release["deployment_id"], headers[b"x-uos-git-sha"].strip().decode(),
+        headers[b"x-uos-deployment-id"].strip().decode()) != (sha, deployment, sha, deployment):
+        raise SystemExit(1)
+except (KeyError, TypeError, ValueError):
+    raise SystemExit(1)
+' "$1"
 }
 
 wait_health() {
@@ -1195,24 +1205,95 @@ wait_health() {
   return 1
 }
 
+launch_agent_pid() {
+  launchctl print "$JOB" 2>/dev/null | awk '/^[[:space:]]*pid = / {print $3; exit}'
+}
+
+handoff_command() {
+  python3 - "$SERVICE" "$1" "${@:2}" <<'PYHANDOFF'
+import os
+import socket
+import stat
+import struct
+import sys
+
+service, supervisor, *request = sys.argv[1:]
+try:
+    os.chdir(service)
+    info = os.lstat(".handoff.sock")
+    if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
+        raise ValueError("control socket is not owner-private")
+    with socket.socket(socket.AF_UNIX) as control:
+        control.settimeout(48 if request[0] == "SWITCH" else 2)
+        control.connect(".handoff.sock")
+        peer, = struct.unpack("i", control.getsockopt(0, 0x002, 4))  # Darwin LOCAL_PEERPID
+        if peer != int(supervisor):
+            raise ValueError("control peer is not the selected LaunchAgent")
+        control.sendall((" ".join(request) + "\n").encode("ascii"))
+        result = control.makefile("rb").readline(256).decode("ascii").strip()
+    if result.startswith("BUSY "):
+        print(result, file=sys.stderr)
+        raise SystemExit(22)
+    protocol, owner, worker, identity = result.split()
+    if protocol != "UOS_MAC_HANDOFF_V1" or owner != supervisor or int(worker) <= 1 or worker == owner:
+        raise ValueError("unexpected handoff response")
+    if len(identity) != 40 or set(identity) - set("0123456789abcdef"):
+        raise ValueError("invalid handoff release identity")
+    if os.readlink("current") != "releases/" + identity:
+        raise ValueError("handoff worker and release selector differ")
+    if request[0] == "SWITCH" and request[-1] != identity:
+        raise ValueError("handoff did not select the requested package")
+    print(worker, identity)
+except (OSError, ValueError) as error:
+    print(f"Mac gateway handoff failed: {error}", file=sys.stderr)
+    raise SystemExit(1)
+PYHANDOFF
+}
+
 verify_listener() {
-  local pids count pid
+  local expected="$1" pids count pid status worker active_sha
   pids=$(lsof -nP -iTCP:7999 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 {print $2}' | sort -u | tr '\n' ' ' || true)
   count=$(printf '%s' "$pids" | wc -w | tr -d ' ')
-  if [ "$count" != 1 ]; then
-    line "expected one listener on :7999, found: $pids" >&2
-    return 1
-  fi
-  pid=$(launchctl print "$JOB" 2>/dev/null | awk '/^[[:space:]]*pid = / {print $3; exit}' || true)
+  pid=$(launch_agent_pid || true)
   if [ -z "$pid" ]; then
     line "LaunchAgent has no running PID" >&2
     return 1
   fi
-  case " $pids " in
-    *" $pid "*) ;;
-    *) line "listener PID(s) $pids do not match LaunchAgent PID $pid" >&2; return 1 ;;
+  if [ "$count" = 2 ] && [ -S "$SERVICE/.handoff.sock" ]; then
+    status=$(handoff_command "$pid" STATUS) || return 1
+    read -r worker active_sha <<<"$status"
+    if [ "$active_sha" = "$expected" ] && { [ "$pids" = "$pid $worker " ] || [ "$pids" = "$worker $pid " ]; }; then
+      return 0
+    fi
+  elif [ "$count" = 1 ] && [ "$pids" = "$pid " ] && [ -z "$handoff_pid" ]; then
+    if [ ! -S "$SERVICE/.handoff.sock" ] || ! handoff_capable "$SERVICE/releases/$expected"; then
+      return 0
+    fi
+  fi
+  line "listener PID(s) $pids do not match LaunchAgent PID $pid and its active worker" >&2
+  return 1
+}
+
+handoff_capable() {
+  local probe
+  probe=$("$1/bin/uos-gateway" --mac-service-worker /nonexistent /nonexistent 2>&1 || true)
+  case "$probe" in
+    *"Native macOS service refused"*) return 0 ;;
+    *) return 1 ;;
   esac
 }
+
+handoff_pid=""
+if [ -S "$SERVICE/.handoff.sock" ]; then
+  handoff_pid=$(launch_agent_pid || true)
+  if [ -z "$handoff_pid" ] || ! handoff_command "$handoff_pid" STATUS >/dev/null; then
+    # A legacy worker can legitimately own the listener after bootstrapping
+    # rolled back. An ambiguous handoff-capable owner must be left alone.
+    current_sha=${current_target##*/}
+    handoff_pid=""
+    verify_listener "$current_sha" && health_has "$current_sha" || die "cannot determine current Mac gateway listener owner"
+  fi
+fi
 
 release_sha() {
   local target="$1" version="$SERVICE/$1/VERSION"
@@ -1276,11 +1357,15 @@ rollback() {
   line "rolling back to $previous_target"
   old_sha=$(release_sha "$previous_target") || old_sha=$(basename "$previous_target")
   [ "$(readlink "$SERVICE/current")" = "$new_target" ] || die "rollback precondition failed"
-  temp=$(make_link "$previous_target") || die "cannot create rollback selector"
-  cas_link "$new_target" "$temp" || die "rollback CAS failed"
-  line "current switched previous=$previous_target"
-  launchctl kickstart -k "$JOB" || line "rollback kickstart returned nonzero"
-  if wait_health "$old_sha" 180 && verify_listener; then
+  if [ -n "$handoff_pid" ]; then
+    handoff_command "$handoff_pid" SWITCH "$identity" "$old_sha" || die "previous release could not regain the listener"
+  else
+    temp=$(make_link "$previous_target") || die "cannot create rollback selector"
+    cas_link "$new_target" "$temp" || die "rollback CAS failed"
+    line "current switched previous=$previous_target"
+    launchctl kickstart -k "$JOB" || line "rollback kickstart returned nonzero"
+  fi
+  if wait_health "$old_sha" 180 && verify_listener "$old_sha"; then
     line "rollback healthy sha=$old_sha"
     write_status rolled-back
     exit 20
@@ -1290,7 +1375,7 @@ rollback() {
 
 if [ "$current_target" = "$new_target" ]; then
   line "current already selects $new_target"
-  if wait_health "$identity" 10 && verify_listener; then
+  if wait_health "$identity" 10 && verify_listener "$identity"; then
     line "already healthy identity=$identity"
     DEPLOY_SUCCESS=1
     write_status success
@@ -1298,15 +1383,17 @@ if [ "$current_target" = "$new_target" ]; then
     if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
     exit 21
   fi
-  line "current release is not healthy; restarting it"
-  launchctl kickstart -k "$JOB" || line "kickstart returned nonzero"
-  if wait_health "$identity" 180 && verify_listener; then
-    line "healthy identity=$identity"
-    DEPLOY_SUCCESS=1
-    write_status success
-    run_codex_sync_after_gateway
-    if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
-    exit 21
+  if [ -z "$handoff_pid" ]; then
+    line "current release is not healthy; restarting it"
+    launchctl kickstart -k "$JOB" || line "kickstart returned nonzero"
+    if wait_health "$identity" 180 && verify_listener "$identity"; then
+      line "healthy identity=$identity"
+      DEPLOY_SUCCESS=1
+      write_status success
+      run_codex_sync_after_gateway
+      if [ "$CODEX_SYNC_EXIT" = 0 ]; then exit 0; fi
+      exit 21
+    fi
   fi
   previous_target=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_target", ""))' "$deploy_root/activation.json" 2>/dev/null || true)
   [ -n "$previous_target" ] && [ "$previous_target" != "$new_target" ] || die "new release could not be verified and no rollback target is recorded"
@@ -1320,14 +1407,36 @@ if [ ! -x "$SERVICE/$previous_target/bin/uos-gateway" ]; then
 fi
 
 write_activation_receipt
-temp=$(make_link "$new_target") || die "cannot create activation selector"
-cas_link "$current_target" "$temp" || die "activation CAS failed; current changed during deploy"
-line "current switched new=$new_target previous=$previous_target"
-if ! launchctl kickstart -k "$JOB"; then
-  line "initial kickstart returned nonzero; waiting for health anyway"
+if [ -n "$handoff_pid" ]; then
+  handoff_capable "$release" || die "candidate is incompatible with the active Mac gateway handoff"
+  old_sha=$(release_sha "$previous_target")
+  if handoff_command "$handoff_pid" SWITCH "$old_sha" "$identity"; then
+    line "activated $identity through the existing listener"
+  else
+    handoff_rc=$?
+    if [ "$(readlink "$SERVICE/current")" = "$new_target" ]; then rollback; fi
+    if [ "$handoff_rc" = 22 ] && health_has "$old_sha" && verify_listener "$old_sha"; then
+      write_status deferred-busy
+      exit 22
+    fi
+    if wait_health "$old_sha" 5 && verify_listener "$old_sha"; then
+      write_status rolled-back
+      exit 20
+    fi
+    die "handoff failed and the previous release could not be verified"
+  fi
+  health_timeout=5
+else
+  temp=$(make_link "$new_target") || die "cannot create activation selector"
+  cas_link "$current_target" "$temp" || die "activation CAS failed; current changed during deploy"
+  line "current switched new=$new_target previous=$previous_target"
+  if ! launchctl kickstart -k "$JOB"; then
+    line "initial kickstart returned nonzero; waiting for health anyway"
+  fi
+  health_timeout=180
 fi
 
-if wait_health "$identity" 180 && verify_listener; then
+if wait_health "$identity" "$health_timeout" && verify_listener "$identity"; then
   line "activation healthy sha=$identity"
 else
   rollback

@@ -6,6 +6,7 @@
 // ordinary C++ application, KV, provider, WebSocket and shutdown paths and
 // replaces only the unavailable package bootstrap. The LaunchAgent runs it
 // under the owner's login session with an explicit loopback/LAN listener.
+#include "mac-handoff.hpp"
 #include "runtime/paths.hpp"
 #include "src/rt/tls_internal.hpp"
 #include "uos/auth/local_admin.hpp"
@@ -22,6 +23,10 @@
 #include "uos/runtime/http.hpp"
 #include "uos/serve.hpp"
 #include "uos/storage/kv.hpp"
+
+#include <boost/asio/posix/stream_descriptor.hpp>
+#include <boost/asio/redirect_error.hpp>
+#include <boost/asio/use_awaitable.hpp>
 
 #include <sys/stat.h>
 #include <unistd.h>
@@ -43,6 +48,8 @@ namespace {
   namespace http = uos::runtime::http;
   namespace upgrade = uos::runtime::http_upgrade;
   namespace rt = uos::rt;
+  namespace asio = boost::asio;
+  namespace handoff = uos::mac_handoff;
 
   [[noreturn]] void refuse(const std::string& reason) { throw std::runtime_error("Native macOS service refused: " + reason); }
 
@@ -67,9 +74,42 @@ namespace {
       refuse("KV database must be an owner-private regular file: " + database.string());
   }
 
-  constexpr int SERVICE_PORT = 7999;
+  rt::Task<void> watchHandoff(asio::posix::stream_descriptor& channel, http::HttpServer server, std::function<void()> shutdown) {
+    if (!handoff::sendByte(channel.native_handle(), handoff::ready)) {
+      shutdown();
+      co_return;
+    }
+    bool active = false;
+    for (;;) {
+      char operation = 0;
+      boost::system::error_code error;
+      auto token = asio::redirect_error(asio::use_awaitable, error);
+      const auto received = co_await channel.async_read_some(asio::buffer(&operation, 1), std::move(token));
+      if (error == asio::error::operation_aborted) co_return;
+      if (error || received != 1) {
+        shutdown();
+        co_return;
+      }
+      if (operation == handoff::accept && !active) {
+        server.resumeInheritedListener();
+        active = true;
+        continue;
+      }
+      if (operation != handoff::quiesce || !active) {
+        shutdown();
+        co_return;
+      }
+      const auto decision = server.shutdownWhenIdle(handoff::idleDeadlineMs);
+      const bool drained = co_await decision.wait();
+      if (!handoff::sendByte(channel.native_handle(), drained ? handoff::draining : handoff::busy)) {
+        shutdown();
+        co_return;
+      }
+      if (drained) co_return;
+    }
+  }
 
-  uos::rt::Task<void> serveMac(std::string databasePath) {
+  uos::rt::Task<void> serveMac(std::string databasePath, bool inherited) {
     auto opening = uos::storage::kv::openKv(std::move(databasePath));
     std::shared_ptr<uos::rt::Kv> store = co_await std::move(opening);
     uos::kv::initializeKv(store);
@@ -81,6 +121,9 @@ namespace {
     rt::Reason failure;
     std::optional<uos::rt::Promise<void>> migration;
     std::optional<http::HttpServer> server;
+    std::optional<rt::Promise<void>> handoffWatch;
+    std::optional<asio::posix::stream_descriptor> channel;
+    if (inherited) channel.emplace(rt::executor(), handoff::controlDescriptor);
     uos::rt::process::Listener signalListener;
 
     try {
@@ -107,7 +150,8 @@ namespace {
 
       http::ServeHttpOptions options;
       options.hostname = std::string("0.0.0.0");
-      options.port = static_cast<double>(SERVICE_PORT);
+      options.port = static_cast<double>(handoff::servicePort);
+      if (inherited) options.inheritedListener = handoff::listenerDescriptor;
       options.applicationChatBodyRejection = true;
       options.onListen = [](const http::NetAddr& address) {
         uos::auth::local_admin::configureMacLocalAdminAuthBypassForListener(http::Addr(address));
@@ -123,19 +167,32 @@ namespace {
       }));
 
       const auto requestShutdown = server->shutdown;
-      signalListener = uos::rt::process::Listener([requestShutdown, stopMaintenance] {
+      const auto shutdown = [requestShutdown, stopMaintenance] {
         std::fprintf(stderr, "[ai.ubq.fi] Draining native C++ requests before shutdown.\n");
         (void)stopMaintenance();
         (void)requestShutdown();
-      });
+      };
+      signalListener = uos::rt::process::Listener(shutdown);
       uos::rt::process::once("SIGINT", signalListener);
       uos::rt::process::once("SIGTERM", signalListener);
 
       const auto address = co_await server->ready.wait();
-      std::fprintf(stderr, "[ai.ubq.fi] Native C++ Mac service listening on http://%s:%d/\n", address.hostname.c_str(), static_cast<int>(address.port));
+      std::fprintf(stderr, "[ai.ubq.fi] Native C++ Mac service %s on http://%s:%d/\n", channel ? "prepared" : "listening", address.hostname.c_str(),
+                   static_cast<int>(address.port));
+      if (channel) handoffWatch.emplace(watchHandoff(*channel, *server, shutdown));
       co_await server->finished.wait();
     } catch (...) {
       failure = std::current_exception();
+    }
+
+    if (handoffWatch) {
+      boost::system::error_code ignored;
+      channel->cancel(ignored);
+      try {
+        co_await handoffWatch->wait();
+      } catch (...) {
+        if (!failure) failure = std::current_exception();
+      }
     }
 
     if (signalListener) {
@@ -192,16 +249,21 @@ int uosMacServiceMain(int argc, char** argv) {
     const auto expected = fs::canonical(package / "bin/uos-gateway");
     if (executable != expected) refuse("executable is outside the selected package: " + executable.string());
 
+    (void)::umask(0077);
+    const bool inherited = std::string_view(argv[1]) == "--mac-service-worker";
+    if (inherited) handoff::verifyWorkerDescriptors();
+    else if (package.parent_path() == state / ".data/cpp-gateway/releases") return handoff::supervise(state, package);
+    const int writerDescriptor = handoff::lockWriter(state);
+    const auto releaseWriter = rt::scopeExit([writerDescriptor] { (void)::close(writerDescriptor); });
     uos::rt::process::setArgv(argc, argv);
     if (::chdir(state.c_str()) != 0) refuse("state working directory is unavailable: " + state.string());
     if (::setenv("SQLITE_TMPDIR", (state / ".data").c_str(), 1) != 0) refuse("SQLite temporary directory is unavailable");
-    (void)::umask(0077);
     uos::runtime::paths::setResourceRoot(package.string());
     uos::rt::detail::tls::defaultContext();
     (void)uos::rt::installHttpClientTransport();
     uos::rt::loop().setUncaughtPolicy(uos::rt::UncaughtPolicy::report);
 
-    auto serving = serveMac((state / uos::storage::kv::BUN_KV_DATABASE_PATH).string());
+    auto serving = serveMac((state / uos::storage::kv::BUN_KV_DATABASE_PATH).string(), inherited);
     uos::rt::blockOn(std::move(serving));
     return uos::rt::process::exitStatus();
   } catch (...) {
