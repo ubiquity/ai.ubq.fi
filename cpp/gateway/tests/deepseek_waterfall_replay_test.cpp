@@ -176,9 +176,10 @@ namespace {
     };
   }
 
-  rt::Request waterfallRequest(const json::object& body) {
+  rt::Request waterfallRequest(const json::object& body, std::optional<rt::AbortSignal> signal = std::nullopt) {
     return rt::Request("https://ai.ubq.fi/v1/responses",
-                       {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+                       {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}},
+                        .body = rt::jsonStringify(body), .signal = signal});
   }
 
   wf::DeepSeekWaterfallOptions singleProviderOptions(std::string provider) {
@@ -811,6 +812,42 @@ ASYNC_TEST("deepseek waterfall: transient HTTP and SSE evidence cannot authorize
     const auto output = co_await response.text();
     EXPECT(output.find("deepseek_waterfall_unavailable") != std::string::npos);
     EXPECT(output.find("FALLBACK_ANSWER") == std::string::npos);
+  }
+  co_await h::settleHarness();
+}
+
+ASYNC_TEST("deepseek waterfall: both request and downstream lease aborts stop provider attempts") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  struct Scenario { bool lease; bool beforeDispatch; };
+  for (const auto& scenario : {Scenario{false, false}, Scenario{false, true}, Scenario{true, false}, Scenario{true, true}}) {
+    const rt::AbortController requestAbort;
+    const rt::AbortController leaseAbort;
+    telemetry::UsageContext context;
+    context.downstreamSignal = leaseAbort.signal();
+    context.responseTelemetry = telemetry::createResponseTelemetryState();
+    const auto abort = [&] {
+      if (scenario.lease) leaseAbort.abort(rt::timeoutErrorReason());
+      else requestAbort.abort();
+    };
+    std::vector<std::string> requests;
+    const auto options = scriptedOptions([&](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+      requests.push_back(input.provider);
+      ASSERT(input.usageContext && input.usageContext->downstreamSignal);
+      EXPECT(!input.usageContext->downstreamSignal->aborted());
+      abort();
+      EXPECT(input.usageContext->downstreamSignal->aborted());
+      co_return providerRefusal(503, "provider_overloaded");
+    });
+    const auto body = waterfallRequestBody();
+    if (scenario.beforeDispatch) abort();
+    const auto response = co_await wf::handleDeepSeekWaterfallResponses(
+      waterfallRequest(body, requestAbort.signal()), body, body, &context, options);
+    EXPECT_EQ(response.status(), scenario.lease ? 504 : 499);
+    EXPECT_EQ(context.responseTelemetry->streamTerminalType, scenario.lease ? "deadline" : "cancelled");
+    const auto expected = scenario.beforeDispatch ? std::vector<std::string>{} : std::vector<std::string>{"deepseek"};
+    EXPECT_EQ(requests, expected);
+    if (!scenario.beforeDispatch) EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), "deepseek");
   }
   co_await h::settleHarness();
 }

@@ -8,6 +8,7 @@
 #include "uos/provider/metered_access.hpp"
 #include "uos/provider/presentation.hpp"
 #include "uos/http.hpp"
+#include "uos/openai.hpp"
 #include "uos/responses_failover_stream.hpp"
 #include "uos/responses_replay.hpp"
 #include "uos/responses_stream.hpp"
@@ -34,6 +35,12 @@ namespace {
   }
   rt::Response unavailableResponse() { return http::openaiError(503, "No DeepSeek waterfall provider is enabled and configured.", "deepseek_waterfall_unavailable", {.type = "server_error"}); }
   rt::Response exhaustedResponse() { return http::openaiError(503, "No eligible DeepSeek waterfall provider could serve the request.", "deepseek_waterfall_unavailable", {.type = "server_error"}); }
+  rt::Response waterfallAbortResponse(const rt::AbortSignal& signal, const openai_telemetry::UsageContext* context) {
+    const auto type = openai_telemetry::isTimeoutFailure(signal.reason()) ? "deadline" : "cancelled";
+    openai_telemetry::recordStreamTerminalType(context, type);
+    const auto provider = context && context->responseTelemetry ? context->responseTelemetry->provider : std::nullopt;
+    return upstream_wire::toPreHeaderErrorResponse(signal.reason(), type, provider);
+  }
   rt::Response streamFailureResponse(const std::string& provider) { return http::openaiError(502, "DeepSeek waterfall provider '" + provider + "' ended its stream before producing output.", "deepseek_waterfall_stream_failure", {.type = "server_error"}); }
   rt::Task<rt::Response> dispatchPaidHop(DeepSeekWaterfallPaidTail tail, DeepSeekWaterfallDispatchInput input) {
     auto paidBody = input.rawBody; paidBody["model"] = input.model; auto headers = input.req.headers(); headers.delete_("content-length");
@@ -165,6 +172,10 @@ namespace {
       if (signal.aborted()) std::rethrow_exception(readFailure);
       co_return retryStreamFailure;
     }
+    if (signal.aborted()) {
+      try { co_await iterator.return_(); } catch (...) {}
+      signal.throwIfAborted();
+    }
     if (!prepared->semantic && prepared->terminal) {
       const auto& terminal = *prepared->terminal;
       if (terminal.type == "response.failed" || terminal.type == "error") {
@@ -199,30 +210,40 @@ namespace {
   }
 
   rt::Task<HopResult> attemptHop(DeepSeekWaterfallDispatch dispatch, const DeepSeekWaterfallHop& hop,
-    rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody, const openai_telemetry::UsageContext* context) {
-    rt::Reason dispatchFailure;
+    rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody, const openai_telemetry::UsageContext* context,
+    rt::AbortSignal signal) {
     try {
+      signal.throwIfAborted();
       rawRecord["model"] = hop.model;
       const DeepSeekWaterfallDispatchInput input{hop.provider, req, rawRecord, rawBody, hop.model, context};
       rt::Promise<rt::Response> pending(dispatch(input));
       auto response = co_await pending.wait();
+      if (signal.aborted()) {
+        upstream_wire::cancelResponseBody(response);
+        co_return waterfallAbortResponse(signal, context);
+      }
       if (context_admission_failure::isLocalContextAdmissionFailure(response)) co_return response;
       if (!response.ok()) {
-        if (upstream_wire::isGatewayDeadlineResponse(response, req.signal())) co_return response;
+        if (upstream_wire::isGatewayDeadlineResponse(response, signal)) co_return response;
         const auto status = response.status();
         const auto policy = response.headers().get("RateLimit-Policy").value_or("");
         if (!wf::isDeepSeekWaterfallAvailabilityStatus(status) || policy.starts_with("\"api-key\"")) co_return response;
-        const auto error = co_await readErrorObject(response, req.signal());
+        const auto error = co_await readErrorObject(response, signal);
+        if (signal.aborted()) {
+          upstream_wire::cancelResponseBody(response);
+          co_return waterfallAbortResponse(signal, context);
+        }
         const auto failure = availabilityFailure(status, error);
         if (!failure) co_return response;
         upstream_wire::cancelResponseBody(response);
         co_return HopFailure{*failure, static_cast<double>(status)};
       }
-      co_return co_await gateStreamingHop(std::move(response), req.signal(), hop.provider);
+      co_return co_await gateStreamingHop(std::move(response), signal, hop.provider);
     } catch (const api_key_policy::ApiKeyQuotaDispatchError& error) {
+      if (signal.aborted()) co_return waterfallAbortResponse(signal, context);
       co_return upstream_wire::apiKeyQuotaDispatchErrorResponse(error);
-    } catch (...) { dispatchFailure = std::current_exception(); }
-    if (req.signal().aborted()) std::rethrow_exception(dispatchFailure);
+    } catch (...) {}
+    if (signal.aborted()) co_return waterfallAbortResponse(signal, context);
     co_return HopFailure{AvailabilityFailure::transient, std::string("transport")};
   }
   const std::string& modelFor(const flash_aliases::DeepSeekFlashAliases::Models& models, const std::string& provider) {
@@ -302,20 +323,30 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
 rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody,
   const openai_telemetry::UsageContext* usageContext, DeepSeekWaterfallOptions options) {
   const auto effort = wf::deepSeekWaterfallRequestedEffort(rawRecord); if (effort && !wf::isDeepSeekWaterfallReasoningLevel(*effort)) co_return unsupportedEffortResponse(*effort);
+  const auto requestSignal = req.signal();
+  const auto downstreamSignal = openai::downstreamSignalFor(req, usageContext);
+  const auto signal = requestSignal == downstreamSignal ? requestSignal : rt::AbortSignal::any({requestSignal, downstreamSignal});
+  if (signal.aborted()) co_return waterfallAbortResponse(signal, usageContext);
   flash_aliases::warmDeepSeekFlashCatalogs();
   const auto plan = co_await authorizedPlan(usageContext, options);
+  if (signal.aborted()) co_return waterfallAbortResponse(signal, usageContext);
   if (plan.hops.empty()) co_return plan.refusal ? *plan.refusal : unavailableResponse();
   const DeepSeekWaterfallPaidTail paidTail = options.paidTail ? options.paidTail : DeepSeekWaterfallPaidTail([](rt::Request request, const json::object& record, const ::uos::types::ResponsesRequest& body, const openai_telemetry::UsageContext* context, const responses_handler::ResponsesTailOptions& tailOptions) { return responses_handler::runOrdinaryResponsesTail(request, record, body, context, tailOptions); });
   const auto dispatch = options.dispatch ? options.dispatch : defaultDispatchFor(paidTail);
   std::vector<std::string> attempted;
   std::optional<std::string> fallbackReason;
-  auto finalResponse = exhaustedResponse();
+  std::optional<rt::Response> finalResponse;
+  std::optional<openai_telemetry::UsageContext> dispatchContext;
+  if (usageContext) {
+    dispatchContext = *usageContext;
+    dispatchContext->downstreamSignal = signal;
+  }
   bool paidTierAllowed = true;
   for (const auto& hop : plan.hops) {
     const bool paidTier = wf::DEEPSEEK_WATERFALL_PAID_PIN.get(hop.provider) != nullptr;
-    if ((paidTier && !paidTierAllowed) || req.signal().aborted()) break;
+    if (signal.aborted() || (paidTier && !paidTierAllowed)) break;
     if (fallbackReason) resetAbandonedAttempt(usageContext);
-    const auto result = co_await attemptHop(dispatch, hop, req, rawRecord, rawBody, usageContext);
+    const auto result = co_await attemptHop(dispatch, hop, req, rawRecord, rawBody, dispatchContext ? &*dispatchContext : nullptr, signal);
     attempted.push_back(hop.provider);
     openai_telemetry::recordAttemptedProvider(usageContext, hop.provider);
     if (const auto* response = std::get_if<rt::Response>(&result)) {
@@ -331,6 +362,10 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
       (!paidTier && failure.kind == AvailabilityFailure::credential));
   }
   if (fallbackReason && usageContext && usageContext->responseTelemetry) usageContext->responseTelemetry->fallbackReason = fallbackReason;
-  co_return withAttemptedProviders(finalResponse, attempted);
+  if (signal.aborted()) {
+    if (finalResponse) upstream_wire::cancelResponseBody(*finalResponse);
+    co_return withAttemptedProviders(waterfallAbortResponse(signal, usageContext), attempted);
+  }
+  co_return withAttemptedProviders(finalResponse ? std::move(*finalResponse) : exhaustedResponse(), attempted);
 }
 }
