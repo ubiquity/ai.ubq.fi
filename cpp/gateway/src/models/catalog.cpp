@@ -160,8 +160,8 @@ namespace {
     }
     return count;
   }
-  void addOrchestratorCatalogEntries(ModelMap& models) {
-    if (!synthetic::orchestrator::catalogConfigured()) return;
+  void addOrchestratorCatalogEntries(ModelMap& models, bool configured) {
+    if (!configured) return;
     const auto contract = synthetic::orchestrator::catalogContract();
     metadata::ModelMetadataHint hint;
     hint.context_window_tokens = contract.context_window;
@@ -359,8 +359,9 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
     metadata::ModelMetadataHint hint; hint.context_window_tokens = rt::orUndefined(model.context_window_tokens); hint.max_context_window_tokens = rt::orUndefined(model.context_window_tokens); metadata::ModelMetadataSources sources; sources.provider = hint;
     addPublicModelCatalogEntry(models, model.id, {"claude_code", "anthropic", {"/v1/responses", "/v1/chat/completions"}}, model.created, sources);
   }
-  if (co_await synthetic::orchestrator::catalogEnabled(selection)) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
-  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models); const auto openrouter = addOpenRouterCatalogEntries(models);
+  const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selection);
+  if (orchestrator) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
+  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models, orchestrator || synthetic::orchestrator::catalogConfigured()); const auto openrouter = addOpenRouterCatalogEntries(models);
   const auto& discovered = std::get<4>(all);
   if (discovered) {
     for (const auto& model : discovered->models) {

@@ -4032,6 +4032,10 @@ ASYNC_TEST("orchestrator catalog: live pool window and visibility agree across e
 ASYNC_TEST("orchestrator catalog: a KV-backed Claude selection keeps the route visible across catalog shapes") {
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA)}, false, true);
+  // Remove the Codex account so the deployment has Claude credentials only.
+  auto deleting = fixture.store->delete_(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY);
+  co_await std::move(deleting);
+  uos::codex::auth::resetCodexAuthCacheForTest();
   FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
   upstream.claude_models = {"claude-opus-5-6"};
   const rt::GlobalFetchOverride fetch(upstream.fetch);
@@ -4068,6 +4072,11 @@ ASYNC_TEST("orchestrator catalog: a KV-backed Claude selection keeps the route v
   ASSERT(exactRow);
   EXPECT_EQ(rt::getNumber(*exactRow, "context_window"), std::optional<double>(1'000'000.0));
   EXPECT_EQ(rt::getNumber(*exactRow, "auto_compact_token_limit"), std::optional<double>(900'000.0));
+
+  auto listResponse = co_await uos::models::catalog::handleModels();
+  EXPECT_EQ(listResponse.status(), 200);
+  const auto listPayload = co_await listResponse.json();
+  ASSERT(findRow(listPayload, "data", "id", orchestrator::MODEL_ID));
 
   auto publicResponse = co_await uos::models::catalog::handlePublicModelCatalog();
   EXPECT_EQ(publicResponse.status(), 200);
