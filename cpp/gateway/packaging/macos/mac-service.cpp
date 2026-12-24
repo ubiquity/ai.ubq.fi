@@ -10,10 +10,12 @@
 #include "src/rt/tls_internal.hpp"
 #include "uos/auth/local_admin.hpp"
 #include "uos/auth/local_development_key.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 #include "uos/kv.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/error.hpp"
+#include "uos/rt/env.hpp"
 #include "uos/rt/fetch_transport.hpp"
 #include "uos/rt/memory.hpp"
 #include "uos/rt/process.hpp"
@@ -99,6 +101,8 @@ namespace {
 
       migration.emplace(uos::serve::initializeModule().catch_(uos::rt::ignoreRejection));
 
+      uos::cache::prompt_cache_warning::enableForMacService(uos::rt::env::get("UOS_GATEWAY_CACHE_NTFY_TOPIC"));
+
       http::ServeHttpOptions options;
       options.hostname = std::string("0.0.0.0");
       options.port = static_cast<double>(SERVICE_PORT);
@@ -163,6 +167,9 @@ namespace {
     } catch (...) {
       if (!failure) failure = std::current_exception();
     }
+    try {
+      co_await uos::cache::prompt_cache_warning::closeNotifications().wait();
+    } catch (...) {}
     try {
       store->close();
     } catch (...) {

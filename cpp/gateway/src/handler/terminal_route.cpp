@@ -6,6 +6,7 @@
 #include "uos/auth/index.hpp"
 #include "uos/auth/local_development_key.hpp"
 #include "uos/chat/envelope.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 #include "uos/config.hpp"
 #include "uos/decisions/handlers.hpp"
 #include "uos/embeddings/handlers.hpp"
@@ -587,6 +588,10 @@ namespace uos::handler::terminal_route {
         state->sentinelReplayCandidate = sentinel::replay_observation::captureAcceptedSentinelReplayInput(state->req, state->requestId);
       rt::Promise<std::string> principalPending(http::resolveIdempotencyPrincipal(authResult));
       state->idempotencyPrincipal = co_await principalPending.wait();
+      if ((terminalRoute == "responses" || terminalRoute == "chat.completions") &&
+          !std::holds_alternative<auth::index::ClientAuthMethodDisabled>(authResult.method)) {
+        cache::prompt_cache_warning::bindPrincipal(req, state->idempotencyPrincipal, authResult.token);
+      }
       rt::Promise<std::optional<rt::Response>> admissionPending(state->acquireProcessPermit());
       auto admissionRefusal = co_await admissionPending.wait();
       if (admissionRefusal) co_return *admissionRefusal;

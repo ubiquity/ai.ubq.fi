@@ -11,7 +11,7 @@
     <link rel="icon" href="/favicon-32.png" type="image/png" sizes="32x32" />
     <link rel="icon" href="/favicon.png" type="image/png" sizes="256x256" />
     <link rel="stylesheet" href="/style.css?v=ubiquity-signin-20261025" />
-    <link rel="stylesheet" href="/admin.css?v=admin-key-history-20261219" />
+    <link rel="stylesheet" href="/admin.css?v=cache-warnings-20261223" />
     <link rel="stylesheet" href="/admin-supervisor.css?v=admin-ui-slop-20261219" />
   </head>
   <body data-page="admin" data-role="admin" data-auth-widget="collapsed" data-auth-scope="none">
@@ -651,6 +651,11 @@
                 <span id="provider-capacity-badge" data-badge data-state="unknown" data-resting="true"></span>
                 <span id="provider-capacity-updated" data-muted>Waiting for snapshot</span>
               </div>
+              <section id="prompt-cache-warnings" data-cache-warnings aria-labelledby="prompt-cache-warnings-title" hidden>
+                <h3 id="prompt-cache-warnings-title">Repeated prompt-cache misses</h3>
+                <ul id="prompt-cache-warning-list"></ul>
+                <p id="prompt-cache-warning-overflow" data-muted hidden></p>
+              </section>
               <div
                 id="provider-capacity-chart"
                 data-capacity-chart
@@ -1028,6 +1033,6 @@
         </button>
       </section>
     </div>
-    <script type="module" src="/admin.js?v=admin-ui-slop-20261219"></script>
+    <script type="module" src="/admin.js?v=cache-warnings-20261223"></script>
   </body>
 </html>

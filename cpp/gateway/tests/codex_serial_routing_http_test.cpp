@@ -34,6 +34,7 @@
 #include "tests/helpers/responses_conformance_client.hpp"
 #include "tests/helpers/loopback_http.hpp"
 #include "uos/handler/serve_handler.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 #include "uos/codex/account_routing.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/codex/capacity_routing.hpp"
@@ -60,6 +61,7 @@
 #include "uos/rt/url.hpp"
 #include "uos/utils.hpp"
 namespace rt=uos::rt;namespace json=uos::json;namespace wire=uos::runtime::http;namespace routing=uos::codex::account_routing;
+namespace warning = uos::cache::prompt_cache_warning;
 namespace {
 const std::string MODEL="gpt-5.6-sol",ACCOUNT_A="serial-routing-http-account-a",ACCOUNT_B="serial-routing-http-account-b";
 std::string contentText(const json::value* value){if(!value)return "";if(value->is_string())return std::string(value->as_string());std::string out;if(value->is_array())for(const auto& item:value->as_array())if(const auto* content=rt::getArray(item,"content"))for(const auto& part:*content)out+=rt::getString(part,"text").value_or("");return out;}
@@ -80,6 +82,7 @@ struct Fixture{
   std::shared_ptr<rt::Kv> kv=uos::storage::native_kv::guardNativeKv(std::make_shared<rt::SqliteKv>(":memory:"));
   bool savedDeploy=uos::config::config.isDeploy;
   std::string savedAuth=uos::config::config.codexAuthJsonB64;
+  std::unordered_set<std::string> savedAdmins = uos::config::config.adminTokens;
   rt::console::Capture logs{{rt::console::Method::info,rt::console::Method::warn}};
   std::optional<wire::HttpServer> provider,gateway;
   std::unique_ptr<rt::GlobalFetchOverride> fetch;
@@ -89,6 +92,10 @@ struct Fixture{
   std::string token="u_"+std::string(64,'b'),endpoint;
   bool exhaustAccountA=false;int requestIndex=0;
   bool failFirstStream = false;
+  std::optional<int> cachedTokens;
+  int notificationPosts = 0;
+  std::string providerOrigin;
+  inline static const std::string adminToken = "fixture-cache-warning-admin";
   double now=rt::dateNow();
   uos::types::CodexAuthState accountA{.access_token=ACCOUNT_A+"-access-token",.refresh_token=ACCOUNT_A+"-refresh-token",.account_id=ACCOUNT_A,.updated_at_ms=now};
   uos::types::CodexAuthState accountB{.access_token=ACCOUNT_B+"-access-token",.refresh_token=ACCOUNT_B+"-refresh-token",.account_id=ACCOUNT_B,.updated_at_ms=now};
@@ -96,7 +103,7 @@ struct Fixture{
     uos::tests::helpers::responses_conformance_client::stageGatewayAssets();
     uos::config::config.isDeploy=true;uos::config::config.codexAuthJsonB64.clear();uos::kv::setKvForTest(kv);routing::resetCodexAccountRoutingForTest();uos::codex::auth::resetCodexAuthCacheForTest();uos::api_key_policy::resetApiKeyPolicyCacheForTest();uos::runtime_config::resetRuntimeConfigCacheForTest();uos::provider::selection::resetProviderSelectionCacheForTest();uos::models::codex_models_availability::resetCodexAccountModelsCacheForTest();uos::provider::health::resetProviderHealthThrottleForTest();uos::provider::capacity_events::setProviderCapacitySampleTriggerForTest([](const auto&){});
   }
-  ~Fixture(){fetch.reset();uos::kv::setKvForTest(nullptr);uos::config::config.isDeploy=savedDeploy;uos::config::config.codexAuthJsonB64=savedAuth;routing::resetCodexAccountRoutingForTest();uos::codex::auth::resetCodexAuthCacheForTest();uos::api_key_policy::resetApiKeyPolicyCacheForTest();uos::runtime_config::resetRuntimeConfigCacheForTest();uos::provider::selection::resetProviderSelectionCacheForTest();uos::models::codex_models_availability::resetCodexAccountModelsCacheForTest();uos::provider::capacity_events::setProviderCapacitySampleTriggerForTest(nullptr);kv->close();}
+  ~Fixture(){uos::config::config.adminTokens = std::move(savedAdmins);fetch.reset();uos::kv::setKvForTest(nullptr);uos::config::config.isDeploy=savedDeploy;uos::config::config.codexAuthJsonB64=savedAuth;routing::resetCodexAccountRoutingForTest();uos::codex::auth::resetCodexAuthCacheForTest();uos::api_key_policy::resetApiKeyPolicyCacheForTest();uos::runtime_config::resetRuntimeConfigCacheForTest();uos::provider::selection::resetProviderSelectionCacheForTest();uos::models::codex_models_availability::resetCodexAccountModelsCacheForTest();uos::provider::capacity_events::setProviderCapacitySampleTriggerForTest(nullptr);kv->close();}
   rt::Task<void> set(rt::KvKey key,json::value value){const rt::KvValue stored(value);auto writing=kv->set(key,stored);co_await std::move(writing);}
   rt::Task<void> seedWeeklyCapacity() {
     const json::object pool{{"accounts", json::array{json::value_from(accountA)}}, {"updated_at_ms", now}};
@@ -142,6 +149,25 @@ struct Fixture{
     wire::ServeHttpOptions options;options.hostname="127.0.0.1";options.port=0;options.onListen=[](const auto&){};
     provider=wire::serveHttp(options,[this](rt::Request request,wire::ServeHandlerInfo)->rt::Task<rt::Response>{
       const auto path = rt::URL(request.url()).pathname();
+      if (path == "/ntfy") {
+        ++notificationPosts;
+        EXPECT_EQ(request.method(), "POST");
+        EXPECT_EQ(request.headers().get("title"), "Gateway cache warning");
+        EXPECT_EQ(request.headers().get("priority"), "high");
+        EXPECT(!request.headers().has("authorization"));
+        EXPECT(!request.headers().has("cookie"));
+        auto reading = request.text();
+        const auto body = co_await std::move(reading);
+        EXPECT_EQ(body, "Repeated cache misses detected. Check gateway admin.");
+        if (notificationPosts == 1) {
+          co_return rt::Response(nullptr, {.status = 307, .headers = rt::Headers{{"Location", "/unexpected-redirect"}}});
+        }
+        co_return rt::Response(nullptr, {.status = 200});
+      }
+      if (path == "/unexpected-redirect") {
+        EXPECT(false);
+        co_return rt::Response(nullptr, {.status = 500});
+      }
       if (weeklyReset && path == USAGE_PATH) {
         const auto account = request.headers().get("chatgpt-account-id").value_or("");
         weeklyCalls.push_back("usage " + account);
@@ -201,15 +227,57 @@ struct Fixture{
         };
         co_return rt::Response(rt::ByteStream(source), {.headers = rt::Headers{{"Content-Type", "text/event-stream"}}});
       }
-      const auto responseId="resp_serial_routing_http_"+std::to_string(calls.size());const json::object completed{{"id",responseId},{"object","response"},{"created_at",rt::Math::trunc(rt::dateNow()/1000)},{"status","completed"},{"model",MODEL},{"output",json::array{json::object{{"type","message"},{"id","msg_"+responseId},{"status","completed"},{"role","assistant"},{"content",json::array{json::object{{"type","output_text"},{"text",sentinel},{"annotations",json::array{}}}}}}}},{"usage",json::object{{"input_tokens",2},{"output_tokens",1},{"total_tokens",3}}}};
+      const auto responseId="resp_serial_routing_http_"+std::to_string(calls.size());json::object completed{{"id",responseId},{"object","response"},{"created_at",rt::Math::trunc(rt::dateNow()/1000)},{"status","completed"},{"model",MODEL},{"output",json::array{json::object{{"type","message"},{"id","msg_"+responseId},{"status","completed"},{"role","assistant"},{"content",json::array{json::object{{"type","output_text"},{"text",sentinel},{"annotations",json::array{}}}}}}}},{"usage",json::object{{"input_tokens",2},{"output_tokens",1},{"total_tokens",3}}}};
+      if (cachedTokens) {
+        completed.at("usage").as_object()["input_tokens_details"] =
+          json::object{{"cached_tokens", *cachedTokens}, {"cache_write_tokens", 2}};
+      }
       const auto sse="data: "+rt::jsonStringify(json::object{{"type","response.created"},{"response",json::object{{"id",responseId}}}})+"\n\ndata: "+rt::jsonStringify(json::object{{"type","response.output_text.delta"},{"delta",sentinel}})+"\n\ndata: "+rt::jsonStringify(json::object{{"type","response.completed"},{"response",completed}})+"\n\n";
       co_return rt::Response(sse,rt::ResponseInit{.headers=rt::Headers{{"Content-Type","text/event-stream"}}});
     });
-    const auto providerAddress=co_await provider->ready.wait();const auto providerOrigin="http://127.0.0.1:"+rt::numberToString(providerAddress.port);
-    fetch=std::make_unique<rt::GlobalFetchOverride>(rt::Fetch([providerOrigin](rt::RequestInfo input,rt::RequestInit init)->rt::Task<rt::Response>{std::string url;if(const auto* text=std::get_if<std::string>(&input))url=*text;else if(const auto* value=std::get_if<rt::URL>(&input))url=value->href();else url=std::get<rt::Request>(input).url();if(url==uos::config::config.codexBaseUrl+"/responses")url=providerOrigin+"/codex/responses";if(url=="https://chatgpt.com"+RESET_PATH||url=="https://chatgpt.com"+RESET_PATH+"/consume"||url=="https://chatgpt.com"+USAGE_PATH)url=providerOrigin+rt::URL(url).pathname();if(rt::startsWith(url,"https://auth.openai.com/"))co_return rt::Response::json(json::object{{"error","unexpected_token_refresh"}},rt::ResponseInit{.status=500});if(rt::URL(url).hostname()!="127.0.0.1")throw rt::JsError("Unmapped external URL refused by loopback HTTP fixture");auto responseTask=rt::defaultFetch()(url,init);auto response=co_await std::move(responseTask);co_return response;}));
+    const auto providerAddress=co_await provider->ready.wait();providerOrigin="http://127.0.0.1:"+rt::numberToString(providerAddress.port);
+    fetch=std::make_unique<rt::GlobalFetchOverride>(rt::Fetch([providerOrigin = providerOrigin](rt::RequestInfo input,rt::RequestInit init)->rt::Task<rt::Response>{std::string url;if(const auto* text=std::get_if<std::string>(&input))url=*text;else if(const auto* value=std::get_if<rt::URL>(&input))url=value->href();else url=std::get<rt::Request>(input).url();if(url==uos::config::config.codexBaseUrl+"/responses")url=providerOrigin+"/codex/responses";if(url=="https://chatgpt.com"+RESET_PATH||url=="https://chatgpt.com"+RESET_PATH+"/consume"||url=="https://chatgpt.com"+USAGE_PATH)url=providerOrigin+rt::URL(url).pathname();if(rt::startsWith(url,"https://auth.openai.com/"))co_return rt::Response::json(json::object{{"error","unexpected_token_refresh"}},rt::ResponseInit{.status=500});if(rt::URL(url).hostname()!="127.0.0.1")throw rt::JsError("Unmapped external URL refused by loopback HTTP fixture");auto responseTask=rt::defaultFetch()(url,init);auto response=co_await std::move(responseTask);co_return response;}));
     gateway=wire::serveHttp(options,uos::handler::serve_handler::createServeHandler());const auto address=co_await gateway->ready.wait();endpoint="http://127.0.0.1:"+rt::numberToString(address.port);
   }
-  rt::Task<GatewayCall> callGateway(std::optional<std::string> cache){const auto sentinel="serial-routing-http-"+std::to_string(requestIndex++);json::object body{{"model",MODEL},{"input",sentinel},{"stream",false},{"reasoning",json::object{{"effort","low"}}}};if(cache)body["prompt_cache_key"]=*cache;rt::RequestInit init;init.method="POST";init.headers=rt::Headers{{"authorization","Bearer "+token},{"content-type","application/json"}};init.body=rt::jsonStringify(body);auto fetching=rt::fetch(endpoint+"/v1/responses",init);auto response=co_await std::move(fetching);auto reading=response.json();const auto payload=co_await std::move(reading);co_return GatewayCall{response.status(),rt::getString(payload,"status")=="completed",contentText(rt::get(payload,"output"))};}
+  rt::Task<GatewayCall> callGateway(std::optional<std::string> cache, std::optional<std::string> session = std::nullopt, bool stream = false) {
+    const auto sentinel = "serial-routing-http-" + std::to_string(requestIndex++);
+    json::object body{{"model", MODEL}, {"input", sentinel}, {"stream", stream}, {"reasoning", json::object{{"effort", "low"}}}};
+    if (cache) body["prompt_cache_key"] = *cache;
+    rt::RequestInit init;
+    init.method = "POST";
+    init.headers = rt::Headers{{"authorization", "Bearer " + token}, {"content-type", "application/json"}};
+    if (session) init.headers->set("x-codex-turn-metadata", rt::jsonStringify(json::object{
+      {"session_id", *session}, {"thread_id", "thread-redacted"}, {"turn_id", "turn-" + std::to_string(requestIndex)},
+    }));
+    init.body = rt::jsonStringify(body);
+    auto fetching = rt::fetch(endpoint + "/v1/responses", init);
+    const auto response = co_await std::move(fetching);
+    if (stream) {
+      auto reading = response.text();
+      const auto text = co_await std::move(reading);
+      co_return GatewayCall{response.status(), rt::includes(text, "\"type\":\"response.completed\""), text};
+    }
+    auto reading = response.json();
+    const auto payload = co_await std::move(reading);
+    co_return GatewayCall{response.status(), rt::getString(payload, "status") == "completed", contentText(rt::get(payload, "output"))};
+  }
+  rt::Task<json::value> loadCacheWarnings(bool authenticated = true) {
+    rt::RequestInit init;
+    if (authenticated) init.headers = rt::Headers{{"authorization", "Bearer " + adminToken}};
+    auto fetching = rt::fetch(endpoint + "/admin/providers/capacity", init);
+    const auto response = co_await std::move(fetching);
+    if (!authenticated) {
+      EXPECT_EQ(response.status(), 401);
+      co_return nullptr;
+    }
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("cache-control"), "no-store");
+    auto reading = response.json();
+    const auto payload = co_await std::move(reading);
+    const auto* value = rt::get(payload, "prompt_cache_warnings");
+    ASSERT(value && value->is_object());
+    co_return *value;
+  }
   rt::Task<int> callChatGateway(){const json::object body{{"model",MODEL},{"messages",json::array{json::object{{"role","user"},{"content","serial-routing-http-chat-"+std::to_string(requestIndex++)}}}},{"stream",false}};rt::RequestInit init;init.method="POST";init.headers=rt::Headers{{"authorization","Bearer "+token},{"content-type","application/json"}};init.body=rt::jsonStringify(body);auto fetching=rt::fetch(endpoint+"/v1/chat/completions",init);auto response=co_await std::move(fetching);auto reading=response.text();co_await std::move(reading);co_return response.status();}
   void servedBy(const std::string& account){ASSERT(!calls.empty());EXPECT_EQ(calls.back().accountId,std::optional<std::string>(account));EXPECT_EQ(calls.back().status,200);}
   rt::Task<void> stop(){if(gateway){auto stopping=gateway->shutdown();co_await stopping.wait();}if(provider){auto stopping=provider->shutdown();co_await stopping.wait();}auto draining=uos::codex::dispatch::awaitPendingCodexProbeTransitions();co_await std::move(draining);}
@@ -423,4 +491,116 @@ ASYNC_TEST("Native Codex SSE headers stay open across a pre-output retry over lo
   auto stopping = fixture.stop();
   co_await std::move(stopping);
   if (failure) std::rethrow_exception(failure);
+}
+
+ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification failures over loopback HTTP") {
+  Fixture fixture;
+  rt::Reason failure;
+  try {
+    uos::config::config.adminTokens = {Fixture::adminToken};
+    co_await fixture.start();
+    warning::enableForTest("fixture-topic-only", rt::Fetch(
+      [origin = fixture.providerOrigin](rt::RequestInfo input, rt::RequestInit init) -> rt::Task<rt::Response> {
+        EXPECT_EQ(std::get<std::string>(input), "https://ntfy.sh/fixture-topic-only");
+        EXPECT_EQ(init.redirect, "manual");
+        auto task = rt::defaultFetch()(origin + "/ntfy", std::move(init));
+        co_return co_await std::move(task);
+      }));
+    const std::string session = "private-fixture-session";
+    const std::string cacheA = "b255ac08-7190-49cb-81ba-4f318effa115";
+    const std::string cacheB = "0a8eedee-4db2-45d4-8d49-315193d0d1ed";
+    auto send = [&](std::optional<int> read, std::string key, std::string identity, bool stream = false) -> rt::Task<void> {
+      fixture.cachedTokens = read;
+      const auto call = co_await fixture.callGateway(std::move(key), std::move(identity), stream);
+      EXPECT_EQ(call.status, 200);
+      EXPECT(call.completed);
+    };
+
+    co_await send(0, cacheA, session);
+    EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
+    co_await send(std::nullopt, cacheA, session);
+    EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
+    co_await send(1, cacheA, session);
+    EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
+    co_await send(0, cacheA, "separate-fixture-session");
+    EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
+    co_await send(0, cacheB, session, true);
+    const auto first = co_await fixture.loadCacheWarnings();
+    EXPECT_EQ(rt::getNumber(first, "active_count"), 1);
+    const auto* rows = rt::getArray(first, "warnings");
+    ASSERT(rows && rows->size() == 1);
+    const auto& row = rows->front();
+    const auto reference = rt::getString(row, "session_ref");
+    ASSERT(reference && reference->size() == 32);
+    EXPECT_EQ(rt::getString(row, "model"), MODEL);
+    EXPECT_EQ(rt::getString(row, "provider"), "chatgpt_codex");
+    EXPECT_EQ(rt::getNumber(row, "zero_cache_requests"), 2);
+    EXPECT_EQ(rt::getNumber(row, "cached_input_tokens"), 0);
+    EXPECT_EQ(rt::getNumber(row, "cache_write_input_tokens"), 2);
+    EXPECT(rt::getNumber(row, "warning_at_ms").value_or(0) > 0);
+    EXPECT(!rt::includes(rt::jsonStringify(first), session));
+    EXPECT(!rt::includes(rt::jsonStringify(first), cacheA));
+    EXPECT(!rt::includes(rt::jsonStringify(first), cacheB));
+    co_await fixture.loadCacheWarnings(false);
+    co_await warning::flushNotificationsForTest().wait();
+    EXPECT_EQ(fixture.notificationPosts, 1);
+
+    co_await send(0, cacheA, session);
+    co_await warning::flushNotificationsForTest().wait();
+    EXPECT_EQ(fixture.notificationPosts, 1);
+    co_await send(1, cacheA, session);
+    EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
+    fixture.cachedTokens = 0;
+    auto one = rt::Promise(fixture.callGateway(cacheA, session));
+    auto two = rt::Promise(fixture.callGateway(cacheB, session));
+    const auto completed = co_await rt::all(one, two).wait();
+    EXPECT(std::get<0>(completed).completed && std::get<1>(completed).completed);
+    const auto second = co_await fixture.loadCacheWarnings();
+    EXPECT_EQ(rt::getNumber(second, "active_count"), 1);
+    const auto* secondRows = rt::getArray(second, "warnings");
+    ASSERT(secondRows && secondRows->size() == 1);
+    EXPECT_EQ(rt::getString(secondRows->front(), "session_ref"), reference);
+    EXPECT_EQ(rt::getNumber(secondRows->front(), "zero_cache_requests"), 2);
+    co_await warning::flushNotificationsForTest().wait();
+    EXPECT_EQ(fixture.notificationPosts, 2);
+  } catch (...) {
+    failure = std::current_exception();
+  }
+  co_await warning::closeNotifications().wait();
+  warning::resetForTest();
+  co_await fixture.stop();
+  if (failure) std::rethrow_exception(failure);
+}
+
+TEST("cache warnings scope identity and count each request object once") {
+  rt::Fetch forbidden([](rt::RequestInfo, rt::RequestInit) -> rt::Response {
+    EXPECT(false);
+    return rt::Response(nullptr, {.status = 500});
+  });
+  warning::enableForTest("invalid/topic", forbidden);
+  const std::string uuid = "559502bf-dd72-420b-9edd-2af9f0121c71";
+  const warning::Usage miss{"provider", "model", "reported", 5, 0, std::nullopt};
+  const warning::Usage hit{"provider", "model", "reported", 5, 2, std::nullopt};
+  auto observe = [&](std::string credential, std::optional<std::string> legacyHeader, std::string key, const warning::Usage& usage) {
+    rt::RequestInit init;
+    if (legacyHeader) init.headers = rt::Headers{{"session_id", *legacyHeader}};
+    const rt::Request request("http://fixture.invalid/v1/responses", init);
+    warning::bindPrincipal(request, "auth-method:admin_allowlist", credential);
+    warning::bindSession(request, json::object{{"prompt_cache_key", key}});
+    warning::recordCompleted(request, usage);
+    warning::recordCompleted(request, usage);
+  };
+  auto active = [] { return rt::getNumber(*warning::snapshot(), "active_count"); };
+  for (int i = 0; i < 2; ++i) observe("first", std::nullopt, "shared-model-cache-cohort", miss);
+  EXPECT_EQ(active(), 0);
+  observe("first", std::nullopt, uuid, miss);
+  observe("another", std::nullopt, uuid, miss);
+  EXPECT_EQ(active(), 0);
+  observe("first", uuid, "different-cache-key", miss);
+  EXPECT_EQ(active(), 1);
+  observe("another", uuid, "different-cache-key", hit);
+  EXPECT_EQ(active(), 1);
+  observe("first", uuid, "different-cache-key", hit);
+  EXPECT_EQ(active(), 0);
+  warning::resetForTest();
 }

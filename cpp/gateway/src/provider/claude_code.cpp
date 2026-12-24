@@ -15,6 +15,7 @@
 #include <algorithm>
 #include <cstddef>
 #include <initializer_list>
+#include <mutex>
 #include <string_view>
 #include <unordered_map>
 #include <unordered_set>
@@ -606,6 +607,41 @@ namespace uos::provider::claude_code {
       co_return out;
     }
 
+    // Capability evidence from Messages is local to this process. Bound the
+    // cache because model IDs arrive in requests and can be unbounded.
+    bool rejectsNativeSystemMessages(std::string_view model, bool remember = false) {
+      static std::mutex mutex;
+      static std::unordered_set<std::string> rejected;
+      const std::lock_guard lock(mutex);
+      const std::string id(model);
+      if (rejected.contains(id)) return true;
+      if (!remember || id.size() > 512) return false;
+      if (rejected.size() >= 256) rejected.erase(rejected.begin());
+      rejected.insert(id);
+      return true;
+    }
+
+    bool isNativeSystemRoleRejection(const std::optional<std::string>& bodyText) {
+      if (!bodyText) return false;
+      try {
+        const auto body = rt::jsonParse(*bodyText);
+        const auto* error = rt::getObject(body, "error");
+        if (!error || rt::getString(*error, "type") != "invalid_request_error") return false;
+        auto message = rt::toLowerCase(rt::getString(*error, "message").value_or(""));
+        static const rt::Regex FIELD(R"(^messages(?:\.[0-9]+|\[[0-9]+\])(?:\.role)?:\s*)");
+        if (const auto match = FIELD.exec(message)) message.erase(0, (*match)[0]->size());
+        // Position, tool-order, TTL and other validation errors are not
+        // evidence that the model rejects the role itself.
+        return rt::startsWith(message, "mid-conversation system messages are not supported") ||
+          rt::startsWith(message, "the \"system\" role is not supported for this model") ||
+          rt::startsWith(message, "the 'system' role is not supported for this model") ||
+          rt::startsWith(message, "unexpected role \"system\". the messages api accepts a top-level") ||
+          rt::startsWith(message, "unexpected role 'system'. the messages api accepts a top-level");
+      } catch (const rt::JsError&) {
+        return false;
+      }
+    }
+
     rt::Task<ClaudeCodeResolvedCredential> requireClaudeCodeCredential(std::optional<ClaudeCodeResolvedCredential> supplied, std::shared_ptr<rt::Kv> kv,
                                                                        ClaudeCodeEnvLookup env) {
       if (supplied) co_return std::move(*supplied);
@@ -668,6 +704,7 @@ namespace uos::provider::claude_code {
       std::optional<ClaudeCodeQuotaObservation> quota;  // ... | null
       std::optional<std::string> requestId;             // string | null
       double observedAtMs;
+      bool nativeSystemRoleRejected = false;
     };
 
     rt::Task<ClaudeCodeMessagesAttempt> performClaudeCodeMessagesAttempt(PerformClaudeCodeMessagesAttemptOptions options) {
@@ -732,20 +769,26 @@ namespace uos::provider::claude_code {
       const std::optional<std::string> requestId = responseRequestId(*response);
       const double observedAtMs = rt::dateNow();
       const ClaudeCodeResponseClassification base = classifyClaudeCodeResponse(response->status(), response->headers());
+      // Capture the rejection body used for retry decisions, even when that
+      // attempt is discarded and never reaches the downstream normalizer.
+      const rt::Response recorded = upstreamAttempt && upstreamAttempt->wrap ? upstreamAttempt->wrap(*response) : *response;
       ClaudeCodeResponseClassification classification = base;
+      bool nativeSystemRoleRejected = false;
       if (base.kind != "ok") {
-        rt::Promise<std::optional<std::string>> reading(readErrorBodyText(*response));
+        rt::Promise<std::optional<std::string>> reading(readErrorBodyText(recorded));
         const std::optional<std::string> bodyText = co_await reading.wait();
         classification = classifyClaudeCodeErrorBody(base, bodyText);
+        nativeSystemRoleRejected = response->status() == 400 && classification.kind == "request_rejected" &&
+          isNativeSystemRoleRejection(bodyText);
       }
       std::optional<ClaudeCodeQuotaObservation> quota = claude_code_quota::observeClaudeCodeQuota(response->headers(), observedAtMs);
-      const rt::Response recorded = upstreamAttempt && upstreamAttempt->wrap ? upstreamAttempt->wrap(*response) : *response;
       co_return ClaudeCodeMessagesAttempt{
         .response = recorded,
         .classification = std::move(classification),
         .quota = std::move(quota),
         .requestId = requestId,
         .observedAtMs = observedAtMs,
+        .nativeSystemRoleRejected = nativeSystemRoleRejected,
       };
     }
   }
@@ -861,6 +904,7 @@ namespace uos::provider::claude_code {
     builderOptions.supportsNativeReasoningEffort = (options.nativeReasoningEfforts ? static_cast<double>(options.nativeReasoningEfforts->size()) : 0.0) > 0;
     builderOptions.nativeReasoningEfforts = options.nativeReasoningEfforts;
     builderOptions.supportsNativeDisabledThinking = options.supportsNativeDisabledThinking;
+    builderOptions.useNativeSystemMessages = options.useNativeSystemMessages;
     // Codex advertises hosted web_search by default; the direct Messages lane
     // has no equivalent server tool and must not reject the whole turn.
     builderOptions.omitHostedWebSearch = true;
@@ -970,37 +1014,37 @@ namespace uos::provider::claude_code {
     const std::shared_ptr<rt::Kv> kv = options.kv;
     rt::Promise<ClaudeCodeResolvedCredential> requiring(requireClaudeCodeCredential(options.credential, kv, options.env));
     const ClaudeCodeResolvedCredential credential = co_await requiring.wait();
-    // An array passes isRecord; its `model` is undefined, so it has no native representation.
-    std::optional<surplus_claude_request::SurplusClaudeRequest> native;
-    if (json::object* object = body.if_object()) {
-      const auto historyBoundary = projectDirectClaudeForeignHistory(*object);
-      BuildClaudeCodeRequestOptions buildOptions;
-      buildOptions.reasoningReplayScope = options.reasoningReplayScope;
-      buildOptions.supportsNativeDisabledThinking = options.supportsNativeDisabledThinking;
-      buildOptions.nativeReasoningEfforts = options.nativeReasoningEfforts;
-      buildOptions.maxOutputTokens = std::nullopt;
-      // Only the subscription lane carries the native attribution; a Console API
-      // key request must stay a plain API request.
-      buildOptions.systemAttribution = credential.kind == "oauth";
+    if (!body.is_object()) {
+      throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400,
+                            std::nullopt, "body:non_object");
+    }
+    auto& object = body.as_object();
+    const auto historyBoundary = projectDirectClaudeForeignHistory(object);
+    const std::string model = rt::toString(rt::get(object, "model"));
+    BuildClaudeCodeRequestOptions buildOptions;
+    buildOptions.reasoningReplayScope = options.reasoningReplayScope;
+    buildOptions.supportsNativeDisabledThinking = options.supportsNativeDisabledThinking;
+    buildOptions.nativeReasoningEfforts = options.nativeReasoningEfforts;
+    buildOptions.systemAttribution = credential.kind == "oauth";
+    buildOptions.useNativeSystemMessages = !rejectsNativeSystemMessages(model);
+    const auto build = [&] {
       std::string translation_reason;
-      native = buildClaudeCodeRequest(*object, buildOptions, &translation_reason);
-      if (native) preserveHistoricalToolOrder(*object, historyBoundary, native->body);
+      auto native = buildClaudeCodeRequest(object, buildOptions, &translation_reason);
       if (!native) {
         throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400,
                               std::nullopt, translation_reason.empty() ? "claude_code:not_representable" : translation_reason);
       }
-    }
-    if (!native) {
-      throw ClaudeCodeError("The request has no lossless native Anthropic Messages representation.", "claude_code_request_invalid", 400,
-                            std::nullopt, "body:non_object");
-    }
-
-    std::string encodedBody;
-    try {
-      encodedBody = rt::jsonStringify(json::value(native->body));
-    } catch (const rt::JsError&) {
-      throw ClaudeCodeError("Claude Code Messages requests must use a JSON-serializable body.", "claude_code_request_invalid", 400);
-    }
+      preserveHistoricalToolOrder(object, historyBoundary, native->body);
+      return std::move(*native);
+    };
+    const auto encode = [](const json::object& native) {
+      try {
+        return rt::jsonStringify(json::value(native));
+      } catch (const rt::JsError&) {
+        throw ClaudeCodeError("Claude Code Messages requests must use a JSON-serializable body.", "claude_code_request_invalid", 400);
+      }
+    };
+    auto native = build();
 
     std::optional<ClaudeCodeResolvedWorkspace> initialWorkspace;
     if (options.workspace == rt::undefined) {
@@ -1013,8 +1057,8 @@ namespace uos::provider::claude_code {
     PerformClaudeCodeMessagesAttemptOptions attemptOptions{
       .credential = credential,
       .workspace = std::nullopt,
-      .encodedBody = encodedBody,
-      .stream = rt::get(native->body, "stream") != nullptr && rt::get(native->body, "stream")->is_bool() && rt::get(native->body, "stream")->get_bool(),
+      .encodedBody = encode(native.body),
+      .stream = native.body.at("stream").get_bool(),
       .signal = options.signal,
       .fetcher = options.fetcher,
       .beforeDispatch = options.beforeDispatch,
@@ -1033,7 +1077,7 @@ namespace uos::provider::claude_code {
     // deployment without a per-request lookup afterwards.
     // Disabled thinking was proven for the original binding, not a newly found
     // workspace. Preserve its first failure rather than transfer that permission.
-    const json::value* thinking = rt::get(native->body, "thinking");
+    const json::value* thinking = rt::get(native.body, "thinking");
     const json::value* thinkingType = utils::isRecord(thinking) ? rt::get(*thinking, "type") : nullptr;
     const bool thinkingDisabled = thinkingType != nullptr && thinkingType->is_string() && thinkingType->get_string() == "disabled";
     if (attempt.classification.kind == "workspace_required" && !workspace && !thinkingDisabled) {
@@ -1072,15 +1116,35 @@ namespace uos::provider::claude_code {
       }
     }
 
-    const json::object& object = body.as_object();
+    const auto& messages = native.body.at("messages").as_array();
+    if (attempt.nativeSystemRoleRejected && std::any_of(messages.begin(), messages.end(), [](const json::value& message) {
+          return rt::getString(message, "role") == "system";
+        })) {
+      if (accountBinding) {
+        rt::Promise<bool> checking(claude_code_accounts::isClaudeCodeAccountCurrent(kv, *accountBinding));
+        if (!(co_await checking.wait()))
+          throw ClaudeCodeError("Claude account changed before the system-role retry.", "claude_code_request_invalid", 400);
+      }
+      rejectsNativeSystemMessages(model, true);
+      buildOptions.useNativeSystemMessages = false;
+      native = build();
+      PerformClaudeCodeMessagesAttemptOptions retryAttempt = attemptOptions;
+      retryAttempt.encodedBody = encode(native.body);
+      retryAttempt.workspace = workspace;
+      retryAttempt.beforeDispatch = nullptr;
+      retryAttempt.onDispatch = nullptr;
+      rt::Promise<ClaudeCodeMessagesAttempt> retrying(performClaudeCodeMessagesAttempt(std::move(retryAttempt)));
+      attempt = co_await retrying.wait();
+    }
+
     anthropic_responses::AnthropicResponsesOptions normalizeOptions;
-    normalizeOptions.model = rt::toString(rt::get(object, "model"));
+    normalizeOptions.model = model;
     normalizeOptions.requestId = attempt.requestId;
     normalizeOptions.signal = options.signal;
     normalizeOptions.reasoningSummary = responseReasoningSummary(object);
     normalizeOptions.reasoningReplayScope = options.reasoningReplayScope;
     normalizeOptions.provider = "claude_code";
-    normalizeOptions.toolNames = native->toolNames;
+    normalizeOptions.toolNames = native.toolNames;
     rt::Promise<rt::Response> normalizing(anthropic_responses::normalizeAnthropicResponsesResponse(attempt.response, std::move(normalizeOptions)));
     const rt::Response delivered = co_await normalizing.wait();
     co_return ClaudeCodeResponsesResult{
@@ -1090,9 +1154,9 @@ namespace uos::provider::claude_code {
       .request_id = attempt.requestId,
       .credential = credential,
       .workspace = workspace,
-      .prompt_cache_mode = native->promptCacheMode,
-      .explicit_breakpoint_count = native->explicitBreakpointCount,
-      .cache_breakpoints = cacheBreakpoints(native->body),
+      .prompt_cache_mode = native.promptCacheMode,
+      .explicit_breakpoint_count = native.explicitBreakpointCount,
+      .cache_breakpoints = cacheBreakpoints(native.body),
       .quota = attempt.quota,
       .classification = attempt.classification,
     };

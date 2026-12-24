@@ -1202,11 +1202,12 @@ ASYNC_TEST("orchestrator handler: a whitelist naming only removed candidates fai
 }
 
 ASYNC_TEST("orchestrator handler: a late developer reminder preserves the Claude prefix and logs the actual cache policy") {
+  constexpr std::string_view model = "claude-opus-5-6";
   Fixture fixture;
   co_await fixture.seed({std::string(ASTRA)}, false, true);
-  co_await fixture.setWhitelist(std::vector<std::string>{"claude-fable-5-2"});
+  co_await fixture.setWhitelist(std::vector<std::string>{std::string(model)});
   FakeUpstream upstream([](const std::string&, const json::object&) { return rt::Response("unexpected provider", {.status = 500}); });
-  upstream.claude_models = {"claude-fable-5-2"};
+  upstream.claude_models = {std::string(model)};
   // Compare synthetic wire prefixes only in the mock. The moving marker
   // itself is metadata and is excluded from the message content hash.
   const auto digest = [](const json::value& value) {
@@ -1223,7 +1224,7 @@ ASYNC_TEST("orchestrator handler: a late developer reminder preserves the Claude
     EXPECT_EQ(messages.at(0).at("content").at(0).as_object().erase("cache_control"), first ? 1u : 0u);
     if (!first) messages.resize(2);
     prefixes.push_back({digest(native.at("tools")), digest(native.at("system")), digest(messages)});
-    auto response = claudeServedSse("claude-fable-5-2", "OK");
+    auto response = claudeServedSse(std::string(model), "OK");
     response.headers().set("request-id", first ? "req_first" : "req_next");
     return response;
   };
