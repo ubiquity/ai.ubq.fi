@@ -13,9 +13,10 @@ namespace uos::synthetic::worker {
 
   inline bool isWorkerModel(std::string_view id) { return rt::toLowerCase(rt::trim(id)) == MODEL_ID; }
 
-  inline bool catalogEnabled(const std::optional<provider::selection::ProviderSelection>& selection) {
+  inline bool catalogEnabled(const std::optional<provider::selection::ProviderSelection>& selection,
+                             bool orchestratorEnabled, bool deepSeekEnabled) {
     return provider::selection::isProviderEnabled("ubiquity", selection) &&
-      (orchestrator::catalogEnabled(selection) || deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection));
+      (orchestratorEnabled || deepSeekEnabled);
   }
 
   inline orchestrator::CatalogContract catalogContract(bool subscription, bool deepSeek) {

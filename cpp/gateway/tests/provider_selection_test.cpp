@@ -649,3 +649,43 @@ TEST("the public catalog drops the gateway route while its identity is off") {
   for (const auto& entry : withGateway) { std::vector<std::string> row; for (const auto& provider : entry.providers) row.push_back(provider.id); providers.push_back(row); }
   EXPECT_EQ(providers, (std::vector<std::vector<std::string>>{{"ubiquity"}}));
 }
+
+
+ASYNC_TEST("admin provider readiness resolves KV-backed Claude credentials for the orchestrator route") {
+  rt::env::ScopedOverride credentials{{"CODEX_AUTH_JSON_B64", std::nullopt}, {"CLAUDE_API_KEY", std::nullopt}, {"CLAUDE_CODE_OAUTH_TOKEN", std::nullopt},
+    {"DEEPSEEK_API_KEY", std::nullopt}, {"LITHOS_API_KEY", std::nullopt}, {"OPENROUTER_API_KEY", std::nullopt}, {"METERED_API_KEY", std::nullopt}, {"OPENLUX_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", std::nullopt}};
+  const auto database = std::make_shared<SelectionKv>();
+  Fixture fixture(database);
+  AWAIT(stored, uos::provider::claude_code_credentials::storeClaudeCodeStoredCredential(
+    database, {.secret = "sk-ant-api-kv-only-admin", .label = "kv-admin"}));
+  ASSERT(stored);
+  const auto dependencies = fixtureDependencies();
+  AWAIT(response, admin::handleAdminProviderSelectionGet(dependencies));
+  ASSERT_EQ(response.status(), 200);
+  AWAIT(body, response.json());
+  const auto& providers = body.at("data").at("providers").as_array();
+  const auto gateway = std::find_if(providers.begin(), providers.end(), [](const auto& row) {
+    return rt::getString(row, "id") == presentation::GATEWAY_PROVIDER_ID;
+  });
+  ASSERT(gateway != providers.end());
+  EXPECT_EQ(rt::getBool(*gateway, "configured"), std::optional(true));
+  EXPECT_EQ(rt::getString(*gateway, "status"), std::optional<std::string_view>("available"));
+}
+
+ASYNC_TEST("admin provider readiness keeps the unconfigured orchestrator route unavailable") {
+  rt::env::ScopedOverride credentials{{"CODEX_AUTH_JSON_B64", std::nullopt}, {"CLAUDE_API_KEY", std::nullopt}, {"CLAUDE_CODE_OAUTH_TOKEN", std::nullopt},
+    {"DEEPSEEK_API_KEY", std::nullopt}, {"LITHOS_API_KEY", std::nullopt}, {"OPENROUTER_API_KEY", std::nullopt}, {"METERED_API_KEY", std::nullopt}, {"OPENLUX_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", std::nullopt}};
+  const auto database = std::make_shared<SelectionKv>();
+  Fixture fixture(database);
+  const auto dependencies = fixtureDependencies();
+  AWAIT(response, admin::handleAdminProviderSelectionGet(dependencies));
+  ASSERT_EQ(response.status(), 200);
+  AWAIT(body, response.json());
+  const auto& providers = body.at("data").at("providers").as_array();
+  const auto gateway = std::find_if(providers.begin(), providers.end(), [](const auto& row) {
+    return rt::getString(row, "id") == presentation::GATEWAY_PROVIDER_ID;
+  });
+  ASSERT(gateway != providers.end());
+  EXPECT_EQ(rt::getBool(*gateway, "configured"), std::optional(false));
+  EXPECT_EQ(rt::getString(*gateway, "status"), std::optional<std::string_view>("unavailable"));
+}

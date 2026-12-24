@@ -1,10 +1,13 @@
 // Links the sources of tests/openrouter_serving_test.cpp.
+#include "uos/catalog/index.hpp"
 #include "uos/catalog/models.hpp"
+#include "uos/catalog/store.hpp"
 #include "uos/codex/account_routing.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
 #include "uos/handler/terminal_log.hpp"
 #include "uos/kv.hpp"
+#include "uos/models/catalog.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
 #include "uos/openai_telemetry.hpp"
@@ -289,6 +292,35 @@ namespace {
                        json::object{{"model", std::string(ASTRA)}, {"failure_class", "rate_limit"}, {"until_ms", until}},
                        json::object{{"model", "gpt-6.2-sol"}, {"failure_class", "rate_limit"}, {"until_ms", until}}}}});
       }
+    }
+  };
+
+  /** Delegates to MemoryKv but rejects every orchestrator-pin KV operation. */
+  class PinFailureKv final : public rt::Kv {
+  public:
+    explicit PinFailureKv(std::shared_ptr<rt::MemoryKv> backing) : backing(std::move(backing)) {}
+    rt::Task<rt::KvEntryMaybe<>> get(rt::KvKey key, rt::KvGetOptions options = {}) override {
+      if (isPinKey(key)) throw rt::JsError("orchestrator pin KV unavailable");
+      return backing->get(std::move(key), options);
+    }
+    rt::Task<std::vector<rt::KvEntryMaybe<>>> getMany(std::vector<rt::KvKey> keys, rt::KvGetOptions options = {}) override {
+      return backing->getMany(std::move(keys), options);
+    }
+    rt::Task<rt::KvCommitResult> set(rt::KvKey key, rt::KvValue value, rt::KvSetOptions options = {}) override {
+      if (isPinKey(key)) throw rt::JsError("orchestrator pin KV unavailable");
+      return backing->set(std::move(key), std::move(value), options);
+    }
+    rt::Task<void> delete_(rt::KvKey key) override { return backing->delete_(std::move(key)); }
+    std::unique_ptr<rt::KvListIterator> list(rt::KvListSelector selector, rt::KvListOptions options = {}) override {
+      return backing->list(std::move(selector), options);
+    }
+    std::unique_ptr<rt::AtomicOperation> atomic() override { return backing->atomic(); }
+    void close() override { backing->close(); }
+
+  private:
+    std::shared_ptr<rt::MemoryKv> backing;
+    static bool isPinKey(const rt::KvKey& key) {
+      return key.size() >= 2 && key[0].isString() && key[0].string() == "uos_ai" && key[1].isString() && key[1].string() == "orchestrator_pins";
     }
   };
 
@@ -3592,7 +3624,7 @@ ASYNC_TEST("step3 orchestrator: Claude-only pool serves high-detail view_image a
     if (mixed) orchestrator::resetPinsForTest();
     auto context = paid_context(mixed ? "step3-orchestrator-mixed" : "step3-orchestrator-native");
     auto response = co_await uos::responses_handler::handleResponses(
-      step3OrchestratorRequest("step3-shape", step3RecordedShapeInput("high", false, mixed)), &context);
+      step3OrchestratorRequest(mixed ? "step3-shape-mixed" : "step3-shape", step3RecordedShapeInput("high", false, mixed)), &context);
     ASSERT_EQ(response.status(), 200);
     EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>("claude-opus-5-6"));
     EXPECT(upstream.models.empty());
@@ -4089,4 +4121,360 @@ ASYNC_TEST("direct Claude Chat rejects an explicitly requested unsupported none 
   EXPECT_EQ(claudeDispatches, 0);
   EXPECT(upstream.models.empty());
   EXPECT(upstream.paid.empty());
+}
+
+
+ASYNC_TEST("orchestrator catalog: live pool window and visibility agree across exact, public, capabilities and admin shapes") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6-luna"});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const rt::Request catalog_request("https://ai.ubq.fi/v1/models?client_version=0.170.0");
+  const auto generation = co_await uos::catalog::store::getAuthGeneration(*fixture.store);
+
+  const auto setWindow = [](json::array& models, double window) {
+    for (auto& row : models) {
+      if (!row.is_object()) continue;
+      auto& record = row.as_object();
+      if (rt::getString(record, "slug") != std::optional<std::string_view>("gpt-6-luna")) continue;
+      record["context_window"] = window;
+      record["max_context_window"] = window;
+    }
+  };
+  const auto storeExactCatalog = [&](double window) -> rt::Task<void> {
+    const json::array models{json::object{
+      {"slug", "gpt-6-luna"}, {"display_name", "gpt-6-luna"}, {"owned_by", "openai"},
+      {"created", 1'735'689'600.0}, {"context_window", window}, {"max_context_window", window},
+      {"default_reasoning_level", "medium"},
+      {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max"}}}};
+    const std::string body = rt::jsonStringify(json::object{{"client_version", "0.170.0"}, {"models", models}});
+    const bool stored = co_await uos::catalog::store::storeCodexCatalog(*fixture.store,
+      {.clientVersion = "0.170.0", .authGeneration = generation, .body = body, .fetchedAtMs = rt::dateNow()});
+    EXPECT(stored);
+    uos::catalog::store::resetCodexCatalogMemoForTest();
+  };
+  const auto findRow = [](const json::value& payload, std::string_view field, std::string_view key, std::string_view id) -> const json::object* {
+    const auto* rows = rt::getArray(payload, field);
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) {
+      if (rt::getString(row, key) == std::optional<std::string_view>(id)) return row.if_object();
+    }
+    return nullptr;
+  };
+  const auto checkAdvertised = [&](double window, double compact) -> rt::Task<void> {
+    auto exactResponse = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+    EXPECT_EQ(exactResponse.status(), 200);
+    const auto exactPayload = co_await exactResponse.json();
+    const auto* exactRow = findRow(exactPayload, "models", "slug", orchestrator::MODEL_ID);
+    ASSERT(exactRow);
+    EXPECT_EQ(rt::getNumber(*exactRow, "context_window"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*exactRow, "max_context_window"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*exactRow, "auto_compact_token_limit"), std::optional<double>(compact));
+
+    auto publicResponse = co_await uos::models::catalog::handlePublicModelCatalog();
+    EXPECT_EQ(publicResponse.status(), 200);
+    const auto publicPayload = co_await publicResponse.json();
+    const auto* publicRow = findRow(publicPayload, "data", "id", orchestrator::MODEL_ID);
+    ASSERT(publicRow);
+    EXPECT_EQ(rt::getNumber(*publicRow, "context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*publicRow, "max_context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*publicRow, "auto_compact_token_limit_tokens"), std::optional<double>(compact));
+
+    auto capabilitiesResponse = co_await uos::models::catalog::handleModelCapabilities();
+    EXPECT_EQ(capabilitiesResponse.status(), 200);
+    const auto capabilitiesPayload = co_await capabilitiesResponse.json();
+    const auto* capabilitiesRow = findRow(capabilitiesPayload, "data", "id", orchestrator::MODEL_ID);
+    ASSERT(capabilitiesRow);
+    EXPECT_EQ(rt::getNumber(*capabilitiesRow, "context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*capabilitiesRow, "max_context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*capabilitiesRow, "auto_compact_token_limit_tokens"), std::optional<double>(compact));
+
+    const auto snapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+    const auto snapshotPayload = json::value_from(snapshot);
+    const auto* adminRow = findRow(snapshotPayload, "models", "id", orchestrator::MODEL_ID);
+    ASSERT(adminRow);
+    EXPECT_EQ(rt::getNumber(*adminRow, "context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*adminRow, "max_context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*adminRow, "auto_compact_token_limit_tokens"), std::optional<double>(compact));
+  };
+  const auto checkHidden = [&]() -> rt::Task<void> {
+    auto exactResponse = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+    EXPECT_EQ(exactResponse.status(), 200);
+    const auto exactPayload = co_await exactResponse.json();
+    EXPECT(!findRow(exactPayload, "models", "slug", orchestrator::MODEL_ID));
+
+    auto publicResponse = co_await uos::models::catalog::handlePublicModelCatalog();
+    EXPECT_EQ(publicResponse.status(), 200);
+    const auto publicPayload = co_await publicResponse.json();
+    EXPECT(!findRow(publicPayload, "data", "id", orchestrator::MODEL_ID));
+
+    auto capabilitiesResponse = co_await uos::models::catalog::handleModelCapabilities();
+    EXPECT_EQ(capabilitiesResponse.status(), 200);
+    const auto capabilitiesPayload = co_await capabilitiesResponse.json();
+    EXPECT(!findRow(capabilitiesPayload, "data", "id", orchestrator::MODEL_ID));
+
+    // The admin configuration snapshot keeps the configured route even when the
+    // saved provider selection cannot serve it.
+    const auto snapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+    const auto snapshotPayload = json::value_from(snapshot);
+    EXPECT(findRow(snapshotPayload, "models", "id", orchestrator::MODEL_ID));
+  };
+
+  co_await rewriteCodexSnapshot(fixture, [&](json::array& models) { setWindow(models, 900'000.0); });
+  co_await storeExactCatalog(900'000.0);
+  orchestrator::resetRankingForTest();
+  co_await checkAdvertised(900'000.0, 810'000.0);
+
+  co_await rewriteCodexSnapshot(fixture, [&](json::array& models) { setWindow(models, 1'050'000.0); });
+  co_await storeExactCatalog(1'050'000.0);
+  orchestrator::resetRankingForTest();
+  co_await checkAdvertised(1'000'000.0, 900'000.0);
+
+  using SelectionIds = std::vector<std::string>;
+  for (const SelectionIds& providers : {SelectionIds{"ubiquity", "openlux"}, SelectionIds{"ubiquity", "gemini"}, SelectionIds{"codex"}}) {
+    (void)co_await selection::storeProviderSelection(fixture.store, providers);
+    selection::resetProviderSelectionCacheForTest();
+    orchestrator::resetRankingForTest();
+    co_await checkHidden();
+  }
+}
+
+ASYNC_TEST("orchestrator catalog: a KV-backed Claude selection keeps the route visible across catalog shapes") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  // Remove the Codex account so the deployment has Claude credentials only.
+  auto deleting = fixture.store->delete_(uos::codex::auth::CODEX_AUTH_POOL_KV_KEY);
+  co_await std::move(deleting);
+  uos::codex::auth::resetCodexAuthCacheForTest();
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-opus-5-6"};
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  (void)co_await selection::storeProviderSelection(fixture.store, {"ubiquity", "claude_code"});
+  selection::resetProviderSelectionCacheForTest();
+  orchestrator::resetRankingForTest();
+
+  const rt::Request catalog_request("https://ai.ubq.fi/v1/models?client_version=0.170.0");
+  const auto generation = co_await uos::catalog::store::getAuthGeneration(*fixture.store);
+  const json::array models{json::object{
+    {"slug", "gpt-6-luna"}, {"display_name", "gpt-6-luna"}, {"owned_by", "openai"},
+    {"created", 1'735'689'600.0}, {"context_window", 1'000'000.0}, {"max_context_window", 1'000'000.0},
+    {"default_reasoning_level", "medium"},
+    {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max"}}}};
+  const std::string body = rt::jsonStringify(json::object{{"client_version", "0.170.0"}, {"models", models}});
+  const bool stored = co_await uos::catalog::store::storeCodexCatalog(*fixture.store,
+    {.clientVersion = "0.170.0", .authGeneration = generation, .body = body, .fetchedAtMs = rt::dateNow()});
+  EXPECT(stored);
+  uos::catalog::store::resetCodexCatalogMemoForTest();
+
+  const auto findRow = [](const json::value& payload, std::string_view field, std::string_view key, std::string_view id) -> const json::object* {
+    const auto* rows = rt::getArray(payload, field);
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) {
+      if (rt::getString(row, key) == std::optional<std::string_view>(id)) return row.if_object();
+    }
+    return nullptr;
+  };
+
+  auto exactResponse = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+  EXPECT_EQ(exactResponse.status(), 200);
+  const auto exactPayload = co_await exactResponse.json();
+  const auto* exactRow = findRow(exactPayload, "models", "slug", orchestrator::MODEL_ID);
+  ASSERT(exactRow);
+  EXPECT_EQ(rt::getNumber(*exactRow, "context_window"), std::optional<double>(1'000'000.0));
+  EXPECT_EQ(rt::getNumber(*exactRow, "auto_compact_token_limit"), std::optional<double>(900'000.0));
+
+  auto listResponse = co_await uos::models::catalog::handleModels();
+  EXPECT_EQ(listResponse.status(), 200);
+  const auto listPayload = co_await listResponse.json();
+  ASSERT(findRow(listPayload, "data", "id", orchestrator::MODEL_ID));
+
+  auto publicResponse = co_await uos::models::catalog::handlePublicModelCatalog();
+  EXPECT_EQ(publicResponse.status(), 200);
+  const auto publicPayload = co_await publicResponse.json();
+  ASSERT(findRow(publicPayload, "data", "id", orchestrator::MODEL_ID));
+
+  auto capabilitiesResponse = co_await uos::models::catalog::handleModelCapabilities();
+  EXPECT_EQ(capabilitiesResponse.status(), 200);
+  const auto capabilitiesPayload = co_await capabilitiesResponse.json();
+  ASSERT(findRow(capabilitiesPayload, "data", "id", orchestrator::MODEL_ID));
+
+  const auto snapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+  const auto snapshotPayload = json::value_from(snapshot);
+  ASSERT(findRow(snapshotPayload, "models", "id", orchestrator::MODEL_ID));
+
+  // Issue #1640: the admin snapshot retains the configured route even when the
+  // saved selection disables both providers that can serve the orchestrator.
+  (void)co_await selection::storeProviderSelection(fixture.store, {"openlux"});
+  selection::resetProviderSelectionCacheForTest();
+  orchestrator::resetRankingForTest();
+  const auto hiddenSnapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+  const auto hiddenSnapshotPayload = json::value_from(hiddenSnapshot);
+  ASSERT(findRow(hiddenSnapshotPayload, "models", "id", orchestrator::MODEL_ID));
+
+  auto hiddenExact = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+  EXPECT_EQ(hiddenExact.status(), 200);
+  const auto hiddenExactPayload = co_await hiddenExact.json();
+  EXPECT(!findRow(hiddenExactPayload, "models", "slug", orchestrator::MODEL_ID));
+  auto hiddenPublic = co_await uos::models::catalog::handlePublicModelCatalog();
+  EXPECT_EQ(hiddenPublic.status(), 200);
+  const auto hiddenPublicPayload = co_await hiddenPublic.json();
+  EXPECT(!findRow(hiddenPublicPayload, "data", "id", orchestrator::MODEL_ID));
+  auto hiddenCapabilities = co_await uos::models::catalog::handleModelCapabilities();
+  EXPECT_EQ(hiddenCapabilities.status(), 200);
+  const auto hiddenCapabilitiesPayload = co_await hiddenCapabilities.json();
+  EXPECT(!findRow(hiddenCapabilitiesPayload, "data", "id", orchestrator::MODEL_ID));
+}
+
+
+ASYNC_TEST("orchestrator handler: durable conversation pin preserves provider state across a restart") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  co_await seedOrchestratorRanking(fixture, {{"gpt-6-3-astra", 99}, {"gpt-6-2-sol", 98}}, rt::dateNow());
+  orchestrator::resetRankingForTest();
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const json::object body{{"model", orchestrator::MODEL_ID}, {"stream", true}, {"prompt_cache_key", "durable-conversation"},
+                          {"reasoning", json::object{{"effort", "high"}}},
+                          {"input", json::array{json::object{{"type", "reasoning"}, {"encrypted_content", "opaque"}},
+                                                json::object{{"type", "message"}, {"role", "user"},
+                                                             {"content", json::array{json::object{{"type", "input_text"}, {"text", std::string(PROMPT_SENTINEL)}}}}}}}};
+  co_await orchestrator::persistConversationPin("durable-conversation", SOL, rt::dateNow());
+
+  const auto send = [&](const char* request_id) -> rt::Task<std::optional<std::string>> {
+    const rt::Request req("https://ai.ubq.fi/v1/responses",
+                          {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+    auto context = paid_context(request_id);
+    auto response = co_await uos::responses_handler::handleResponses(req, &context);
+    EXPECT_EQ(response.status(), 200);
+    EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(SOL)));
+    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+    if (!telemetry || !telemetry->orchestratorDecision) co_return std::nullopt;
+    EXPECT_EQ(telemetry->orchestratorDecision->pinState, std::string("applied"));
+    EXPECT_EQ(telemetry->orchestratorDecision->pinModel, std::optional<std::string>(std::string(SOL)));
+    co_await response.text();
+    if (upstream.bodies.empty()) co_return std::nullopt;
+    const auto& forwarded = upstream.bodies.back();
+    const auto* input = rt::getArray(forwarded, "input");
+    if (!input) co_return std::nullopt;
+    bool kept_reasoning = false;
+    for (const auto& item : *input) {
+      if (rt::getString(item, "type") == std::optional<std::string_view>("reasoning")) kept_reasoning = true;
+    }
+    EXPECT(kept_reasoning);
+    co_return rt::jsonStringify(forwarded);
+  };
+
+  auto baselineTask = send("durable-pin-baseline");
+  auto baseline = co_await std::move(baselineTask);
+  ASSERT(baseline.has_value());
+  orchestrator::resetPinsForTest();
+  upstream.bodies.clear();
+  upstream.models.clear();
+  auto restartedTask = send("durable-pin-restarted");
+  auto restarted = co_await std::move(restartedTask);
+  ASSERT(restarted.has_value());
+  EXPECT_EQ(*restarted, *baseline);
+}
+
+ASYNC_TEST("orchestrator handler: durable conversation pins expire after seven days") {
+  Fixture fixture;
+  const double now = rt::dateNow();
+  auto persistTask = orchestrator::persistConversationPin("durable-expiry", SOL, now);
+  co_await std::move(persistTask);
+  orchestrator::resetPinsForTest();
+  auto liveTask = orchestrator::resolveConversationPin("durable-expiry", now + 1'000);
+  auto live = co_await std::move(liveTask);
+  EXPECT_EQ(live, std::optional<std::string>(std::string(SOL)));
+  orchestrator::resetPinsForTest();
+  auto expiredTask = orchestrator::resolveConversationPin("durable-expiry", now + orchestrator::PIN_TTL_MS + 1);
+  auto expired = co_await std::move(expiredTask);
+  EXPECT(!expired);
+}
+
+ASYNC_TEST("orchestrator handler: pin KV failures fail open without losing the response") {
+  auto backing = std::make_shared<rt::MemoryKv>([] { return rt::dateNow(); });
+  auto failing = std::make_shared<PinFailureKv>(backing);
+  Fixture fixture;
+  fixture.store = backing;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  co_await seedOrchestratorRanking(fixture, {{"gpt-6-3-astra", 99}, {"gpt-6-2-sol", 98}}, rt::dateNow());
+  orchestrator::resetRankingForTest();
+  uos::kv::setKvForTest(failing);
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+
+  auto persistTask = orchestrator::persistConversationPin("durable-failure", SOL, rt::dateNow());
+  co_await std::move(persistTask);
+  orchestrator::resetPinsForTest();
+  auto resolvedTask = orchestrator::resolveConversationPin("durable-failure", rt::dateNow());
+  auto resolved = co_await std::move(resolvedTask);
+  EXPECT(!resolved);
+
+  const json::object body{{"model", orchestrator::MODEL_ID}, {"stream", true}, {"prompt_cache_key", "durable-failure"},
+                          {"previous_response_id", "resp_failure_prior"}, {"reasoning", json::object{{"effort", "high"}}},
+                          {"input", json::array{json::object{{"type", "reasoning"}, {"encrypted_content", "opaque"}},
+                                                json::object{{"type", "message"}, {"role", "user"},
+                                                             {"content", json::array{json::object{{"type", "input_text"}, {"text", std::string(PROMPT_SENTINEL)}}}}}}}};
+  const rt::Request req("https://ai.ubq.fi/v1/responses",
+                        {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  auto context = paid_context("durable-failure-request");
+  auto response = co_await uos::responses_handler::handleResponses(req, &context);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry && telemetry->orchestratorDecision);
+  EXPECT_EQ(telemetry->orchestratorDecision->pinState, std::string("none"));
+  co_await response.text();
+  ASSERT(!upstream.bodies.empty());
+  EXPECT(!rt::get(upstream.bodies.back(), "previous_response_id"));
+  const auto* input = rt::getArray(upstream.bodies.back(), "input");
+  ASSERT(input);
+  EXPECT(std::none_of(input->begin(), input->end(), [](const json::value& item) {
+    return rt::getString(item, "type") == std::optional<std::string_view>("reasoning");
+  }));
+}
+
+ASYNC_TEST("orchestrator handler: a real model switch strips provider state and replaces the durable pin") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA), std::string(SOL)});
+  co_await seedOrchestratorRanking(fixture, {{"gpt-6-3-astra", 99}, {"gpt-6-2-sol", 98}}, rt::dateNow());
+  orchestrator::resetRankingForTest();
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  auto persistTask = orchestrator::persistConversationPin("durable-switch", SOL, rt::dateNow());
+  co_await std::move(persistTask);
+
+  co_await fixture.seed({std::string(ASTRA)});
+  uos::runtime_config::resetRuntimeConfigCacheForTest();
+  availability::resetCodexAccountModelsCacheForTest();
+  selection::resetProviderSelectionCacheForTest();
+  uos::codex::auth::resetCodexAuthCacheForTest();
+
+  const json::object body{{"model", orchestrator::MODEL_ID}, {"stream", true}, {"prompt_cache_key", "durable-switch"},
+                          {"previous_response_id", "resp_switch_prior"}, {"reasoning", json::object{{"effort", "high"}}},
+                          {"input", json::array{json::object{{"type", "reasoning"}, {"encrypted_content", "opaque"}},
+                                                json::object{{"type", "message"}, {"role", "user"},
+                                                             {"content", json::array{json::object{{"type", "input_text"}, {"text", std::string(PROMPT_SENTINEL)}}}}}}}};
+  const rt::Request req("https://ai.ubq.fi/v1/responses",
+                        {.method = "POST", .headers = rt::Headers{{"content-type", "application/json"}}, .body = rt::jsonStringify(body)});
+  auto context = paid_context("durable-switch-request");
+  auto response = co_await uos::responses_handler::handleResponses(req, &context);
+  EXPECT_EQ(response.status(), 200);
+  EXPECT_EQ(response.headers().get("x-uos-orchestrator-served"), std::optional<std::string>(std::string(ASTRA)));
+  const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+  ASSERT(telemetry && telemetry->orchestratorDecision);
+  EXPECT_EQ(telemetry->orchestratorDecision->pinState, std::string("not_in_plan"));
+  co_await response.text();
+  ASSERT(!upstream.bodies.empty());
+  EXPECT(!rt::get(upstream.bodies.back(), "previous_response_id"));
+  const auto* input = rt::getArray(upstream.bodies.back(), "input");
+  ASSERT(input);
+  EXPECT(std::none_of(input->begin(), input->end(), [](const json::value& item) {
+    return rt::getString(item, "type") == std::optional<std::string_view>("reasoning");
+  }));
+
+  orchestrator::resetPinsForTest();
+  auto replacedTask = orchestrator::resolveConversationPin("durable-switch", rt::dateNow());
+  auto replaced = co_await std::move(replacedTask);
+  EXPECT_EQ(replaced, std::optional<std::string>(std::string(ASTRA)));
 }

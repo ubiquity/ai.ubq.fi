@@ -481,7 +481,7 @@ namespace {
       auto task = runResponsesTail(req, std::move(rawRecord), nullptr, &*aliasContext, options);
       auto response = co_await std::move(task);
       if (response.ok() && !conversation.empty()) {
-        synthetic::orchestrator::recordConversationPin(
+        co_await synthetic::orchestrator::persistConversationPin(
             models::family_latest::conversationPinKey(resolved->definition.id, conversation), resolved->model, rt::dateNow());
       }
       co_return response;
@@ -1515,7 +1515,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
     co_return unavailableResponse("The ubiquity gateway identity is disabled.");
   }
   const auto key = conversationKey(req, rawRecord);
-  const auto pinned = conversationPin(key, rt::dateNow());
+  const auto pinned = co_await resolveConversationPin(key, rt::dateNow());
   auto resolved_candidates = co_await resolveRuntimeCandidates(selection, pinned);
   bool has_enabled_candidate = false;
   for (const auto* value : resolved_candidates.definitions) {
@@ -1741,7 +1741,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       // Request-specific misses must not promote a lower-ranked fallback or
       // replace a conversation pin that only failed to fit this turn.
       const bool request_fallback = highestRequestFailureRank && candidateRank(model) > *highestRequestFailureRank;
-      if (!request_fallback && !pinned_context_miss) recordConversationPin(key, model, rt::dateNow());
+      if (!request_fallback && !pinned_context_miss) co_await persistConversationPin(key, model, rt::dateNow());
       if (telemetry) {
         telemetry->provider = providerRoute(candidate_value->provider);
         if (fallback_reason) telemetry->fallbackReason = fallback_reason;
@@ -1962,14 +1962,13 @@ rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object recor
     telemetry->workerDecision = json::object{{"evidence_target", "delivered_request_or_turn_proxy"},
       {"grouping", group ? "codex_turn" : "request"}, {"candidates", json::array{}}, {"served", nullptr}};
   }
-  const auto selection = co_await provider::selection::loadProviderSelectionCached();
-  if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return unavailable();
-
   const bool chat = rt::URL(req.url()).pathname().starts_with("/v1/chat/completions");
   const auto callerKey = orch::conversationKey(req, record);
   const auto affinityKey = callerKey.empty() || !context || !context->keyId ? std::string{} :
       models::family_latest::conversationPinKey(std::string(MODEL_ID) + ":" + *context->keyId, callerKey);
-  const auto pinned = orch::conversationPin(affinityKey, rt::dateNow());
+  const auto selection = co_await provider::selection::loadProviderSelectionCached();
+  if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return unavailable();
+  const auto pinned = co_await orch::resolveConversationPin(affinityKey, rt::dateNow());
   auto runtime = co_await orch::resolveRuntimeCandidates(selection, pinned);
   auto ready = runtime.definitions;
   std::map<std::string, std::string> skipped;
@@ -2105,7 +2104,7 @@ rt::Task<rt::Response> handleWorkerResponses(rt::Request req, json::object recor
         if (fallbackReason && !telemetry->fallbackReason) telemetry->fallbackReason = fallbackReason;
       }
       if (!candidate.deepSeek && !fallbackReason && contextMisses == 0 && allowedProvider)
-        orch::recordConversationPin(affinityKey, candidate.route.model, rt::dateNow());
+        co_await orch::persistConversationPin(affinityKey, candidate.route.model, rt::dateNow());
       if (!attempt.response.headers().get("x-uos-upstream") && allowedProvider)
         attempt.response.headers().set("x-uos-upstream", wireProvider);
       co_return std::move(attempt.response);

@@ -3615,6 +3615,7 @@ const loadProviderCapacity = async () => {
       errorsResponse.json().catch(() => null),
     ]);
     if (!response.ok || !payload) {
+      renderPromptCacheWarnings();
       if (providerCapacityLoadedAt) {
         setBadge(providerCapacityBadge, "unknown", "Cached · refresh unavailable");
         providerCapacityUpdated.textContent = "Cached · refresh unavailable";
@@ -3633,6 +3634,7 @@ const loadProviderCapacity = async () => {
     providerCapacityLoadedAt = Date.now();
     return true;
   } catch {
+    renderPromptCacheWarnings();
     if (providerCapacityLoadedAt) {
       setBadge(providerCapacityBadge, "unknown", "Cached · offline");
       providerCapacityUpdated.textContent = "Cached · offline";

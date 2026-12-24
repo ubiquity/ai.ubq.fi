@@ -175,6 +175,27 @@ ASYNC_TEST("passive provider health reports configured DeepSeek official without
 ASYNC_TEST("passive provider health reports DeepSeek as unconfigured without the official credential") {
   Scope scope; AWAIT(payload, passive()); EXPECT_EQ(rt::getBool(object(payload, "deepseek"), "configured"), std::optional(false)); EXPECT_EQ(rt::getString(object(object(payload, "deepseek"), "health"), "state"), std::optional<std::string_view>("unknown"));
 }
+ASYNC_TEST("passive provider health reports KV-only Claude readiness for the orchestrator route") {
+  rt::env::ScopedOverride credentials{{"CODEX_AUTH_JSON_B64", std::nullopt}, {"CLAUDE_API_KEY", std::nullopt}, {"CLAUDE_CODE_OAUTH_TOKEN", std::nullopt},
+    {"DEEPSEEK_API_KEY", std::nullopt}, {"LITHOS_API_KEY", std::nullopt}, {"OPENROUTER_API_KEY", std::nullopt}, {"METERED_API_KEY", std::nullopt}, {"OPENLUX_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", std::nullopt}};
+  Scope scope;
+  AWAIT(stored, uos::provider::claude_code_credentials::storeClaudeCodeStoredCredential(
+    scope.store, {.secret = "sk-ant-api-kv-only-health", .label = "kv-only"}));
+  ASSERT(stored);
+  AWAIT(payload, passive());
+  const auto& provider = object(payload, "ubiquity");
+  EXPECT_EQ(rt::getBool(provider, "configured"), std::optional(true));
+  EXPECT_EQ(rt::getString(object(provider, "health"), "state"), std::optional<std::string_view>("healthy"));
+}
+ASYNC_TEST("passive provider health keeps the unconfigured orchestrator route unavailable") {
+  rt::env::ScopedOverride credentials{{"CODEX_AUTH_JSON_B64", std::nullopt}, {"CLAUDE_API_KEY", std::nullopt}, {"CLAUDE_CODE_OAUTH_TOKEN", std::nullopt},
+    {"DEEPSEEK_API_KEY", std::nullopt}, {"LITHOS_API_KEY", std::nullopt}, {"OPENROUTER_API_KEY", std::nullopt}, {"METERED_API_KEY", std::nullopt}, {"OPENLUX_API_KEY", std::nullopt}, {"SURPLUS_API_KEY", std::nullopt}};
+  Scope scope;
+  AWAIT(payload, passive());
+  const auto& provider = object(payload, "ubiquity");
+  EXPECT_EQ(rt::getBool(provider, "configured"), std::optional(false));
+  EXPECT_EQ(rt::getString(object(provider, "health"), "state"), std::optional<std::string_view>("unknown"));
+}
 ASYNC_TEST("admin provider health includes cached quota fields without an active refresh") {
   Scope scope; seed(scope, {authEntry()}); AWAIT(payload, passive(true)); const auto& quota = object(object(payload, "metered"), "quota"); EXPECT(rt::getBool(quota, "available").has_value()); EXPECT(rt::hasOwn(quota, "balance_credits")); EXPECT(!rt::hasOwn(payload.as_object(), "removed_provider"));
 }
