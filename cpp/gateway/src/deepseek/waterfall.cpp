@@ -84,7 +84,7 @@ namespace uos::deepseek::waterfall {
     }
     return result;
   }
-  bool isDeepSeekWaterfallRetryStatus(double status) { return status >= 500 || status == 429 || status == 402 || status == 403; }
+  bool isDeepSeekWaterfallAvailabilityStatus(double status) { return status >= 500 || status == 429 || status == 408 || status == 401 || status == 402 || status == 403; }
   std::optional<std::string> deepSeekWaterfallRequestedEffort(const json::object& rawRecord) {
     const auto* reasoning = rt::getObject(rawRecord, "reasoning");
     if (reasoning) {

@@ -58,7 +58,7 @@ namespace uos::provider::presentation {
     .label = "Ubiquity",
     .tier = "gateway",
     .detail =
-      "Gateway-owned, always-current DeepSeek Flash waterfall: official DeepSeek, OpenRouter, LithosAI, Surplus, and OpenLux when they advertise the current release.",
+      "Gateway-owned, always-current DeepSeek Flash waterfall: official DeepSeek, LithosAI, OpenRouter, Surplus, and OpenLux when they advertise the current release.",
     .endpoints = {"/v1/responses"},
     .health_key = "ubiquity",
   };

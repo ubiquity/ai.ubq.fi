@@ -23,6 +23,13 @@ namespace uos::deepseek::waterfall_handler {
     std::function<bool(const waterfall::DeepSeekWaterfallProvider&)> enabled{};
     std::function<bool(const waterfall::DeepSeekWaterfallProvider&)> configured{};
   };
+  struct DeepSeekWaterfallHop {
+    waterfall::DeepSeekWaterfallProvider provider;
+    std::string model;
+  };
+  // Reads the current aliases, selection and per-key policy without dispatching.
+  // Responses re-evaluates this snapshot before attempting any hop.
+  rt::Task<std::vector<DeepSeekWaterfallHop>> eligibleDeepSeekWaterfallHops(const openai_telemetry::UsageContext* usageContext);
   rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::object rawRecord);
   rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::object rawRecord,
     ::uos::types::ResponsesRequest rawBody, const openai_telemetry::UsageContext* usageContext = nullptr);
