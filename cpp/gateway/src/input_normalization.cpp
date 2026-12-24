@@ -283,11 +283,9 @@ namespace uos::input_normalization {
       }};
     }
     json::array configuredOrchestratorModels() {
-      if (!synthetic::orchestrator::catalogConfigured()) return {};
       return {json::object{{"id", synthetic::orchestrator::MODEL_ID}, {"object", "model"}, {"created", rt::makeNumber(synthetic::orchestrator::CREATED)}, {"owned_by", "ubiquity"}}};
     }
     json::array configuredOrchestratorModelCapabilities() {
-      if (!synthetic::orchestrator::catalogConfigured()) return {};
       const auto contract = synthetic::orchestrator::catalogContract();
       return {json::object{
         {"id", synthetic::orchestrator::MODEL_ID},

@@ -118,10 +118,10 @@ namespace {
       if (cachedOnly) gemini = provider::gemini::geminiSubscriptionConfigured();
       else { auto ready = provider::gemini::geminiSubscriptionReady(); gemini = co_await std::move(ready); }
     }
+    const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selected);
     const bool codex = selection::isProviderEnabled("codex", selected),
       deepseek = selection::isProviderEnabled("deepseek", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), lithos = selection::isProviderEnabled("lithos", selected),
-      cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected) && provider::openrouter::readOpenRouterApiKey().has_value(),
-      orchestrator = synthetic::orchestrator::catalogEnabled(selected);
+      cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected) && provider::openrouter::readOpenRouterApiKey().has_value();
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();
     auto wl = co_await whitelist::loadCodexModelsWhitelist(database);
     rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected, false, cachedOnly)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected, cachedOnly));
@@ -162,7 +162,7 @@ namespace {
     if (deepseek) rows = models::withDeepSeekOfficialModels(std::move(rows));
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
     if (orchestrator) { co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selected, claude); rows = models::withOrchestratorModel(std::move(rows)); }
-    if (synthetic::worker::catalogEnabled(selected)) rows = models::withWorkerModel(std::move(rows), orchestrator, waterfall);
+    if (synthetic::worker::catalogEnabled(selected, orchestrator, waterfall)) rows = models::withWorkerModel(std::move(rows), orchestrator, waterfall);
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));
@@ -195,14 +195,15 @@ namespace {
       auto ready = provider::gemini::geminiSubscriptionReady();
       gemini = co_await std::move(ready);
     }
+    const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selected);
     const bool deepseek = selection::isProviderEnabled("deepseek", selected),
       lithos = selection::isProviderEnabled("lithos", selected), cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected),
-      waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), orchestrator = synthetic::orchestrator::catalogEnabled(selected);
+      waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected);
     const std::vector<provider::claude_code_models::ClaudeCodeModel> empty;
     auto configured = models::claudeCodeCodexModels(claude ? claude->models : empty);
     if (waterfall) configured = models::withDeepSeekWaterfallModel(std::move(configured));
     if (orchestrator) { co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selected, claude); configured = models::withOrchestratorModel(std::move(configured)); }
-    if (synthetic::worker::catalogEnabled(selected)) configured = models::withWorkerModel(std::move(configured), orchestrator, waterfall);
+    if (synthetic::worker::catalogEnabled(selected, orchestrator, waterfall)) configured = models::withWorkerModel(std::move(configured), orchestrator, waterfall);
     if (gemini) configured = models::withGeminiModels(std::move(configured));
     auto append = [&](const json::array& more) { for (const auto& row : more) configured.push_back(row); };
     if (deepseek) append(models::deepSeekOfficialCodexModels());
@@ -217,7 +218,7 @@ namespace {
     if (waterfall) rows = models::withDeepSeekWaterfallModel(std::move(rows));
     if (orchestrator) rows = models::withOrchestratorModel(std::move(rows));
     if (gemini) rows = models::withGeminiModels(std::move(rows));
-    if (synthetic::worker::catalogEnabled(selected)) rows = models::withWorkerModel(std::move(rows), orchestrator, waterfall);
+    if (synthetic::worker::catalogEnabled(selected, orchestrator, waterfall)) rows = models::withWorkerModel(std::move(rows), orchestrator, waterfall);
     if (lithos) rows = models::withLithosModels(std::move(rows));
     if (cerebras) rows = models::withCerebrasModels(std::move(rows));
     if (openrouter) rows = models::withOpenRouterModels(std::move(rows));

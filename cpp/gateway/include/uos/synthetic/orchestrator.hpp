@@ -4,8 +4,10 @@
 #include "uos/kv.hpp"
 #include "uos/models/family_latest.hpp"
 #include "uos/openai_telemetry.hpp"
+#include "uos/provider/claude_code_credentials.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/rt/async.hpp"
+#include "uos/rt/clock.hpp"
 #include "uos/rt/date.hpp"
 #include "uos/rt/env.hpp"
 #include "uos/rt/http.hpp"
@@ -18,6 +20,8 @@
 
 #include <algorithm>
 #include <array>
+#include <atomic>
+#include <cstdint>
 #include <cstddef>
 #include <functional>
 #include <iterator>
@@ -414,18 +418,265 @@ namespace uos::synthetic::orchestrator {
   }
 
   namespace detail {
+    inline constexpr std::size_t PIN_SHARD_COUNT = 64;
+    inline constexpr std::size_t PINS_PER_SHARD = MAX_PINS / PIN_SHARD_COUNT;
+    inline constexpr std::size_t PIN_KEY_MAX_LENGTH = 1024;
+    inline constexpr std::size_t PIN_MODEL_MAX_LENGTH = 256;
+    inline constexpr std::size_t PIN_MAX_CAS_ATTEMPTS = 16;
+    inline constexpr double PIN_REFRESH_INTERVAL_MS = 60 * 60'000;
+    inline double pinKvBudgetMs = 100;
+
     struct Pin {
       std::string model;
       double expires_at_ms;
       double touched_at_ms;
+      std::uint64_t local_sequence = 0;
+      double durable_at_ms = 0;
     };
     inline std::unordered_map<std::string, Pin> pins;
     inline std::mutex pinsMutex;
+    inline std::uint64_t pinSequence = 0;
+
     inline std::optional<std::string> nonEmpty(const std::optional<std::string_view>& value) {
       if (!value) return std::nullopt;
       auto text = rt::trim(*value);
       if (text.empty() || text.size() > 512) return std::nullopt;
       return text;
+    }
+
+    inline std::size_t pinShard(std::string_view key) {
+      std::uint64_t hash = 14695981039346656037ull;
+      for (const char byte : key) {
+        hash ^= static_cast<unsigned char>(byte);
+        hash *= 1099511628211ull;
+      }
+      return static_cast<std::size_t>(hash % static_cast<std::uint64_t>(PIN_SHARD_COUNT));
+    }
+
+    inline rt::KvKey pinShardPrefix(std::size_t shard) {
+      return rt::KvKey{"uos_ai", "orchestrator_pins", "v1", "pins", static_cast<double>(shard)};
+    }
+
+    inline rt::KvKey pinRowKey(std::size_t shard, std::string_view key) {
+      return rt::KvKey{pinShardPrefix(shard), std::string(key)};
+    }
+
+    inline rt::KvKey pinRevisionKey(std::size_t shard) {
+      return rt::KvKey{"uos_ai", "orchestrator_pins", "v1", "shard_revision", static_cast<double>(shard)};
+    }
+
+    inline std::optional<Pin> decodePersistedPin(const rt::KvValue& value) {
+      if (!value.isObject()) return std::nullopt;
+      const auto& model = value["model"];
+      const auto& expires = value["expires_at_ms"];
+      const auto& touched = value["touched_at_ms"];
+      if (!model.isString() || model.asString().empty() || model.asString().size() > PIN_MODEL_MAX_LENGTH) return std::nullopt;
+      if (!expires.isNumber() || !touched.isNumber()) return std::nullopt;
+      const double expires_at_ms = expires.asNumber();
+      const double touched_at_ms = touched.asNumber();
+      if (!rt::Number::isFinite(expires_at_ms) || !rt::Number::isFinite(touched_at_ms)) return std::nullopt;
+      return Pin{model.asString(), expires_at_ms, touched_at_ms};
+    }
+
+    inline rt::KvValue encodePersistedPin(const Pin& pin) {
+      return rt::KvValue(json::object{{"model", pin.model}, {"expires_at_ms", pin.expires_at_ms}, {"touched_at_ms", pin.touched_at_ms}});
+    }
+
+    inline void prunePinsLocked(double now_ms) {
+      for (auto it = pins.begin(); it != pins.end();) {
+        if (it->second.expires_at_ms <= now_ms) it = pins.erase(it);
+        else ++it;
+      }
+    }
+
+    inline std::uint64_t rememberPinLocked(std::string_view key, Pin pin, double now_ms) {
+      prunePinsLocked(now_ms);
+      pin.local_sequence = ++pinSequence;
+      const auto sequence = pin.local_sequence;
+      std::string owned(key);
+      auto found = pins.find(owned);
+      if (found != pins.end()) {
+        if (found->second.model == pin.model) pin.durable_at_ms = found->second.durable_at_ms;
+        pins.erase(found);
+      }
+      if (pins.size() >= MAX_PINS) {
+        auto oldest = pins.begin();
+        for (auto it = pins.begin(); it != pins.end(); ++it)
+          if (it->second.touched_at_ms < oldest->second.touched_at_ms) oldest = it;
+        if (oldest != pins.end()) pins.erase(oldest);
+      }
+      pins.insert_or_assign(std::move(owned), std::move(pin));
+      return sequence;
+    }
+
+    inline std::uint64_t rememberConversationPin(std::string_view key, Pin pin, double now_ms) {
+      if (key.empty() || key.size() > PIN_KEY_MAX_LENGTH || pin.model.empty() || pin.model.size() > PIN_MODEL_MAX_LENGTH) return 0;
+      const std::lock_guard<std::mutex> lock(pinsMutex);
+      return rememberPinLocked(key, std::move(pin), now_ms);
+    }
+
+    inline std::optional<std::string> restoreConversationPin(std::string_view key, const Pin& persisted, double now_ms) {
+      if (key.empty() || key.size() > PIN_KEY_MAX_LENGTH || persisted.model.empty() || persisted.model.size() > PIN_MODEL_MAX_LENGTH) return std::nullopt;
+      const std::lock_guard<std::mutex> lock(pinsMutex);
+      prunePinsLocked(now_ms);
+      const std::string owned(key);
+      if (const auto found = pins.find(owned); found != pins.end()) return found->second.model;
+      if (pins.size() >= MAX_PINS) {
+        auto oldest = pins.begin();
+        for (auto it = pins.begin(); it != pins.end(); ++it)
+          if (it->second.touched_at_ms < oldest->second.touched_at_ms) oldest = it;
+        if (oldest != pins.end()) pins.erase(oldest);
+      }
+      Pin restored = persisted;
+      restored.touched_at_ms = now_ms;
+      restored.local_sequence = 0;
+      restored.durable_at_ms = persisted.touched_at_ms;
+      const auto model = restored.model;
+      pins.insert_or_assign(owned, std::move(restored));
+      return model;
+    }
+
+    inline bool pinWasSuperseded(std::string_view key, std::uint64_t sequence) {
+      const std::lock_guard<std::mutex> lock(pinsMutex);
+      const auto found = pins.find(std::string(key));
+      return found != pins.end() && found->second.local_sequence > sequence;
+    }
+
+    inline bool pinOperationCancelled(std::string_view key, std::uint64_t sequence, const std::shared_ptr<std::atomic<bool>>& expired) {
+      return expired->load(std::memory_order_relaxed) || pinWasSuperseded(key, sequence);
+    }
+
+    inline void markPinDurable(std::string_view key, std::uint64_t sequence, double durable_at_ms) {
+      const std::lock_guard<std::mutex> lock(pinsMutex);
+      const auto found = pins.find(std::string(key));
+      if (found != pins.end() && found->second.local_sequence == sequence) found->second.durable_at_ms = durable_at_ms;
+    }
+
+    inline bool pinDurableRecent(std::string_view key, double now_ms) {
+      const std::lock_guard<std::mutex> lock(pinsMutex);
+      const auto found = pins.find(std::string(key));
+      return found != pins.end() && found->second.durable_at_ms > 0 &&
+             found->second.durable_at_ms + PIN_REFRESH_INTERVAL_MS > now_ms;
+    }
+
+    template <class T>
+    rt::Task<std::optional<T>> withinPinBudget(std::shared_ptr<std::atomic<bool>> expired, rt::Task<T> task) {
+      auto timeout = rt::withResolvers<T>();
+      rt::Timeout timer;
+      try {
+        timer = rt::setTimeout([expired, reject = timeout.reject] {
+          expired->store(true, std::memory_order_relaxed);
+          reject(rt::makeReason(rt::JsError("Orchestrator pin KV budget expired")));
+        }, pinKvBudgetMs);
+      } catch (...) {
+        expired->store(true, std::memory_order_relaxed);
+        co_return std::nullopt;
+      }
+      std::vector<rt::Promise<T>> racers;
+      racers.emplace_back(std::move(task));
+      racers.push_back(timeout.promise);
+      auto pending = rt::race(std::move(racers)).finally_([timer, reject = timeout.reject] {
+        rt::clearTimeout(timer);
+        reject();
+      });
+      try {
+        co_return co_await pending.wait();
+      } catch (...) {
+        co_return std::nullopt;
+      }
+    }
+
+    inline rt::Task<bool> addPersistedPin(std::shared_ptr<rt::Kv> database, std::size_t shard, rt::KvKey rowKey,
+                                          const rt::KvEntryMaybe<>& entry, const Pin& pin, std::string key,
+                                          std::uint64_t sequence, std::shared_ptr<std::atomic<bool>> expired) {
+      if (pinOperationCancelled(key, sequence, expired)) co_return false;
+      const rt::KvGetOptions readOptions{.consistency = rt::KvConsistencyLevel::strong};
+      auto revisionRead = database->get(pinRevisionKey(shard), readOptions);
+      const auto revision = co_await std::move(revisionRead);
+      if (pinOperationCancelled(key, sequence, expired)) co_return false;
+      rt::KvListOptions listOptions;
+      listOptions.limit = static_cast<double>(PINS_PER_SHARD + 1);
+      listOptions.consistency = rt::KvConsistencyLevel::strong;
+      auto listing = database->list(rt::KvListSelector{.prefix = pinShardPrefix(shard)}, listOptions);
+      const auto rows = co_await rt::kvListToArray(*listing);
+      if (pinOperationCancelled(key, sequence, expired)) co_return false;
+      auto operation = database->atomic();
+      operation->check(revision).check(entry).set(pinRevisionKey(shard), rt::KvValue(true));
+      if (rows.size() >= PINS_PER_SHARD) {
+        const rt::KvEntry<>* oldest = nullptr;
+        double oldestAt = 0;
+        for (const auto& candidate : rows) {
+          const auto decoded = decodePersistedPin(candidate.value);
+          const double at = decoded ? decoded->touched_at_ms : 0;
+          if (!oldest || at < oldestAt) { oldest = &candidate; oldestAt = at; }
+        }
+        if (oldest) operation->check(*oldest).delete_(oldest->key);
+      }
+      operation->set(rowKey, encodePersistedPin(pin), rt::KvSetOptions{.expireIn = PIN_TTL_MS});
+      const auto saved = co_await operation->commit();
+      co_return saved.ok;
+    }
+
+    inline rt::Task<bool> persistConversationPinKv(std::string key, Pin pin, std::uint64_t sequence,
+                                                   std::shared_ptr<std::atomic<bool>> expired) {
+      try {
+        if (pinOperationCancelled(key, sequence, expired)) co_return false;
+        auto opening = kv::getKv();
+        std::shared_ptr<rt::Kv> database = co_await opening.wait();
+        if (!database || pinOperationCancelled(key, sequence, expired)) co_return false;
+        const auto shard = pinShard(key);
+        const auto rowKey = pinRowKey(shard, key);
+        const rt::KvGetOptions readOptions{.consistency = rt::KvConsistencyLevel::strong};
+        for (std::size_t attempt = 0; attempt < PIN_MAX_CAS_ATTEMPTS; ++attempt) {
+          if (pinOperationCancelled(key, sequence, expired)) co_return false;
+          auto reading = database->get(rowKey, readOptions);
+          const auto entry = co_await std::move(reading);
+          if (pinOperationCancelled(key, sequence, expired)) co_return false;
+          if (!entry.versionstamp) {
+            if (co_await addPersistedPin(database, shard, rowKey, entry, pin, key, sequence, expired)) {
+              markPinDurable(key, sequence, pin.touched_at_ms);
+              co_return true;
+            }
+            continue;
+          }
+          const auto existing = decodePersistedPin(entry.value);
+          if (existing) {
+            if (existing->model == pin.model && existing->touched_at_ms + PIN_REFRESH_INTERVAL_MS > pin.touched_at_ms) {
+              markPinDurable(key, sequence, existing->touched_at_ms);
+              co_return true;
+            }
+            if (existing->touched_at_ms > pin.touched_at_ms) co_return false;
+          }
+          auto operation = database->atomic();
+          operation->check(entry).set(rowKey, encodePersistedPin(pin), rt::KvSetOptions{.expireIn = PIN_TTL_MS});
+          const auto saved = co_await operation->commit();
+          if (saved.ok) {
+            markPinDurable(key, sequence, pin.touched_at_ms);
+            co_return true;
+          }
+        }
+        co_return false;
+      } catch (...) {
+        // Pins are affinity hints; a KV failure must not fail or delay inference.
+        co_return false;
+      }
+    }
+
+    inline rt::Task<std::optional<Pin>> readPersistedPin(std::string key, double now_ms) {
+      try {
+        auto opening = kv::getKv();
+        std::shared_ptr<rt::Kv> database = co_await opening.wait();
+        if (!database) co_return std::nullopt;
+        const auto shard = pinShard(key);
+        const rt::KvGetOptions readOptions{.consistency = rt::KvConsistencyLevel::strong};
+        auto reading = database->get(pinRowKey(shard, key), readOptions);
+        const auto entry = co_await std::move(reading);
+        const auto decoded = decodePersistedPin(entry.value);
+        if (!decoded || decoded->expires_at_ms <= now_ms) co_return std::nullopt;
+        co_return *decoded;
+      } catch (...) {
+        co_return std::nullopt;
+      }
     }
   }
 
@@ -445,19 +696,45 @@ namespace uos::synthetic::orchestrator {
     return {};
   }
 
+  inline std::optional<std::string> conversationPin(std::string_view key, double now_ms);
+
+  /** Process-local first-level pin cache update. Use persistConversationPin for durable affinity. */
   inline void recordConversationPin(std::string_view key, std::string_view model, double now_ms) {
-    if (key.empty() || model.empty()) return;
-    const std::lock_guard<std::mutex> lock(detail::pinsMutex);
-    for (auto it = detail::pins.begin(); it != detail::pins.end();) {
-      if (it->second.expires_at_ms <= now_ms) it = detail::pins.erase(it);
-      else ++it;
+    detail::rememberConversationPin(key, detail::Pin{std::string(model), now_ms + PIN_TTL_MS, now_ms}, now_ms);
+  }
+
+  inline rt::Task<void> persistConversationPinOwned(std::string key, std::string model, double now_ms) {
+    if (key.empty() || key.size() > detail::PIN_KEY_MAX_LENGTH || model.empty() || model.size() > detail::PIN_MODEL_MAX_LENGTH) co_return;
+    detail::Pin pin{std::string(model), now_ms + PIN_TTL_MS, now_ms};
+    const auto sequence = detail::rememberConversationPin(key, pin, now_ms);
+    if (!sequence || detail::pinDurableRecent(key, now_ms)) co_return;
+    try {
+      // Stay inside the request task: handoff drain does not await detached KV work,
+      // and the bounded await prevents slow storage from stalling the response.
+      auto expired = std::make_shared<std::atomic<bool>>(false);
+      auto work = detail::persistConversationPinKv(std::move(key), std::move(pin), sequence, expired);
+      (void)co_await detail::withinPinBudget(std::move(expired), std::move(work));
+    } catch (...) {
+      // Pins are affinity hints; a KV failure must not fail or delay inference.
     }
-    if (detail::pins.size() >= MAX_PINS) {
-      auto oldest = detail::pins.begin();
-      for (auto it = detail::pins.begin(); it != detail::pins.end(); ++it) if (it->second.touched_at_ms < oldest->second.touched_at_ms) oldest = it;
-      detail::pins.erase(oldest);
-    }
-    detail::pins.insert_or_assign(std::string(key), detail::Pin{std::string(model), now_ms + PIN_TTL_MS, now_ms});
+  }
+
+  inline rt::Task<std::optional<std::string>> resolveConversationPinOwned(std::string key, double now_ms) {
+    if (key.empty() || key.size() > detail::PIN_KEY_MAX_LENGTH) co_return std::nullopt;
+    if (const auto cached = conversationPin(key, now_ms)) co_return cached;
+    auto expired = std::make_shared<std::atomic<bool>>(false);
+    auto work = detail::readPersistedPin(key, now_ms);
+    auto outcome = co_await detail::withinPinBudget(std::move(expired), std::move(work));
+    if (!outcome || !*outcome) co_return std::nullopt;
+    co_return detail::restoreConversationPin(key, **outcome, now_ms);
+  }
+
+  inline rt::Task<void> persistConversationPin(std::string_view key, std::string_view model, double now_ms) {
+    return persistConversationPinOwned(std::string(key), std::string(model), now_ms);
+  }
+
+  inline rt::Task<std::optional<std::string>> resolveConversationPin(std::string_view key, double now_ms) {
+    return resolveConversationPinOwned(std::string(key), now_ms);
   }
 
   inline std::optional<std::string> conversationPin(std::string_view key, double now_ms) {
@@ -476,6 +753,11 @@ namespace uos::synthetic::orchestrator {
   inline void resetPinsForTest() {
     const std::lock_guard<std::mutex> lock(detail::pinsMutex);
     detail::pins.clear();
+    detail::pinSequence = 0;
+  }
+
+  inline void setPinKvBudgetMsForTest(std::optional<double> budget_ms) {
+    detail::pinKvBudgetMs = budget_ms.value_or(100);
   }
 
   inline std::size_t pinCountForTest() {
@@ -570,20 +852,36 @@ namespace uos::synthetic::orchestrator {
     return defaultCatalogContract();
   }
 
-  inline bool catalogConfigured() {
+  inline bool codexCatalogConfigured() {
     if (codex::auth::cachedAuthPool && !codex::auth::cachedAuthPool->accounts.empty()) return true;
     if (!config::config.codexAuthJsonB64.empty()) return true;
-    return rt::env::get("CODEX_AUTH_JSON_B64") || rt::env::get("CLAUDE_CODE_OAUTH_TOKEN") || rt::env::get("CLAUDE_API_KEY");
+    return rt::env::get("CODEX_AUTH_JSON_B64").has_value();
   }
 
-  inline bool catalogEnabled(const std::optional<provider::selection::ProviderSelection>& selection) {
-    if (!catalogConfigured()) return false;
-    if (!provider::selection::isProviderEnabled("ubiquity", selection)) return false;
-    if (provider::selection::isProviderEnabled("codex", selection)) return true;
-    if (provider::selection::isProviderEnabled("claude_code", selection)) {
-      if (rt::env::get("CLAUDE_CODE_OAUTH_TOKEN") || rt::env::get("CLAUDE_API_KEY")) return true;
+  inline rt::Task<bool> claudeCatalogConfigured() {
+    if (provider::claude_code_credentials::readClaudeCodeEnvCredential()) co_return true;
+    try {
+      auto opening = kv::getKv();
+      std::shared_ptr<rt::Kv> database = co_await opening.wait();
+      if (!database) co_return false;
+      auto resolving = provider::claude_code_credentials::resolveClaudeCodeCredential(database);
+      co_return (co_await std::move(resolving)).has_value();
+    } catch (...) {
+      co_return false;
     }
-    return false;
+  }
+
+  /** One resolved configuration check for readiness views and catalog projections. */
+  inline rt::Task<bool> catalogConfiguredResolved() {
+    if (codexCatalogConfigured()) co_return true;
+    co_return co_await claudeCatalogConfigured();
+  }
+
+  inline rt::Task<bool> catalogEnabled(std::optional<provider::selection::ProviderSelection> selection) {
+    if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return false;
+    if (provider::selection::isProviderEnabled("codex", selection) && codexCatalogConfigured()) co_return true;
+    if (provider::selection::isProviderEnabled("claude_code", selection)) co_return co_await claudeCatalogConfigured();
+    co_return false;
   }
 
   struct Ranking {

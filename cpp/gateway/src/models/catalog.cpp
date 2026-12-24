@@ -162,8 +162,8 @@ namespace {
     }
     return count;
   }
-  void addOrchestratorCatalogEntries(ModelMap& models) {
-    if (!synthetic::orchestrator::catalogConfigured()) return;
+  void addOrchestratorCatalogEntries(ModelMap& models, bool configured) {
+    if (!configured) return;
     const auto contract = synthetic::orchestrator::catalogContract();
     metadata::ModelMetadataHint hint;
     hint.context_window_tokens = contract.context_window;
@@ -177,15 +177,14 @@ namespace {
     sources.provider = hint;
     addPublicModelCatalogEntry(models, std::string(synthetic::orchestrator::MODEL_ID), {"ubiquity", "ubiquity", {"/v1/responses", "/v1/chat/completions"}}, synthetic::orchestrator::CREATED, sources);
   }
-  synthetic::orchestrator::CatalogContract workerCatalogContract(const Selection& selection) {
-    return synthetic::worker::catalogContract(synthetic::orchestrator::catalogEnabled(selection),
-      deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection));
+  synthetic::orchestrator::CatalogContract workerCatalogContract(bool orchestrator, bool waterfall) {
+    return synthetic::worker::catalogContract(orchestrator, waterfall);
   }
 
-  void addWorkerCatalogEntries(ModelMap& models, const Selection& selection) {
+  void addWorkerCatalogEntries(ModelMap& models, const Selection& selection, bool orchestrator, bool waterfall) {
     namespace worker = synthetic::worker;
-    if (!worker::catalogEnabled(selection)) return;
-    const auto contract = workerCatalogContract(selection);
+    if (!worker::catalogEnabled(selection, orchestrator, waterfall)) return;
+    const auto contract = workerCatalogContract(orchestrator, waterfall);
     metadata::ModelMetadataHint hint;
     hint.context_window_tokens = contract.context_window;
     hint.max_context_window_tokens = contract.context_window;
@@ -197,18 +196,18 @@ namespace {
     addPublicModelCatalogEntry(models, std::string(worker::MODEL_ID), {"ubiquity", "ubiquity", {"/v1/responses", "/v1/chat/completions"}}, worker::CREATED, sources);
   }
 
-  void setWorkerListEntry(json::array& rows, const Selection& selection, bool capabilities) {
+  void setWorkerListEntry(json::array& rows, const Selection& selection, bool orchestrator, bool waterfall, bool capabilities) {
     namespace worker = synthetic::worker;
     for (auto row = rows.begin(); row != rows.end();) {
       row = rt::getString(*row, "id") == worker::MODEL_ID ? rows.erase(row) : row + 1;
     }
-    if (!worker::catalogEnabled(selection)) return;
+    if (!worker::catalogEnabled(selection, orchestrator, waterfall)) return;
     json::object row{{"id", worker::MODEL_ID}, {"owned_by", "ubiquity"}};
     if (!capabilities) {
       row["object"] = "model";
       row["created"] = worker::CREATED;
     } else {
-      const auto contract = workerCatalogContract(selection);
+      const auto contract = workerCatalogContract(orchestrator, waterfall);
       row["object"] = "uos.model_capabilities";
       row["display_name"] = worker::DISPLAY_NAME;
       row["upstream_provider"] = "ubiquity";
@@ -341,11 +340,13 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
   (void)co_await provider::gemini::geminiSubscriptionReady();
   auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await cm::loadCodexModelsSnapshot();
+  const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selection);
+  const bool waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection);
   std::optional<json::object> normalized; if (snapshot) if (const auto* rows = rt::getArray(*snapshot, "models"); rows && !rows->empty()) normalized = norm::normalizeModelList(json::value(*snapshot));
   json::array codexModels; if (sel::isProviderEnabled("codex", selection) && normalized) if (auto* rows = rt::getArray(*normalized, "data")) codexModels = *rows;
   auto merged = norm::withConfiguredCerebrasModel(codexModels, sel::isProviderEnabled("cerebras", selection));
   merged = norm::withConfiguredGeminiModels(merged, sel::isProviderEnabled("gemini", selection));
-  merged = norm::withConfiguredDeepSeekModels(merged, sel::isProviderEnabled("deepseek", selection)); merged = norm::withConfiguredLithosModels(merged, sel::isProviderEnabled("lithos", selection)); merged = norm::withConfiguredDeepSeekWaterfallModels(merged, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection)); merged = norm::withConfiguredOrchestratorModels(merged, synthetic::orchestrator::catalogEnabled(selection));
+  merged = norm::withConfiguredDeepSeekModels(merged, sel::isProviderEnabled("deepseek", selection)); merged = norm::withConfiguredLithosModels(merged, sel::isProviderEnabled("lithos", selection)); merged = norm::withConfiguredDeepSeekWaterfallModels(merged, waterfall); merged = norm::withConfiguredOrchestratorModels(merged, orchestrator);
   auto m = sel::isProviderEnabled("openlux", selection) ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);
   auto s = sel::isProviderEnabled("surplus", selection) ? rt::Promise(provider::surplus::fetchSurplusModels()) : rt::Promise<std::optional<provider::surplus::SurplusModelsSnapshot>>::resolve(std::nullopt);
   rt::Promise<Claude> c(enabledClaudeCatalog(selection));
@@ -374,7 +375,7 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   }
   std::vector<std::string> claudeIds;
   if (claude) for (const auto& model : claude->models) claudeIds.push_back(model.id);
-  setWorkerListEntry(merged, selection, false);
+  setWorkerListEntry(merged, selection, orchestrator, waterfall, false);
   appendFamilyLatestRows(merged, selection, wl, codexIds, claudeIds);
   auto data = codex_models_whitelist::filterWhitelistedModelList(merged, wl);
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModels() : json::array{};
@@ -410,8 +411,11 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
     metadata::ModelMetadataHint hint; hint.context_window_tokens = rt::orUndefined(model.context_window_tokens); hint.max_context_window_tokens = rt::orUndefined(model.context_window_tokens); metadata::ModelMetadataSources sources; sources.provider = hint;
     addPublicModelCatalogEntry(models, model.id, {"claude_code", "anthropic", {"/v1/responses", "/v1/chat/completions"}}, model.created, sources);
   }
-  if (synthetic::orchestrator::catalogEnabled(selection)) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
-  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models); addWorkerCatalogEntries(models, selection); const auto openrouter = addOpenRouterCatalogEntries(models);
+  const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selection);
+  const bool orchestratorConfigured = co_await synthetic::orchestrator::catalogConfiguredResolved();
+  const bool waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection);
+  if (orchestrator) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
+  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models, orchestrator || orchestratorConfigured); addWorkerCatalogEntries(models, selection, orchestrator, waterfall); const auto openrouter = addOpenRouterCatalogEntries(models);
   const auto& discovered = std::get<4>(all);
   if (discovered) {
     for (const auto& model : discovered->models) {
@@ -464,6 +468,14 @@ rt::Task<rt::Response> handlePublicModelCatalog() {
   auto kp = kv::getKv(); auto database = co_await kp.wait();
   std::optional<codex_models_whitelist::CodexModelsWhitelist> wl; if (database) wl = co_await codex_models_whitelist::loadCodexModelsWhitelist(database);
   auto selected = sel::filterCatalogEntriesByProviderSelection(catalog.models, selection);
+  // The configured route entry is visible only when a subscription provider that
+  // can serve the orchestrator is enabled, matching the exact-version, list and
+  // capabilities projections. Admin snapshots keep the configured entry.
+  if (!(co_await synthetic::orchestrator::catalogEnabled(selection))) {
+    std::erase_if(selected, [](const PublicModelCatalogEntry& entry) {
+      return std::string_view(entry.id) == synthetic::orchestrator::MODEL_ID;
+    });
+  }
   appendFamilyLatestCatalogEntries(selected, selection, wl, visibleCodexIds);
   auto data = codex_models_whitelist::filterWhitelistedModelMap(selected, wl);
   std::stable_sort(data.begin(), data.end(), [](const auto& a, const auto& b) { return rt::localeCompare(a.id, b.id) < 0; });
@@ -474,6 +486,8 @@ rt::Task<rt::Response> handleModelCapabilities() {
   openrouter_models::warmOpenRouterModels();
   try { (void)co_await codex::auth::getAuthPoolEntry(); } catch (...) {}
   (void)co_await provider::gemini::geminiSubscriptionReady(); auto selection = co_await sel::loadProviderSelectionCached(); auto snapshot = co_await fullOrRuntimeSnapshot(); json::array data;
+  const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selection);
+  const bool waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection);
   if (snapshot && sel::isProviderEnabled("codex", selection)) if (const auto* rows = rt::getArray(*snapshot, "models")) for (const auto& row : *rows) { auto entry = norm::normalizeModelCapabilitiesEntry(row); if (entry) data.push_back(*entry); }
   if (sel::isProviderEnabled("cerebras", selection)) for (auto id : provider::cerebras::CEREBRAS_MODELS) { auto row = norm::configuredCerebrasModelCapabilities(std::string(id)); if (row && !hasId(data, id)) data.push_back(*row); }
   auto m = sel::isProviderEnabled("openlux", selection) ? rt::Promise(provider::metered::fetchMeteredModels()) : rt::Promise<std::optional<provider::metered::MeteredModelsSnapshot>>::resolve(std::nullopt);
@@ -485,9 +499,9 @@ rt::Task<rt::Response> handleModelCapabilities() {
   for (const auto& row : claudeCapabilities(claude ? claude->models : empty)) if (!seen.contains(std::string(rt::getString(row, "id").value_or("")))) data.push_back(row);
   for (const auto& row : discoveryRows(std::get<0>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "metered"));
   for (const auto& row : discoveryRows(std::get<1>(all))) if (!hasId(data, rt::getString(row, "id").value_or(""))) data.push_back(discoveredModelCapabilitiesEntry(row.as_object(), "surplus"));
-  if (synthetic::orchestrator::catalogEnabled(selection)) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
+  if (orchestrator) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
   data = norm::withConfiguredGeminiCapabilities(data, sel::isProviderEnabled("gemini", selection));
-  data = norm::withConfiguredDeepSeekCapabilities(data, sel::isProviderEnabled("deepseek", selection)); data = norm::withConfiguredLithosCapabilities(data, sel::isProviderEnabled("lithos", selection)); data = norm::withConfiguredDeepSeekWaterfallCapabilities(data, deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection)); data = norm::withConfiguredOrchestratorCapabilities(data, synthetic::orchestrator::catalogEnabled(selection));
+  data = norm::withConfiguredDeepSeekCapabilities(data, sel::isProviderEnabled("deepseek", selection)); data = norm::withConfiguredLithosCapabilities(data, sel::isProviderEnabled("lithos", selection)); data = norm::withConfiguredDeepSeekWaterfallCapabilities(data, waterfall); data = norm::withConfiguredOrchestratorCapabilities(data, orchestrator);
   removeVeniceRows(data);
   if (const auto& discovered = std::get<3>(all)) {
     for (const auto& model : discovered->models) data.push_back(veniceCapabilities(model));
@@ -497,7 +511,7 @@ rt::Task<rt::Response> handleModelCapabilities() {
   if (snapshot && sel::isProviderEnabled("codex", selection)) codexIds = family_latest::snapshotModelIds(*snapshot);
   std::vector<std::string> claudeIds;
   if (claude) for (const auto& model : claude->models) claudeIds.push_back(model.id);
-  setWorkerListEntry(data, selection, true);
+  setWorkerListEntry(data, selection, orchestrator, waterfall, true);
   appendFamilyLatestRows(data, selection, wl, codexIds, claudeIds);
   auto filtered = codex_models_whitelist::filterWhitelistedModelList(data, wl); seen.clear(); for (const auto& row : filtered) seen.emplace(rt::getString(row, "id").value_or(""));
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModelCapabilities() : json::array{};

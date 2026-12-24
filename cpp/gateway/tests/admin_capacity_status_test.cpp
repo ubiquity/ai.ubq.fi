@@ -106,6 +106,20 @@ TEST("capacity reset markers use returned account slots rather than literal one 
   EXPECT(script.find("const previousCodexSources") != std::string::npos);
 }
 
+TEST("capacity refresh failures clear process-local prompt-cache warnings") {
+  const std::string script = adminScript();
+  const std::size_t start = script.find("const loadProviderCapacity = async () => {");
+  const std::size_t end = script.find("const scheduleProviderCapacityChartResize", start);
+  ASSERT(start != std::string::npos);
+  ASSERT(end != std::string::npos);
+  ASSERT(end > start);
+  const std::string refresh = script.substr(start, end - start);
+  EXPECT(refresh.find("renderPromptCacheWarnings(payload.prompt_cache_warnings)") != std::string::npos);
+  EXPECT(refresh.find("if (!response.ok || !payload) {\n      renderPromptCacheWarnings();") != std::string::npos);
+  EXPECT(refresh.find("} catch {\n    renderPromptCacheWarnings();") != std::string::npos);
+  EXPECT(script.find("if (cacheKey.split(\"?\")[0] === \"/admin/providers/capacity\" && payload) delete payload.prompt_cache_warnings;") != std::string::npos);
+}
+
 TEST("the shared account list preserves a removed selection until its provider is unchecked") {
   const std::string removed = "codex:" + std::string(64, 'a');
   const std::string configuredA = "codex:" + std::string(64, 'b');

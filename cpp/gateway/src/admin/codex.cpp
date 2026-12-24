@@ -321,6 +321,7 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
     }
   }
   (void)co_await provider::gemini::geminiSubscriptionReady();
+  const bool orchestratorConfigured = co_await synthetic::orchestrator::catalogConfiguredResolved();
   rt::OrderedMap<std::string, double> counts; for (auto id : sel::SELECTABLE_PROVIDER_IDS) counts.set(std::string(id), 0);
   for (const auto& entry : catalog.models) for (const auto& providerRow : entry.providers) if (auto* count = counts.get(providerRow.id)) ++*count;
   json::array providers;
@@ -361,7 +362,7 @@ rt::Task<rt::Response> handleAdminProviderSelectionGet(CatalogDependencies depen
     }
     providers.push_back(row);
   }
-  const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt) || synthetic::orchestrator::catalogConfigured();
+  const auto& gateway = provider::presentation::GATEWAY_PROVIDER_PRESENTATION; const bool ready = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(std::nullopt) || orchestratorConfigured;
   providers.push_back(json::object{{"id", std::string(provider::presentation::GATEWAY_PROVIDER_ID)}, {"label", gateway.label}, {"tier", gateway.tier}, {"tier_label", tierLabel(gateway.tier)}, {"detail", gateway.detail}, {"endpoints", json::value_from(gateway.endpoints)}, {"health_key", gateway.health_key}, {"model_count", *counts.get(std::string(provider::presentation::GATEWAY_PROVIDER_ID))}, {"status", ready ? "available" : "unavailable"}, {"configured", ready}, {"subscriptions", json::array{}}});
   json::array tiers; for (const auto& tier : provider::presentation::PROVIDER_TIERS) tiers.push_back(json::object{{"id", std::string(tier.id)}, {"label", std::string(tier.label)}});
   co_return http::json(200, json::object{{"ok", true}, {"data", json::object{{"providers", providers}, {"tiers", tiers}, {"selection", json::object{{"provider_ids", selection ? json::value_from(selection->provider_ids) : json::value(json::array{})}, {"updated_at_ms", selection ? selection->updated_at_ms : 0}}}, {"stale_selection_ids", json::value_from(staleSelectionIds)}, {"filter_active", sel::providerSelectionIsActive(selection)}}}}, rt::Headers{{"Cache-Control", "no-store"}});

@@ -35,11 +35,15 @@ namespace uos::models::family_latest {
     std::optional<provider::selection::ProviderSelection> selection;
     try { selection = co_await provider::selection::loadProviderSelectionCached(); } catch (...) { co_return std::nullopt; }
     if (!isProviderEligible(definition->provider, selection)) co_return std::nullopt;
+    std::optional<rt::Promise<std::optional<std::string>>> pinPromise;
+    if (!conversationKey.empty()) {
+      std::string pinKey = conversationPinKey(definition->id, conversationKey);
+      pinPromise.emplace(::uos::synthetic::orchestrator::resolveConversationPin(std::move(pinKey), rt::dateNow()));
+    }
     const auto catalogs = co_await loadEnabledProviderCatalogIds(selection);
     const auto& models = definition->provider == "codex" ? catalogs.codex : catalogs.claudeCode;
-    if (!conversationKey.empty()) {
-      const auto pinned = ::uos::synthetic::orchestrator::conversationPin(
-          conversationPinKey(definition->id, conversationKey), rt::dateNow());
+    if (pinPromise) {
+      const auto pinned = co_await pinPromise->wait();
       if (pinned && isEligiblePinnedModel(definition->provider, definition->family, *pinned, models))
         co_return ResolvedAlias{*definition, *pinned};
     }
