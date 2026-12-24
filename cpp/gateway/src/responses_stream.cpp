@@ -65,12 +65,16 @@ namespace uos::responses_stream {
 
     std::optional<ResponsesStreamEvent> parseEventBlock(const std::string& raw) {
       static const rt::Regex LINE_BREAK("\\r\\n|\\r|\\n");
-      static const rt::Regex LEADING_SPACE("^ ");
       std::vector<std::string> data;
       for (const std::string& line : rt::split(raw, LINE_BREAK)) {
         if (line.empty() || line.starts_with(':')) continue;
         if (line == "data") data.push_back("");
-        else if (line.starts_with("data:")) data.push_back(rt::replace(rt::slice(line, 5), LEADING_SPACE, ""));
+        else if (line.starts_with("data:")) {
+          // SSE removes at most one leading space after the field colon.
+          std::string_view payload = std::string_view(line).substr(5);
+          if (payload.starts_with(' ')) payload.remove_prefix(1);
+          data.emplace_back(payload);
+        }
       }
       if (data.empty()) return std::nullopt;
 

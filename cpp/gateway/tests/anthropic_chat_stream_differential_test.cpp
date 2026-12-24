@@ -10,6 +10,7 @@
 #include "uos/rt/async.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/limits.hpp"
 #include "uos/rt/memory.hpp"
 #include "uos/rt/stream.hpp"
 #include "uos/rt/test_async.hpp"
@@ -209,4 +210,23 @@ ASYNC_TEST("readAnthropicChatStream lets a ready read win over an earlier abort 
   co_await expectRun(pulled, "abortedPull", plainReason);
   const rt::Response pulledError = chunkedResponse(encoded({"data: [DONE]\n\n"}));
   co_await expectRun(pulledError, "abortedPullError", callerGone);
+}
+
+ASYNC_TEST("readAnthropicChatStream accepts a single-line chunk above the 1 MiB regex subject cap") {
+  const std::string content(1100 * 1024, 'a');
+  const json::object chunk{{"choices", json::array{json::object{{"index", 0}, {"delta", json::object{{"content", content}}}}}}};
+  const std::string wire = "data: " + rt::jsonStringify(json::value(chunk)) + "\n\ndata: [DONE]\n\n";
+  ASSERT(wire.size() > rt::limits::kRegexSubjectBytes);
+  const rt::Response response = bodyResponse(wire);
+  const json::value result = co_await run(response, nullptr);
+  const auto& frames = result.at("frames").as_array();
+  ASSERT_EQ(frames.size(), std::size_t{2});
+  const json::object* parsed = rt::getObject(frames[0], "value");
+  ASSERT(parsed);
+  const auto* choices = rt::getArray(*parsed, "choices");
+  ASSERT(choices && choices->size() == 1);
+  const json::object* delta = rt::getObject((*choices)[0], "delta");
+  ASSERT(delta);
+  EXPECT_EQ(rt::getString(*delta, "content"), std::optional<std::string_view>(content));
+  EXPECT_EQ(rt::getString(frames[1], "kind"), std::optional<std::string_view>("done"));
 }

@@ -7,6 +7,7 @@
 #include "uos/rt/clock.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/limits.hpp"
 #include "uos/rt/regex.hpp"
 #include "uos/rt/stream.hpp"
 #include "uos/rt/string.hpp"
@@ -332,6 +333,18 @@ ASYNC_TEST("Responses parser rejects one fragmented oversized SSE event and canc
   ASSERT(streamError);
   EXPECT_EQ(streamError->kind, std::string("event_too_large"));
   EXPECT_EQ(*cancelled, 1);
+}
+
+ASYNC_TEST("Responses parser accepts a single-line SSE data frame above the 1 MiB regex subject cap") {
+  const std::string text(1100 * 1024, 'a');
+  const std::string payload = rt::jsonStringify(json::object{{"type", "response.output_text.delta"}, {"delta", text}});
+  const std::string wire = "data: " + payload + "\n\ndata: {\"type\":\"response.completed\",\"response\":{\"status\":\"completed\"}}\n\n";
+  ASSERT(wire.size() > rt::limits::kRegexSubjectBytes);
+  ASSERT(wire.size() < static_cast<std::size_t>(MAX_RESPONSES_SSE_EVENT_BYTES));
+  const std::vector<ResponsesStreamEvent> events = co_await drain(chunked(wire));
+  ASSERT_EQ(events.size(), std::size_t{2});
+  EXPECT_EQ(events[0].type, std::string("response.output_text.delta"));
+  EXPECT_EQ(rt::getString(events[0].value, "delta"), std::optional<std::string_view>(text));
 }
 
 ASYNC_TEST("Responses proxy forwards only the first terminal and cancels a hanging upstream once") {

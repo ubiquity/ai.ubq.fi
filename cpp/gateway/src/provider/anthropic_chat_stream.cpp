@@ -38,12 +38,16 @@ namespace uos::provider::anthropic_chat_stream {
 
     std::optional<ChatFrame> parse(const std::string& raw) {
       static const rt::Regex LINE_BREAK("\\r\\n|\\r|\\n");
-      static const rt::Regex LEADING_SPACE("^ ");
       std::vector<std::string> data;
       std::vector<std::string> comments;
       for (const std::string& line : rt::split(raw, LINE_BREAK)) {
         if (line.starts_with(':')) comments.push_back(line);
-        if (line.starts_with("data:")) data.push_back(rt::replace(rt::slice(line, 5), LEADING_SPACE, ""));
+        if (line.starts_with("data:")) {
+          // SSE removes at most one leading space after the field colon.
+          std::string_view payload = std::string_view(line).substr(5);
+          if (payload.starts_with(' ')) payload.remove_prefix(1);
+          data.emplace_back(payload);
+        }
       }
       if (data.empty()) return comments.empty() ? std::nullopt : std::optional<ChatFrame>(ChatFrameComment{.text = join(comments, "\n")});
       const std::string joined = join(data, "\n");
