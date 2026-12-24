@@ -540,18 +540,38 @@ namespace {
 
   struct OpenRouterCatalogReset {
     OpenRouterCatalogReset() { uos::models::openrouter_models::resetOpenRouterModelsCacheForTest(); }
-    ~OpenRouterCatalogReset() { uos::models::openrouter_models::resetOpenRouterModelsCacheForTest(); }
+    ~OpenRouterCatalogReset() {
+      uos::models::openrouter_models::setOpenRouterModelsFetchForTest({});
+      uos::models::openrouter_models::resetOpenRouterModelsCacheForTest();
+    }
   };
 }
 
 ASYNC_TEST("deepseek waterfall: official HTTP 401 and Lithos HTTP 402 reach the next eligible provider") {
   h::Fixture fixture;
   ProviderEnvironment environment(true, true, true);
-  MeteredTestAccess metered;
   LithosWindowReset windows;
   OpenRouterCatalogReset catalog;
+  namespace models = uos::models::openrouter_models;
+  const auto aliases = uos::deepseek::flash_aliases::currentDeepSeekFlashAliases();
+  const auto catalogResponse = [](const std::string& model) {
+    return rt::Response::json(json::object{{"data", json::array{json::object{{"id", model}}}}});
+  };
+  models::setOpenRouterModelsFetchForTest(rt::Fetch([catalogResponse, model = aliases.models.openrouter](rt::RequestInfo, rt::RequestInit) {
+    return catalogResponse(model);
+  }));
+  access::setAllowMeteredForTest(false);
+  const auto restorePolicy = rt::scopeExit([] { access::setAllowMeteredForTest(std::nullopt); });
+  const access::Policy policy{
+    .key_id = "waterfall-authorized-fallback",
+    .allowlist = {{"deepseek", aliases.models.deepseek}, {"lithos", aliases.models.lithos},
+                  {"openrouter", aliases.models.openrouter}, {"surplus", aliases.models.surplus}},
+    .monthly_limit_microcredits = std::nullopt,
+    .updated_at_ms = rt::dateNow(),
+  };
+  co_await access::setPolicy(policy, h::kvStub);
   std::vector<std::string> requests;
-  const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit) -> rt::Response {
+  const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) -> rt::Response {
     const auto url = urlOf(input);
     if (url == uos::provider::lithos::LITHOS_CHAT_COMPLETIONS_URL) {
       requests.push_back("lithos");
@@ -563,16 +583,30 @@ ASYNC_TEST("deepseek waterfall: official HTTP 401 and Lithos HTTP 402 reach the 
     }
     if (url == uos::provider::openrouter::OPENROUTER_RESPONSES_URL) {
       requests.push_back("openrouter");
+      const auto* body = init.body ? std::get_if<std::string>(&*init.body) : nullptr;
+      EXPECT(body != nullptr);
+      if (body) {
+        const auto request = rt::jsonParse(*body);
+        EXPECT_EQ(rt::getString(request, "model"), aliases.models.openrouter);
+      }
       return servingResponse();
     }
-    if (url.starts_with("https://openrouter.ai/api/v1/models?"))
-      return rt::Response::json(json::object{{"data", json::array{json::object{{"id", "~deepseek/deepseek-flash-latest"}}}}});
     return rt::Response::json(json::object{{"data", json::array{}}});
   }));
 
   wf::DeepSeekWaterfallOptions options;
   options.selection = nullptr;
+  options.configured = [](const std::string& provider) {
+    return provider == "surplus" || waterfall::deepSeekWaterfallProviderConfigured(provider);
+  };
+  std::size_t paidDispatches = 0;
+  options.paidTail = [&](rt::Request, const json::object&, const uos::types::ResponsesRequest&, const telemetry::UsageContext*,
+                         const uos::responses_handler::ResponsesTailOptions&) -> rt::Task<rt::Response> {
+    ++paidDispatches;
+    co_return servingResponse();
+  };
   telemetry::UsageContext context;
+  context.keyId = policy.key_id;
   context.responseTelemetry = telemetry::createResponseTelemetryState();
   const auto response = co_await postWaterfall(options, &context);
   const auto output = co_await response.text();
@@ -588,6 +622,23 @@ ASYNC_TEST("deepseek waterfall: official HTTP 401 and Lithos HTTP 402 reach the 
   EXPECT(output.find("FALLBACK_ANSWER") != std::string::npos);
   EXPECT(output.find("PRIVATE_") == std::string::npos);
   EXPECT(output.find("response.failed") == std::string::npos);
+  EXPECT_EQ(paidDispatches, std::size_t{0});
+
+  // The key still allows this exact alias and a paid hop, but stale route
+  // discovery is not evidence that permits crossing that boundary.
+  models::resetOpenRouterModelsCacheForTest();
+  models::setOpenRouterModelsFetchForTest(rt::Fetch([catalogResponse](rt::RequestInfo, rt::RequestInit) {
+    return catalogResponse("fixture/unrelated");
+  }));
+  requests.clear();
+  context.responseTelemetry = telemetry::createResponseTelemetryState();
+  const auto unavailable = co_await postWaterfall(options, &context);
+  const auto unavailableOutput = co_await unavailable.text();
+  EXPECT_EQ(unavailable.status(), 503);
+  EXPECT_EQ(unavailable.headers().get("x-uos-attempted-providers"), "deepseek,lithos,openrouter");
+  EXPECT_EQ(requests, (std::vector<std::string>{"deepseek", "lithos"}));
+  EXPECT_EQ(paidDispatches, std::size_t{0});
+  EXPECT(unavailableOutput.find("deepseek_waterfall_unavailable") != std::string::npos);
   co_await h::settleHarness();
 }
 
@@ -790,9 +841,15 @@ ASYNC_TEST("deepseek waterfall: Lithos rate limits cannot reuse credentials on a
   LithosWindowReset windows;
   const auto aliases = uos::deepseek::flash_aliases::currentDeepSeekFlashAliases();
   const auto& lithos = aliases.models.lithos;
-  const auto ladder = uos::provider::lithos_rate_limits::lithosFailoverLadderFor(lithos);
+  // The waterfall's base tier has no siblings. Exercise the same production
+  // single-attempt mode independently on a tier with a real active ladder.
+  const std::string ultra = "deepseek-ai/DeepSeek-V4.1-Flash-ultra";
+  namespace limits = uos::provider::lithos_rate_limits;
+  const auto ladder = limits::lithosFailoverLadderFor(ultra);
   ASSERT(!ladder.empty());
-  uos::provider::lithos_rate_limits::lithosOpenFailoverWindow(lithos, rt::dateNow(), 60'000, ladder.front());
+  const auto now = rt::dateNow();
+  limits::lithosOpenFailoverWindow(ultra, now, 60'000, ladder.front());
+  ASSERT_EQ(limits::lithosFailoverTargetAt(ultra, now), ladder.front());
   std::vector<std::string> lithosModels;
   const rt::GlobalFetchOverride fetch(rt::Fetch([&](rt::RequestInfo input, rt::RequestInit init) -> rt::Response {
     const auto url = urlOf(input);
@@ -806,6 +863,15 @@ ASYNC_TEST("deepseek waterfall: Lithos rate limits cannot reuse credentials on a
     }
     return rt::Response::json(json::object{{"data", json::array{}}});
   }));
+  auto body = waterfallRequestBody();
+  body["model"] = ultra;
+  const uos::provider::lithos_handlers::HandleLithosResponsesOptions lithosOptions{.singleAttempt = true};
+  const auto ultraRefusal = co_await uos::provider::lithos_handlers::handleLithosResponses(
+    waterfallRequest(body), body, ultra, nullptr, lithosOptions);
+  EXPECT_EQ(ultraRefusal.status(), 429);
+  EXPECT_EQ(lithosModels, std::vector<std::string>{ultra});
+  lithosModels.clear();
+
   access::setAllowMeteredForTest(false);
   const auto restorePolicy = rt::scopeExit([] { access::setAllowMeteredForTest(std::nullopt); });
   const access::Policy policy{.key_id = "waterfall-lithos-exact-model", .allowlist = {{"lithos", lithos}}, .monthly_limit_microcredits = std::nullopt, .updated_at_ms = rt::dateNow()};

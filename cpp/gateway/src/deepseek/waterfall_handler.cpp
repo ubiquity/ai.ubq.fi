@@ -48,7 +48,10 @@ namespace {
   DeepSeekWaterfallDispatch defaultDispatchFor(DeepSeekWaterfallPaidTail paidTail) {
     return [paidTail](const DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
       if (wf::DEEPSEEK_WATERFALL_PAID_PIN.get(input.provider)) return dispatchPaidHop(paidTail, input);
-      if (input.provider == "openrouter") return provider::openrouter_handlers::handleOpenRouterResponses(input.req, input.rawRecord, input.model, input.usageContext);
+      if (input.provider == "openrouter") {
+        const provider::openrouter_handlers::OpenRouterHandlerDeps options{.gatewaySelectedModel = true};
+        return provider::openrouter_handlers::handleOpenRouterResponses(input.req, input.rawRecord, input.model, input.usageContext, options);
+      }
       if (input.provider == "lithos") {
         const provider::lithos_handlers::HandleLithosResponsesOptions options{.singleAttempt = true};
         return provider::lithos_handlers::handleLithosResponses(input.req, input.rawRecord, input.model, input.usageContext, options);
