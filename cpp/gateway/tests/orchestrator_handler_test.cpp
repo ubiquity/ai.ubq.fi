@@ -4027,3 +4027,59 @@ ASYNC_TEST("orchestrator catalog: live pool window and visibility agree across e
     co_await checkHidden();
   }
 }
+
+
+ASYNC_TEST("orchestrator catalog: a KV-backed Claude selection keeps the route visible across catalog shapes") {
+  Fixture fixture;
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  upstream.claude_models = {"claude-opus-5-6"};
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  (void)co_await selection::storeProviderSelection(fixture.store, {"ubiquity", "claude_code"});
+  selection::resetProviderSelectionCacheForTest();
+  orchestrator::resetRankingForTest();
+
+  const rt::Request catalog_request("https://ai.ubq.fi/v1/models?client_version=0.170.0");
+  const auto generation = co_await uos::catalog::store::getAuthGeneration(*fixture.store);
+  const json::array models{json::object{
+    {"slug", "gpt-6-luna"}, {"display_name", "gpt-6-luna"}, {"owned_by", "openai"},
+    {"created", 1'735'689'600.0}, {"context_window", 1'000'000.0}, {"max_context_window", 1'000'000.0},
+    {"default_reasoning_level", "medium"},
+    {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max"}}}};
+  const std::string body = rt::jsonStringify(json::object{{"client_version", "0.170.0"}, {"models", models}});
+  const bool stored = co_await uos::catalog::store::storeCodexCatalog(*fixture.store,
+    {.clientVersion = "0.170.0", .authGeneration = generation, .body = body, .fetchedAtMs = rt::dateNow()});
+  EXPECT(stored);
+  uos::catalog::store::resetCodexCatalogMemoForTest();
+
+  const auto findRow = [](const json::value& payload, std::string_view field, std::string_view key, std::string_view id) -> const json::object* {
+    const auto* rows = rt::getArray(payload, field);
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) {
+      if (rt::getString(row, key) == std::optional<std::string_view>(id)) return row.if_object();
+    }
+    return nullptr;
+  };
+
+  auto exactResponse = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+  EXPECT_EQ(exactResponse.status(), 200);
+  const auto exactPayload = co_await exactResponse.json();
+  const auto* exactRow = findRow(exactPayload, "models", "slug", orchestrator::MODEL_ID);
+  ASSERT(exactRow);
+  EXPECT_EQ(rt::getNumber(*exactRow, "context_window"), std::optional<double>(1'000'000.0));
+  EXPECT_EQ(rt::getNumber(*exactRow, "auto_compact_token_limit"), std::optional<double>(900'000.0));
+
+  auto publicResponse = co_await uos::models::catalog::handlePublicModelCatalog();
+  EXPECT_EQ(publicResponse.status(), 200);
+  const auto publicPayload = co_await publicResponse.json();
+  ASSERT(findRow(publicPayload, "data", "id", orchestrator::MODEL_ID));
+
+  auto capabilitiesResponse = co_await uos::models::catalog::handleModelCapabilities();
+  EXPECT_EQ(capabilitiesResponse.status(), 200);
+  const auto capabilitiesPayload = co_await capabilitiesResponse.json();
+  ASSERT(findRow(capabilitiesPayload, "data", "id", orchestrator::MODEL_ID));
+
+  const auto snapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+  const auto snapshotPayload = json::value_from(snapshot);
+  ASSERT(findRow(snapshotPayload, "models", "id", orchestrator::MODEL_ID));
+}

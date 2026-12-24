@@ -4,6 +4,7 @@
 #include "uos/kv.hpp"
 #include "uos/models/family_latest.hpp"
 #include "uos/openai_telemetry.hpp"
+#include "uos/provider/claude_code_credentials.hpp"
 #include "uos/provider/selection.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/date.hpp"
@@ -575,14 +576,22 @@ namespace uos::synthetic::orchestrator {
     return rt::env::get("CODEX_AUTH_JSON_B64") || rt::env::get("CLAUDE_CODE_OAUTH_TOKEN") || rt::env::get("CLAUDE_API_KEY");
   }
 
-  inline bool catalogEnabled(const std::optional<provider::selection::ProviderSelection>& selection) {
-    if (!catalogConfigured()) return false;
-    if (!provider::selection::isProviderEnabled("ubiquity", selection)) return false;
-    if (provider::selection::isProviderEnabled("codex", selection)) return true;
+  inline rt::Task<bool> catalogEnabled(const std::optional<provider::selection::ProviderSelection>& selection) {
+    if (!provider::selection::isProviderEnabled("ubiquity", selection)) co_return false;
+    if (provider::selection::isProviderEnabled("codex", selection) && catalogConfigured()) co_return true;
     if (provider::selection::isProviderEnabled("claude_code", selection)) {
-      if (rt::env::get("CLAUDE_CODE_OAUTH_TOKEN") || rt::env::get("CLAUDE_API_KEY")) return true;
+      if (provider::claude_code_credentials::readClaudeCodeEnvCredential()) co_return true;
+      try {
+        auto opening = kv::getKv();
+        std::shared_ptr<rt::Kv> kv = co_await opening.wait();
+        if (kv) {
+          auto resolving = provider::claude_code_credentials::resolveClaudeCodeCredential(kv);
+          if (co_await std::move(resolving)) co_return true;
+        }
+      } catch (...) {
+      }
     }
-    return false;
+    co_return false;
   }
 
   struct Ranking {

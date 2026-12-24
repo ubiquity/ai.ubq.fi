@@ -117,10 +117,10 @@ namespace {
       if (cachedOnly) gemini = provider::gemini::geminiSubscriptionConfigured();
       else { auto ready = provider::gemini::geminiSubscriptionReady(); gemini = co_await std::move(ready); }
     }
+    const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selected);
     const bool codex = selection::isProviderEnabled("codex", selected),
       deepseek = selection::isProviderEnabled("deepseek", selected), waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), lithos = selection::isProviderEnabled("lithos", selected),
-      cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected) && provider::openrouter::readOpenRouterApiKey().has_value(),
-      orchestrator = synthetic::orchestrator::catalogEnabled(selected);
+      cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected) && provider::openrouter::readOpenRouterApiKey().has_value();
     auto kvp = kv::getKv(); auto database = co_await kvp.wait();
     auto wl = co_await whitelist::loadCodexModelsWhitelist(database);
     rt::Promise<Paid> paidTask(enabledPaidCatalogSources(selected, false, cachedOnly)); rt::Promise<Claude> claudeTask(enabledClaudeCatalog(selected, cachedOnly));
@@ -193,9 +193,10 @@ namespace {
       auto ready = provider::gemini::geminiSubscriptionReady();
       gemini = co_await std::move(ready);
     }
+    const bool orchestrator = co_await synthetic::orchestrator::catalogEnabled(selected);
     const bool deepseek = selection::isProviderEnabled("deepseek", selected),
       lithos = selection::isProviderEnabled("lithos", selected), cerebras = selection::isProviderEnabled("cerebras", selected), openrouter = selection::isProviderEnabled("openrouter", selected),
-      waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected), orchestrator = synthetic::orchestrator::catalogEnabled(selected);
+      waterfall = deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selected);
     const std::vector<provider::claude_code_models::ClaudeCodeModel> empty;
     auto configured = models::claudeCodeCodexModels(claude ? claude->models : empty);
     if (waterfall) configured = models::withDeepSeekWaterfallModel(std::move(configured));
