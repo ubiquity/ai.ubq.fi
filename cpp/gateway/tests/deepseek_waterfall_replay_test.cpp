@@ -808,6 +808,18 @@ ASYNC_TEST("deepseek waterfall: HTTP 5xx is not retried and cancellation stops a
   EXPECT_EQ(deadline.status(), 503);
   EXPECT_EQ(calls, (std::vector<std::string>{"deepseek"}));
   EXPECT_EQ(context.responseTelemetry->inStreamRetries, 0u);
+
+  calls.clear();
+  auto nullContextDeadline = scriptedOptions([&](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+    calls.push_back(input.provider);
+    ASSERT(input.usageContext && input.usageContext->responseTelemetry);
+    input.usageContext->responseTelemetry->streamTerminalType = "deadline";
+    co_return responsesFixture("resp_deadline", {streamRefusal("deepseek_upstream_stream_error")});
+  });
+  nullContextDeadline.enabled = [](const auto& provider) { return provider == "deepseek"; };
+  const auto noContext = co_await postWaterfall(nullContextDeadline, nullptr);
+  EXPECT_EQ(noContext.status(), 503);
+  EXPECT_EQ(calls, (std::vector<std::string>{"deepseek"}));
   co_await h::settleHarness();
 }
 

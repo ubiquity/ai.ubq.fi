@@ -332,6 +332,14 @@ rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::o
 rt::Task<rt::Response> handleDeepSeekWaterfallResponses(rt::Request req, json::object rawRecord, ::uos::types::ResponsesRequest rawBody,
   const openai_telemetry::UsageContext* usageContext, DeepSeekWaterfallOptions options) {
   const auto effort = wf::deepSeekWaterfallRequestedEffort(rawRecord); if (effort && !wf::isDeepSeekWaterfallReasoningLevel(*effort)) co_return unsupportedEffortResponse(*effort);
+  // Keep request-local telemetry even for direct callers without a context so a
+  // DeepSeek stream deadline is still distinguishable from a retryable failure.
+  std::optional<openai_telemetry::UsageContext> localContext;
+  if (!usageContext || !usageContext->responseTelemetry) {
+    localContext = usageContext ? *usageContext : openai_telemetry::UsageContext{};
+    localContext->responseTelemetry = openai_telemetry::createResponseTelemetryState();
+    usageContext = &*localContext;
+  }
   const auto requestSignal = req.signal();
   const auto downstreamSignal = openai::downstreamSignalFor(req, usageContext);
   const auto signal = requestSignal == downstreamSignal ? requestSignal : rt::AbortSignal::any({requestSignal, downstreamSignal});
