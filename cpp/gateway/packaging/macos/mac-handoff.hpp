@@ -22,6 +22,6 @@ namespace uos::mac_handoff {
   int supervise(const std::filesystem::path& state, const std::filesystem::path& package,
                 in_addr_t address = INADDR_ANY, std::uint16_t port = servicePort);
   int lockWriter(const std::filesystem::path& state);
-  void verifyWorkerDescriptors();
+  void verifyWorkerDescriptors(in_addr_t expectedAddress = INADDR_ANY, std::uint16_t expectedPort = servicePort);
   bool sendByte(int descriptor, char message) noexcept;
 }

@@ -176,6 +176,10 @@ EOF
         selected=$(readlink "$TEST_SERVICE_ROOT/current")
         identity=${selected##*/}
       fi
+      if [ "$identity" = "$TEST_REPO_ID" ] && [ -n "${TEST_CANDIDATE_HEALTH_DELAY:-}" ]; then
+        started=$(cat "$TEST_RESTART_STAMP")
+        [ "$(($(date +%s) - started))" -ge "$TEST_CANDIDATE_HEALTH_DELAY" ] || exit 7
+      fi
       printf 'HTTP/1.1 200 OK\r\nx-uos-git-sha: %s\r\nx-uos-deployment-id: mac-%s\r\n\r\n' "$identity" "$identity"
       printf '{"release":{"git_sha":"%s","deployment_id":"mac-%s"}}\n' "$identity" "$identity"
     fi
@@ -194,6 +198,17 @@ for line in Path(os.environ["TEST_PS_FILE"]).read_text(encoding="utf-8").splitli
         continue
     pid, ppid, uid, started, command = line.split("|", 4)
     rows.append((int(pid), int(ppid), int(uid), started, command))
+if sys.argv[1:] == ["-axo", "pid=,ppid="]:
+    marker = os.environ.get("TEST_CRASH_WORKER")
+    for pid, ppid, *_ in rows:
+        if marker:
+            crash = Path(marker)
+            if crash.exists():
+                pid += 1
+            else:
+                crash.touch()
+        print(pid, ppid)
+    raise SystemExit(0)
 pid_file = os.environ.get("TEST_DEPLOY_PID_FILE")
 if rows and pid_file and Path(pid_file).is_file():
     ancestor_uid = int(os.environ.get("TEST_PS_ANCESTOR_UID", "0"))
@@ -260,7 +275,11 @@ PY
         esac
         ;;
       kickstart)
-        [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ]
+        [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ] || exit 1
+        if [ "$2" = "-kp" ]; then
+          date +%s > "$TEST_RESTART_STAMP"
+          awk '/^[[:space:]]*pid = / {print $3; exit}' "$TEST_GATEWAY_LAUNCHCTL_FILE"
+        fi
         ;;
       *)
         [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ]
@@ -269,6 +288,7 @@ PY
     exit $?
     ;;
   sleep)
+    if [ "$*" = "0.1" ]; then exec /bin/sleep "$@"; fi
     exit 0
     ;;
   otool)
@@ -423,7 +443,7 @@ raise SystemExit("network sandbox did not deny external connection")
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="deploy mac gateway test ")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.repo = self.root / "repository with spaces"
         self.script = self.repo / "ops" / "deploy-mac-gateway.sh"
         self.home = self.root / "empty home"
@@ -441,6 +461,21 @@ raise SystemExit("network sandbox did not deny external connection")
         )
         self.script.write_text(source, encoding="utf-8")
         self.script.chmod(0o700)
+        smoke = self.repo / "cpp/gateway/packaging/macos/smoke.py"
+        smoke.parent.mkdir(parents=True)
+        smoke.write_text(r"""
+import os
+from pathlib import Path
+import sys
+
+release, flag, sha = sys.argv[1:]
+assert flag == "--expect-sha"
+assert Path(release) == Path(os.environ["TEST_SERVICE_ROOT"]) / "releases" / sha
+assert (Path(release) / "bin/uos-gateway").is_file()
+with open(os.environ["TEST_FAKE_LOG"], "ab") as log:
+    log.write(("\0".join(["smoke", release, flag, sha]) + "\0\0").encode())
+sys.exit(int(os.environ.get("TEST_SMOKE_EXIT", "0")))
+""", encoding="utf-8")
         helper = self.bin / "fixture-tool"
         helper.write_text(FAKE_TOOL, encoding="utf-8")
         helper.chmod(0o700)
@@ -472,6 +507,7 @@ raise SystemExit("network sandbox did not deny external connection")
             "TEST_LOCK_OBSERVED": str(self.observed_lock_pid),
             "TEST_DEPLOY_PID_FILE": str(self.root / "deploy-pid"),
             "TEST_BOOT_ID": "fixture-boot-id",
+            "TEST_RESTART_STAMP": str(self.root / "restart-stamp"),
         }
 
     def run_script(self, *args, overrides=None, timeout=15):
@@ -1172,7 +1208,7 @@ Path(a.output).write_bytes(b'fixture archive')
         self.assertFalse(any(event["args"][:1] == ["worktree"] for event in self.events("git")))
         self.assertFalse(self.lock.exists())
 
-    def test_listener_mismatch_restores_previous_verified_release(self):
+    def restart_fixture(self):
         previous_id = "2" * 40
         previous = self.service / "releases" / previous_id
         self.write_executable(previous / "bin" / "uos-gateway", "#!/bin/sh\nexit 0\n")
@@ -1185,16 +1221,54 @@ Path(a.output).write_bytes(b'fixture archive')
         listener.write_text(f"COMMAND PID USER\nuos-gateway {pid} owner\n", encoding="utf-8")
         gateway_launchctl = self.root / "gateway-launchctl"
         gateway_launchctl.write_text(f"pid = {pid}\n", encoding="utf-8")
-
-        result = self.run_script("--archive", archive, "--skip-admin-smoke", overrides={
+        self.ps_file.write_text(f"20000|{pid}|{os.getuid()}|fixture|gateway-worker\n", encoding="utf-8")
+        options = {
             "TEST_HEALTH_FROM_SELECTOR": "1",
-            "TEST_LISTENER_REJECT_ID": IDENTITY,
             "TEST_LSOF_LISTENER_FILE": listener,
             "TEST_GATEWAY_LAUNCHCTL_FILE": gateway_launchctl,
-        })
+            "TEST_PS_FILE": self.ps_file,
+        }
+        return previous_id, archive, options
 
+    def test_preflight_failure_leaves_selector_and_service_untouched(self):
+        previous, archive, options = self.restart_fixture()
+        result = self.run_script("--archive", archive, overrides=dict(options, TEST_SMOKE_EXIT="1"))
+        self.assertEqual(result.returncode, 1, self.read_log())
+        self.assertIn("failed its spare-port preflight", self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous)
+        self.assertEqual(len(self.events("smoke")), 1)
+        self.assertEqual(self.events("launchctl"), [])
+        self.assertEqual(self.events("curl"), [])
+        self.assertFalse((self.deploy_root / "activation.json").exists())
+
+    def test_crash_looping_candidate_rolls_back_quickly(self):
+        previous, archive, options = self.restart_fixture()
+        start = time.monotonic()
+        result = self.run_script("--archive", archive, overrides=dict(
+            options, TEST_CRASH_WORKER=self.root / "worker-restarted", TEST_CANDIDATE_HEALTH_DELAY="60"))
+        self.assertLess(time.monotonic() - start, 8)
         self.assertEqual(result.returncode, 20, self.read_log())
-        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous_id)
+        self.assertIn("candidate worker exited or restarted", self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous)
+        kicks = [item["args"][1] for item in self.events("launchctl") if item["args"][0] == "kickstart"]
+        self.assertEqual(kicks, ["-kp", "-k"])
+
+    def test_slow_healthy_restart_succeeds_within_deadline(self):
+        _, archive, options = self.restart_fixture()
+        result = self.run_script("--archive", archive, "--skip-admin-smoke",
+                                 overrides=dict(options, TEST_CANDIDATE_HEALTH_DELAY="8"), timeout=25)
+        self.assertEqual(result.returncode, 0, self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + IDENTITY)
+        self.assertIn("activation healthy", self.read_log())
+        kicks = [item["args"][1] for item in self.events("launchctl") if item["args"][0] == "kickstart"]
+        self.assertEqual(kicks, ["-kp"])
+
+    def test_listener_mismatch_restores_previous_verified_release(self):
+        previous, archive, options = self.restart_fixture()
+        result = self.run_script("--archive", archive, "--skip-admin-smoke",
+                                 overrides=dict(options, TEST_LISTENER_REJECT_ID=IDENTITY))
+        self.assertEqual(result.returncode, 20, self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous)
         self.assertEqual(json.loads((self.deploy_root / "status.json").read_text())["stage"], "rolled-back")
         self.assertIn("do not match LaunchAgent PID", self.read_log())
         kicks = [item for item in self.events("launchctl") if item["args"][0] == "kickstart"]

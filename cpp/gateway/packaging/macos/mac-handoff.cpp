@@ -433,11 +433,11 @@ namespace uos::mac_handoff {
 
   bool sendByte(int descriptor, char message) noexcept { return sendData(descriptor, &message, 1) == 1; }
 
-  void verifyWorkerDescriptors() {
+  void verifyWorkerDescriptors(in_addr_t expectedAddress, std::uint16_t expectedPort) {
     sockaddr_in address {};
     socklen_t addressSize = sizeof(address);
     require(::getsockname(listenerDescriptor, reinterpret_cast<sockaddr*>(&address), &addressSize) == 0 && address.sin_family == AF_INET &&
-              ntohs(address.sin_port) == servicePort && address.sin_addr.s_addr == htonl(INADDR_ANY) &&
+              ntohs(address.sin_port) == expectedPort && address.sin_addr.s_addr == htonl(expectedAddress) &&
               socketListening(listenerDescriptor),
             "invalid inherited Mac gateway listener");
     sockaddr_storage peer {};

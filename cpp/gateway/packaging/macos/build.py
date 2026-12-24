@@ -207,17 +207,6 @@ def build(work, output, jobs):
         reported = capture(str(target), "--version", env=env)
         if reported != f"uos-gateway {commit}":
             raise ValueError(f"{name} does not report the packaged Git commit: {reported}")
-        if name == "uos-gateway":
-            # a version-only binary still reports correctly while being unable to serve, so probe the
-            # owner-local service entrypoint explicitly. the arguments are deliberately invalid: the
-            # binary must reject the arguments rather than reject the flag itself.
-            probe = subprocess.run([str(target), "--mac-service", "/nonexistent", "/nonexistent"],
-                                   cwd=ROOT, env=env, text=True, capture_output=True, timeout=30)
-            probe_output = probe.stdout + probe.stderr
-            if "expected exactly --runtime-manifest" in probe_output:
-                raise ValueError(f"{name} is version-only; it has no --mac-service entrypoint and cannot serve")
-            if probe.returncode == 0 or "Native macOS service refused" not in probe_output:
-                raise ValueError(f"{name} --mac-service did not reach the native macOS service: {probe_output.strip()}")
 
     assets = capture("git", "ls-files", "-z", "--", "static/", "favicon.png", "favicon-32.png", env=env)
     for relative in assets.rstrip("\0").split("\0"):
@@ -235,6 +224,7 @@ def build(work, output, jobs):
     with tempfile.TemporaryDirectory(prefix=".uos-gateway.", dir=output.parent) as scratch:
         archive = Path(scratch) / output.name
         archive_tree(stage, archive, int(epoch))
+        run(sys.executable, "-I", "-B", Path(__file__).with_name("smoke.py"), archive, "--expect-sha", commit, env=env)
         if source_identity(env) != [commit, tree, epoch]:
             raise ValueError("Source identity changed during packaging")
         os.link(archive, output)

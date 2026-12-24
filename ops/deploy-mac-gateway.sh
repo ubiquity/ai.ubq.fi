@@ -913,7 +913,7 @@ if [ "$CODEX_ONLY" = 1 ]; then
   exit "$codex_rc"
 fi
 
-for tool in git python3 curl tar shasum launchctl lsof codesign otool; do
+for tool in git python3 curl tar shasum launchctl lsof codesign otool ps; do
   command -v "$tool" >/dev/null 2>&1 || die "missing required tool: $tool"
 done
 if [ -z "$ARCHIVE_OVERRIDE" ]; then
@@ -1174,6 +1174,11 @@ if [ "$DRY_RUN" = 1 ]; then
   exit 0
 fi
 
+write_status preflight
+line "testing installed release on a spare loopback port: $release"
+python3 -I -B "$ROOT/cpp/gateway/packaging/macos/smoke.py" "$release" --expect-sha "$identity" \
+  || die "installed release failed its spare-port preflight"
+
 write_status activate
 current_target=$(readlink "$SERVICE/current" 2>/dev/null || true)
 new_target="releases/$identity"
@@ -1279,6 +1284,63 @@ verify_listener() {
   line "listener PID(s) $pids do not match LaunchAgent PID $pid and its active worker" >&2
   return 1
 }
+
+restart_worker_pid() {
+  ps -axo pid=,ppid= | awk -v supervisor="$1" '$2 == supervisor {print $1}'
+}
+
+watch_restart() {
+  local expected="$1" supervisor worker="" observed
+  supervisor=$(launchctl kickstart -kp "$JOB") || return 1
+  case "$supervisor" in
+    ''|*[!0-9]*) line "kickstart did not identify the candidate supervisor"; return 1 ;;
+  esac
+  while kill -0 "$supervisor" 2>/dev/null; do
+    observed=$(restart_worker_pid "$supervisor") || return 1
+    if [ -n "$worker" ] && [ "$observed" != "$worker" ]; then
+      line "candidate worker exited or restarted"
+      return 1
+    fi
+    if [ -n "$observed" ]; then
+      case "$observed" in
+        *[!0-9]*) line "candidate supervisor has multiple children"; return 1 ;;
+      esac
+      worker="$observed"
+      if health_has "$expected"; then
+        verify_listener "$expected" || return 1
+        if [ "$(launch_agent_pid)" = "$supervisor" ] && [ "$(restart_worker_pid "$supervisor")" = "$worker" ]; then
+          return 0
+        fi
+        line "candidate supervisor or worker exited or restarted during health verification"
+        return 1
+      fi
+    fi
+    sleep 0.1
+  done
+  line "candidate supervisor exited or restarted"
+  return 1
+}
+
+restart_healthy() (
+  # Bound kickstart, process checks and health verification under one deadline.
+  export JOB SERVICE HEALTH_URL handoff_pid
+  export -f line launch_agent_pid health_has handoff_command verify_listener restart_worker_pid watch_restart
+  python3 - "$1" <<'PYRESTART'
+import os
+import signal
+import subprocess
+import sys
+
+with subprocess.Popen(["/bin/bash", "-o", "pipefail", "-c", 'watch_restart "$1"', "watch-restart", sys.argv[1]],
+                      start_new_session=True) as monitor:
+    try:
+        sys.exit(monitor.wait(timeout=20))
+    except subprocess.TimeoutExpired:
+        os.killpg(monitor.pid, signal.SIGKILL)
+        print("candidate did not verify health within 20 seconds", file=sys.stderr)
+        sys.exit(1)
+PYRESTART
+)
 
 handoff_capable() {
   local probe
@@ -1404,8 +1466,7 @@ if [ "$current_target" = "$new_target" ]; then
   fi
   if [ -z "$handoff_pid" ]; then
     line "current release is not healthy; restarting it"
-    launchctl kickstart -k "$JOB" || line "kickstart returned nonzero"
-    if wait_health "$identity" 180 && verify_listener "$identity"; then
+    if restart_healthy "$identity"; then
       line "healthy identity=$identity"
       DEPLOY_SUCCESS=1
       write_status success
@@ -1448,22 +1509,14 @@ if [ -n "$handoff_pid" ]; then
     fi
     die "handoff failed and the previous release could not be verified"
   fi
-  health_timeout=5
+  if ! wait_health "$identity" 5 || ! verify_listener "$identity"; then rollback; fi
 else
   temp=$(make_link "$new_target") || die "cannot create activation selector"
   cas_link "$current_target" "$temp" || die "activation CAS failed; current changed during deploy"
   line "current switched new=$new_target previous=$previous_target"
-  if ! launchctl kickstart -k "$JOB"; then
-    line "initial kickstart returned nonzero; waiting for health anyway"
-  fi
-  health_timeout=180
+  if ! restart_healthy "$identity"; then rollback; fi
 fi
-
-if wait_health "$identity" "$health_timeout" && verify_listener "$identity"; then
-  line "activation healthy sha=$identity"
-else
-  rollback
-fi
+line "activation healthy sha=$identity"
 
 run_codex_sync_after_gateway
 admin_status="skipped"

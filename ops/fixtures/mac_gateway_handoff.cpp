@@ -28,7 +28,8 @@ namespace {
   void insert(sqlite3* db, const std::string& statement) {
     if (sqlite3_exec(db, statement.c_str(), nullptr, nullptr, nullptr) != SQLITE_OK) throw std::runtime_error(sqlite3_errmsg(db));
   }
-  int work(const fs::path& state, const fs::path& package) {
+  int work(const fs::path& state, const fs::path& package, std::uint16_t port) {
+    uos::mac_handoff::verifyWorkerDescriptors(INADDR_LOOPBACK, port);
     const auto identity = package.filename().string();
     if (identity.front() == '3') return 0;
     const int writer = uos::mac_handoff::lockWriter(state);
@@ -104,10 +105,11 @@ namespace {
 int main(int argc, char** argv) {
   try {
     if (argc != 4) return 64;
-    if (std::string_view(argv[1]) == uos::mac_handoff::workerArgument) return work(argv[2], argv[3]);
-    const char* port = std::getenv("HANDOFF_PORT");
-    if (!port) return 64;
-    return uos::mac_handoff::supervise(argv[2], argv[3], INADDR_LOOPBACK, static_cast<std::uint16_t>(std::stoi(port)));
+    const char* configured = std::getenv("HANDOFF_PORT");
+    if (!configured) return 64;
+    const auto port = static_cast<std::uint16_t>(std::stoi(configured));
+    if (std::string_view(argv[1]) == uos::mac_handoff::workerArgument) return work(argv[2], argv[3], port);
+    return uos::mac_handoff::supervise(argv[2], argv[3], INADDR_LOOPBACK, port);
   } catch (const std::exception& error) {
     std::fprintf(stderr, "%s\n", error.what());
     return 1;

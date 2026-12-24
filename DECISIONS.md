@@ -8,6 +8,10 @@ The worker ranks eligible subscriptions before metered candidates. It can enter 
 
 Comparable recent delivery observations take precedence over cold estimates within the same funding tier. Billed costs count only in complete, same-unit comparisons of metered routes. Subscription use consumes capacity and time, which remain opportunity costs with no billed-token estimate. A delivered request or grouped Codex turn is a proxy for useful completion. The gateway does not measure task correctness or assign a monetary value to subscription quota. Terminal telemetry records the evidence, decision, and verified serving route without raw prompts or grouping identifiers.
 
+## 2026-12-24 — Mac packages must pass a spare-port handoff
+
+CI tests the extracted macOS package before publication. The deploy script tests the exact installed release before activation. Both use the same smoke script, a private empty KV database and a sandboxed loopback listener. The smoke checks the health identity and a worker replacement under continuous probes. Restart-based activation has 20 seconds to verify the candidate and rolls back sooner when the monitored supervisor or worker exits or changes. Rollback keeps its existing recovery window. [Release verification](cpp/gateway/docs/RELEASES.md)
+
 ## 2026-12-24 — Mac upgrades retain the supervisor's listener
 
 The existing Mac LaunchAgent runs one supervisor that keeps port 7999 bound across compatible worker upgrades. The current worker drains active requests and closes durable state before the candidate can acquire the writer lock. A busy worker keeps serving, and a failed candidate restores the previous release on the retained socket. The first installation over a legacy process still requires a restart. The Mac procedure records when a deployment can use the listener handoff. [Runtime](cpp/gateway/docs/RUNTIME.md#mac-listener-handoff)

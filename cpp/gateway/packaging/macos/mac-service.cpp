@@ -31,6 +31,7 @@
 #include <sys/stat.h>
 #include <unistd.h>
 
+#include <charconv>
 #include <cstdio>
 #include <cstdlib>
 #include <exception>
@@ -40,6 +41,7 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
+#include <system_error>
 #include <utility>
 #include <vector>
 
@@ -72,6 +74,17 @@ namespace {
     const fs::path database = state / uos::storage::kv::BUN_KV_DATABASE_PATH;
     if (::lstat(database.c_str(), &info) != 0 || !S_ISREG(info.st_mode) || info.st_uid != ::getuid() || (info.st_mode & 0077) != 0)
       refuse("KV database must be an owner-private regular file: " + database.string());
+  }
+
+  std::uint16_t macServicePort() {
+    const char* configured = std::getenv("UOS_MAC_SERVICE_TEST_PORT");
+    if (!configured) return handoff::servicePort;
+    const std::string_view value(configured);
+    std::uint16_t port = 0;
+    const auto end = value.data() + value.size();
+    const auto [parsed, error] = std::from_chars(value.data(), end, port);
+    if (error != std::errc{} || parsed != end || port == 0 || port == handoff::servicePort) refuse("invalid UOS_MAC_SERVICE_TEST_PORT");
+    return port;
   }
 
   rt::Task<void> watchHandoff(asio::posix::stream_descriptor& channel, http::HttpServer server, rt::Promise<void> startup,
@@ -117,7 +130,7 @@ namespace {
     }
   }
 
-  uos::rt::Task<void> serveMac(std::string databasePath, bool inherited, char retirementAck) {
+  uos::rt::Task<void> serveMac(std::string databasePath, bool inherited, char retirementAck, std::uint16_t port) {
     auto opening = uos::storage::kv::openKv(std::move(databasePath));
     std::shared_ptr<uos::rt::Kv> store = co_await std::move(opening);
     uos::kv::initializeKv(store);
@@ -157,12 +170,12 @@ namespace {
       co_await std::move(enablingCacheWarnings);
 
       http::ServeHttpOptions options;
-      options.hostname = std::string("0.0.0.0");
-      options.port = static_cast<double>(handoff::servicePort);
+      options.hostname = std::string(port == handoff::servicePort ? "0.0.0.0" : "127.0.0.1");
+      options.port = static_cast<double>(port);
       if (inherited) options.inheritedListener = handoff::listenerDescriptor;
       options.applicationChatBodyRejection = true;
-      options.onListen = [](const http::NetAddr& address) {
-        uos::auth::local_admin::configureMacLocalAdminAuthBypassForListener(http::Addr(address));
+      options.onListen = [port](const http::NetAddr& address) {
+        if (port == handoff::servicePort) uos::auth::local_admin::configureMacLocalAdminAuthBypassForListener(http::Addr(address));
         uos::serve::application.onListen(address);
       };
       options.upgrade = [](uos::rt::Request request, upgrade::UpgradeInfo info) {
@@ -265,8 +278,10 @@ int uosMacServiceMain(int argc, char** argv) {
     const std::string_view mode(argv[1]);
     const bool safeProtocol = mode == handoff::workerArgument;
     const bool inherited = safeProtocol || mode == handoff::legacyWorkerArgument;
-    if (inherited) handoff::verifyWorkerDescriptors();
-    else if (package.parent_path() == state / ".data/cpp-gateway/releases") return handoff::supervise(state, package);
+    const auto port = macServicePort();
+    const auto address = port == handoff::servicePort ? INADDR_ANY : INADDR_LOOPBACK;
+    if (inherited) handoff::verifyWorkerDescriptors(address, port);
+    else if (package.parent_path() == state / ".data/cpp-gateway/releases") return handoff::supervise(state, package, address, port);
     const int writerDescriptor = handoff::lockWriter(state);
     const auto releaseWriter = rt::scopeExit([writerDescriptor] { (void)::close(writerDescriptor); });
     uos::rt::process::setArgv(argc, argv);
@@ -278,7 +293,7 @@ int uosMacServiceMain(int argc, char** argv) {
     uos::rt::loop().setUncaughtPolicy(uos::rt::UncaughtPolicy::report);
 
     auto serving = serveMac((state / uos::storage::kv::BUN_KV_DATABASE_PATH).string(), inherited,
-                            safeProtocol ? handoff::safeRetirement : handoff::draining);
+                            safeProtocol ? handoff::safeRetirement : handoff::draining, port);
     uos::rt::blockOn(std::move(serving));
     return uos::rt::process::exitStatus();
   } catch (...) {

@@ -12,8 +12,7 @@ owner-local `--mac-service` entrypoint described below.
    build. The workflow is available on `development`, the default branch. To build a tagged commit, push a
    tag beginning with `cpp-gateway-v`, for example `cpp-gateway-v0.1.0`, pointing to a commit containing the workflow.
 2. Open the run and check the commit shown at the top. Wait for your platform's job to succeed. The Linux job checks
-   the package in Debian 12 and 13 containers. The macOS job runs the runtime tests, checks the extracted gateway's
-   offline version command, and confirms the package reached its `--mac-service` entrypoint.
+   the package in Debian 12 and 13 containers. The macOS job runs the runtime tests, checks the extracted gateway's offline version, and requires the packaged service to start and hand over under continuous health probes.
 3. On that run's **Summary** page, download `uos-gateway-linux-arm64` or `uos-gateway-macos-arm64` from **Artifacts**.
    Unzip the download to find the `.tar.gz` archive and `SHA256SUMS`. The Linux download also includes `proof.log`.
    Download each platform into its own directory so its checksum file stays with the correct archive.
@@ -112,16 +111,14 @@ printf '%s\n' "$release"
 `VERSION` lists the minimum macOS version. Check for an ARM64 Mach-O executable and compare the full
 commit printed by `--version` with `gitCommit` in `VERSION`. Save the printed directory for rollback.
 
-`--version` proves provenance, not that the package can serve, so also confirm the service entrypoint is present
-before selecting this release. The deliberately invalid paths must be refused by the native macOS service parser:
+From the source checkout, run the same spare-port smoke used by CI before selecting the release. It accepts either the extracted release directory or its archive.
 
 ```sh
-"$release/bin/uos-gateway" --mac-service /nonexistent /nonexistent
+python3 -I -B cpp/gateway/packaging/macos/smoke.py "$release"
 ```
 
-Expect `Native macOS service refused: state root is not a canonical directory: /nonexistent` and exit status 1.
-If the command instead prints `expected exactly --runtime-manifest`, the package is version-only and cannot serve on
-this host; keep your existing service on its supported release and select a package that passes this check.
+The smoke checks the packaged health identity, keeps the supervisor PID through a worker handoff, and shuts down the temporary service. The deploy script runs the smoke again on the exact installed release before activation.
+
 [Known Darwin boundaries](MACOS.md)
 
 ## Roll back
