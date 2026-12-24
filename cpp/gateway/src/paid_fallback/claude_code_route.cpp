@@ -184,6 +184,10 @@ namespace uos::paid_fallback::claude_code_route {
       return options.usageContext && options.usageContext->claudeOAuthOnly;
     }
 
+    bool credentialAllowed(const SubscriptionOptions& options, const PoolState& state) {
+      return !workerRequiresOAuth(options) || state.account.credential.kind == "oauth";
+    }
+
     telemetry::RoutedResponsesUpstream workerOAuthUnavailable() {
       return claudeLocalError(claude::ClaudeCodeError(
         "The worker requires an OAuth-backed Claude subscription.", "claude_code_worker_subscription_unavailable", 503));
@@ -294,13 +298,16 @@ namespace uos::paid_fallback::claude_code_route {
       const std::optional<provider::selection::ProviderSelection>& selection) {
       const double nowMs = rt::dateNow();
       std::optional<double> until;
+      bool anyAllowed = false;
       for (const auto& state : view.states) {
-        if (!accountEligible(selection, state)) continue;
+        if (!accountEligible(selection, state) || !credentialAllowed(options, state)) continue;
+        anyAllowed = true;
         const auto proof = quota::claudeCodePoolProofForModel(state.quota, state.account, options.model, nowMs);
         if (proof && proof->kind == "quota_exhausted")
           until = std::min(until.value_or(proof->expires_at_ms), proof->expires_at_ms);
       }
       if (until) return claudeQuotaUnavailable(until);
+      if (workerRequiresOAuth(options) && !anyAllowed) return workerOAuthUnavailable();
       return claudeLocalError(claude::ClaudeCodeError("No eligible Claude subscription is available.", "claude_code_unavailable", 503));
     }
 
@@ -309,20 +316,22 @@ namespace uos::paid_fallback::claude_code_route {
       rt::Promise<PoolView> loading(poolView(store, options.model, options.env));
       const auto view = co_await loading.wait();
       if (!view.fresh) co_return PoolChoice{};
-      if (workerRequiresOAuth(options) && std::any_of(view.states.begin(), view.states.end(), [&](const auto& state) {
-            return accountEligible(selection, state) && state.account.credential.kind != "oauth";
-          })) co_return PoolChoice{.unavailable = workerOAuthUnavailable()};
       const auto active = std::find_if(view.states.begin(), view.states.end(), [&](const auto& state) { return state.account.account_id == view.roster.active_account_id; });
       const bool activeEligible = active != view.states.end() && accountEligible(selection, *active);
-      if (activeEligible && !hasProof(*active, options.model)) co_return PoolChoice{.state = *active};
+      if (activeEligible && !hasProof(*active, options.model)) {
+        // A worker's credential restriction cannot displace a healthy global active account.
+        if (!credentialAllowed(options, *active)) co_return PoolChoice{.unavailable = workerOAuthUnavailable()};
+        co_return PoolChoice{.state = *active};
+      }
       const auto next = std::find_if(view.states.begin(), view.states.end(), [&](const auto& candidate) {
-        return accountEligible(selection, candidate) && !hasProof(candidate, options.model);
+        return accountEligible(selection, candidate) && credentialAllowed(options, candidate) && !hasProof(candidate, options.model);
       });
       if (next == view.states.end()) co_return PoolChoice{.unavailable = unavailablePoolResponse(view, options, selection)};
       std::optional<accounts::ClaudeCodeAccountBinding> expected;
       if (active != view.states.end()) expected = active->account;
+      const auto workerGeneration = workerRequiresOAuth(options) ? std::optional(view.roster.active_generation) : std::nullopt;
       rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id,
-        activeEligible ? "authoritative_unavailability" : "account_not_eligible", expected));
+        activeEligible ? "authoritative_unavailability" : "account_not_eligible", expected, workerGeneration));
       const bool selected = co_await selecting.wait(); (void)selected;
       co_return PoolChoice{};
     }
@@ -334,28 +343,30 @@ namespace uos::paid_fallback::claude_code_route {
       rt::Promise<PoolView> reloading(poolView(store, options.model, options.env));
       const auto latest = co_await reloading.wait();
       if (!latest.fresh) co_return std::string("preserve");
-      if (workerRequiresOAuth(options) && std::any_of(latest.states.begin(), latest.states.end(), [&](const auto& candidate) {
-            return accountEligible(selection, candidate) && candidate.account.credential.kind != "oauth";
-          })) co_return std::string("preserve");
-      const auto anyEligible = [&] {
-        return std::any_of(latest.states.begin(), latest.states.end(), [&](const auto& candidate) { return accountEligible(selection, candidate); });
+      const auto eligible = [&](const PoolState& candidate) {
+        return accountEligible(selection, candidate) && credentialAllowed(options, candidate);
       };
-      if (!anyEligible()) co_return std::string("paid");
+      const auto anyEligible = [&] {
+        return std::any_of(latest.states.begin(), latest.states.end(), eligible);
+      };
+      if (!anyEligible()) co_return std::string(workerRequiresOAuth(options) ? "preserve" : "paid");
       const auto allEligibleExhausted = [&] {
         bool found = false;
         for (const auto& candidate : latest.states)
-          if (accountEligible(selection, candidate)) {
+          if (eligible(candidate)) {
             found = true;
             if (!hasProof(candidate, options.model)) return false;
           }
         return found;
       };
-      if (allEligibleExhausted()) co_return std::string("paid");
+      if (allEligibleExhausted()) co_return std::string(workerRequiresOAuth(options) ? "preserve" : "paid");
       const auto next = std::find_if(latest.states.begin(), latest.states.end(), [&](const auto& candidate) {
-        return accountEligible(selection, candidate) && !hasProof(candidate, options.model);
+        return eligible(candidate) && !hasProof(candidate, options.model);
       });
       if (next == latest.states.end()) co_return std::string("preserve");
-      rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id, "authoritative_unavailability", account));
+      const auto workerGeneration = workerRequiresOAuth(options) ? std::optional(latest.roster.active_generation) : std::nullopt;
+      rt::Promise<bool> selecting(accounts::selectClaudeCodeAccount(store, next->account.account_id,
+        "authoritative_unavailability", account, workerGeneration));
       const bool selected = co_await selecting.wait();
       co_return std::string(selected ? "retry" : "preserve");
     }
@@ -363,7 +374,7 @@ namespace uos::paid_fallback::claude_code_route {
       SubscriptionOptions options, std::shared_ptr<RequestLifetime> lifetime,
       std::optional<provider::selection::ProviderSelection> selection) {
       const auto account = state.account;
-      if (!accountEligible(selection, state)) co_return std::nullopt;
+      if (!accountEligible(selection, state) || !credentialAllowed(options, state)) co_return std::nullopt;
       if (lifetime->attempted.contains(account.account_id)) co_return SubscriptionAttempt{claudeLocalError(claude::ClaudeCodeError(
         "Claude account selection changed during the request.", "claude_code_upstream_unreachable", 409))};
       lifetime->attempted.insert(account.account_id);
@@ -412,7 +423,7 @@ namespace uos::paid_fallback::claude_code_route {
       for (int iteration = 0; iteration < 34; ++iteration) {
         rt::Promise<PoolChoice> choosing(choosePoolAccount(store, options, selection));
         const auto choice = co_await choosing.wait();
-        if (choice.unavailable) co_return SubscriptionAttempt{*choice.unavailable, true};
+        if (choice.unavailable) co_return SubscriptionAttempt{*choice.unavailable, !workerRequiresOAuth(options)};
         if (!choice.state) continue;
         rt::Promise<std::optional<SubscriptionAttempt>> serving(servePoolAccount(store, *choice.state, body, options, lifetime, selection));
         const auto result = co_await serving.wait();

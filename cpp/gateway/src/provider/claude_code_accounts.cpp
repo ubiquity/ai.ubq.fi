@@ -445,13 +445,15 @@ namespace uos::provider::claude_code_accounts {
     return updateClaudeCodeAccount(std::move(kv), std::move(input), claude_code::ClaudeCodeEnvLookup());
   }
 
-  rt::Task<bool> selectClaudeCodeAccount(std::shared_ptr<rt::Kv> kv, std::string accountId, std::string reason, std::optional<ClaudeCodeAccountBinding> expected) {
+  rt::Task<bool> selectClaudeCodeAccount(std::shared_ptr<rt::Kv> kv, std::string accountId, std::string reason, std::optional<ClaudeCodeAccountBinding> expected, std::optional<std::uint64_t> workerOAuthGeneration) {
     for (int attempt = 0; attempt < MAX_CAS_ATTEMPTS; attempt++) {
       const rt::KvEntryMaybe<> entry = co_await kv->get(CLAUDE_CODE_ACCOUNTS_KEY, STRONG);
       const std::optional<ClaudeCodeAccountStore> store = parseClaudeCodeAccountStore(entry.value);
       if (!store) co_return false;
       const ClaudeCodeAccountBinding* target = findAccount(*store, accountId);
       if (target == nullptr || target->disabled) co_return false;
+      if (workerOAuthGeneration &&
+          (store->active_generation != *workerOAuthGeneration || target->credential.kind != "oauth")) co_return false;
       if (expected) {
         if (store->active_account_id != std::optional<std::string>(expected->account_id)) co_return false;
         rt::Promise<bool> checking(isClaudeCodeAccountCurrent(kv, *expected));
