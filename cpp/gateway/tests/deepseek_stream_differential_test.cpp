@@ -159,21 +159,32 @@ ASYNC_TEST("mixed SSE line endings survive every byte split without splitting a 
 
 ASYNC_TEST("large mixed-ending DeepSeek SSE frames below the 4 MiB bound are accepted and hostile frames still fail") {
   CredentialScope isolation;
-  const json::object value{{"id", "fixture"}, {"created", 0},
-                           {"choices", json::array{json::object{{"index", 0},
-                                                                {"delta", json::object{{"content", "hi"}}},
-                                                                {"finish_reason", nullptr}}}}};
-  const std::string payload = rt::jsonStringify(json::value(value));
-  const std::size_t choices = payload.find("\"choices\"");
-  ASSERT(choices != std::string::npos);
-  // Keep every SSE line below 1 MiB while the whole frame stays above 1 MiB and
-  // below the 4 MiB frame bound. The newlines are JSON whitespace between tokens.
-  std::string frame = "data: " + payload.substr(0, choices);
-  for (int line = 0; line < 1000; ++line) frame += "\ndata: " + std::string(1100, ' ');
-  frame += "\ndata: " + payload.substr(choices);
-  ASSERT(frame.size() > rt::limits::kRegexSubjectBytes);
-  ASSERT(frame.size() < static_cast<std::size_t>(uos::deepseek::index::MAX_DEEPSEEK_SSE_FRAME_BYTES));
-  for (const std::string ending : {"\n\n", "\r\r", "\r\n\r\n", "\r\n\n", "\n\r\n", "\r\n\r", "\n\r", "\r\r\n"}) {
+  const std::size_t singleLineBytes = 1100 * 1024;
+  const std::string singleContent(singleLineBytes, 'a');
+  const json::object singleValue{{"id", "fixture"}, {"created", 0},
+                                 {"choices", json::array{json::object{{"index", 0},
+                                                                      {"delta", json::object{{"content", singleContent}}},
+                                                                      {"finish_reason", nullptr}}}}};
+  const std::string singleLine = "data: " + rt::jsonStringify(json::value(singleValue));
+  ASSERT(singleLine.size() > rt::limits::kRegexSubjectBytes);
+  ASSERT(singleLine.size() < static_cast<std::size_t>(uos::deepseek::index::MAX_DEEPSEEK_SSE_FRAME_BYTES));
+
+  // A second large frame keeps each data line below 1 MiB while the total frame
+  // stays above 1 MiB. The newlines are JSON whitespace between tokens.
+  const json::object multiValue{{"id", "fixture"}, {"created", 0},
+                                {"choices", json::array{json::object{{"index", 0},
+                                                                     {"delta", json::object{{"content", "hi"}}},
+                                                                     {"finish_reason", nullptr}}}}};
+  const std::string multiPayload = rt::jsonStringify(json::value(multiValue));
+  const std::size_t choicesAt = multiPayload.find("\"choices\"");
+  ASSERT(choicesAt != std::string::npos);
+  std::string multiLine = "data: " + multiPayload.substr(0, choicesAt);
+  for (int line = 0; line < 1000; ++line) multiLine += "\ndata: " + std::string(1100, ' ');
+  multiLine += "\ndata: " + multiPayload.substr(choicesAt);
+  ASSERT(multiLine.size() > rt::limits::kRegexSubjectBytes);
+  ASSERT(multiLine.size() < static_cast<std::size_t>(uos::deepseek::index::MAX_DEEPSEEK_SSE_FRAME_BYTES));
+
+  const auto checkFrame = [&](const std::string& frame, std::string_view expected, const std::string& ending) -> rt::Task<void> {
     auto fixture = std::make_shared<Fixture>();
     const std::string wire = frame + ending + "data: [DONE]" + ending;
     fixture->chunks.push_back(rt::ByteChunk(wire.begin(), wire.end()));
@@ -199,9 +210,13 @@ ASYNC_TEST("large mixed-ending DeepSeek SSE frames below the 4 MiB bound are acc
     ASSERT(chunkChoices && chunkChoices->size() == 1);
     const auto* parsedDelta = rt::getObject((*chunkChoices)[0], "delta");
     ASSERT(parsedDelta);
-    EXPECT_EQ(rt::getString(*parsedDelta, "content"), std::optional<std::string_view>("hi"));
+    EXPECT_EQ(rt::getString(*parsedDelta, "content"), std::optional<std::string_view>(expected));
     EXPECT(std::holds_alternative<stream::DeepSeekStreamFrameDone>(frames[1]));
     EXPECT(!body.locked());
+  };
+  for (const std::string ending : {"\n\n", "\r\r", "\r\n\r\n", "\r\n\n", "\n\r\n", "\r\n\r", "\n\r", "\r\r\n"}) {
+    co_await checkFrame(singleLine, singleContent, ending);
+    co_await checkFrame(multiLine, "hi", ending);
   }
 
   const std::string hostile = "data: " + std::string(static_cast<std::size_t>(uos::deepseek::index::MAX_DEEPSEEK_SSE_FRAME_BYTES) + 1, 'x');
