@@ -101,7 +101,9 @@ namespace {
 
       migration.emplace(uos::serve::initializeModule().catch_(uos::rt::ignoreRejection));
 
-      uos::cache::prompt_cache_warning::enableForMacService(uos::rt::env::get("UOS_GATEWAY_CACHE_NTFY_TOPIC"));
+      auto enablingCacheWarnings = uos::cache::prompt_cache_warning::enableForMacService(
+        uos::rt::env::get("UOS_GATEWAY_CACHE_NTFY_TOPIC"), store);
+      co_await std::move(enablingCacheWarnings);
 
       http::ServeHttpOptions options;
       options.hostname = std::string("0.0.0.0");
