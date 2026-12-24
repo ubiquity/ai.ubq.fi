@@ -1586,6 +1586,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   };
   std::optional<RankedRejection> highestRejection;
   std::size_t context_misses = 0;
+  std::size_t cooldown_skips = 0;
   bool pinned_context_miss = false;
   std::optional<double> unpinned_prompt_tokens;
   bool estimated_unpinned = false;
@@ -1655,6 +1656,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
       break;
     }
     if (suppressed) {
+      ++cooldown_skips;
       mark_candidate(plan_index, "skipped", "cooldown");
       continue;
     }
@@ -1722,7 +1724,7 @@ rt::Task<rt::Response> handleOrchestratorResponses(rt::Request req, json::object
   }
 
   if (fallback_reason && telemetry) telemetry->fallbackReason = fallback_reason;
-  if (context_misses == plan.size() && !downstream.aborted()) {
+  if (context_misses > 0 && context_misses + cooldown_skips == plan.size() && !downstream.aborted()) {
     const deepseek::responses::DeepSeekResponsesFailure overflow{
       "The input exceeds the context window of every available orchestrator candidate.", "input",
       std::string(CONTEXT_LENGTH_EXCEEDED), "aggregate_context_overflow"};
