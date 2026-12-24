@@ -809,7 +809,7 @@ ASYNC_TEST("orchestrator handler: native headers commit before the first upstrea
 
 ASYNC_TEST("orchestrator handler: native headers commit before a Claude candidate responds") {
   Fixture fixture;
-  co_await fixture.seed({}, false, true);
+  co_await fixture.seed({std::string(ASTRA)}, false, true);
   auto req = request("orchestrator-early-headers-claude", "medium");
   req.headers().set("x-codex-turn-metadata", R"({"session_id":"session","thread_id":"thread","turn_id":"turn"})");
   const auto remove = uos::runtime::http_early_sse::registerEarlySseHeaders(req, [](const auto&) { return true; });
