@@ -228,6 +228,89 @@ TEST("Surplus Claude preserves late developer messages in the native system chan
   EXPECT_JSON(member(result->body, "messages"), R"([{ "role": "user", "content": [{ "type": "text", "text": "question", "cache_control": { "type": "ephemeral" } }] }])");
 }
 
+TEST("Direct Claude appending a reminder preserves the leading system bytes") {
+  auto body = withBase(R"({
+    "model": "claude-opus-5-6",
+    "instructions": "stable instructions",
+    "input": [{ "role": "user", "content": "question" }]
+  })");
+  const SurplusClaudeRequestOptions options{.provider = "claude_code"};
+  const auto before = buildSurplusClaudeRequest(body, std::nullopt, options);
+  body.at("input").as_array().push_back(json::object{{"role", "developer"}, {"content", "later reminder"}});
+  const auto after = buildSurplusClaudeRequest(body, std::nullopt, options);
+  ASSERT(before);
+  ASSERT(after);
+  EXPECT_EQ(rt::jsonStringify(before->body.at("system")), rt::jsonStringify(after->body.at("system")));
+  EXPECT_EQ(after->body.at("messages").as_array().size(), 2u);
+}
+
+TEST("Direct Claude tool-heavy replay preserves prefixes and breakpoints across model IDs") {
+  for (const auto* model : {"claude-future-42", "claude-opus-5-6", "claude-sonnet-5-6", "claude-haiku-5-5", "claude-fable-5-2"}) {
+    for (const bool useNative : {true, false}) {
+      auto body = withBase(R"({
+        "instructions":"stable instructions",
+        "tools":[{"type":"function","name":"lookup"}],
+        "input":[{"role":"user","content":"question"}]
+      })");
+      body["model"] = model;
+      auto& input = body.at("input").as_array();
+      const auto appendBatch = [&](std::string_view batch, unsigned count) {
+        const auto callId = [&](unsigned index) { return std::string(batch) + std::to_string(index); };
+        for (unsigned index = 0; index < count; ++index)
+          input.emplace_back(json::object{{"type", "function_call"}, {"name", "lookup"}, {"call_id", callId(index)}, {"arguments", "{}"}});
+        for (unsigned index = 0; index < count; ++index) {
+          input.emplace_back(json::object{{"type", "function_call_output"}, {"call_id", callId(index)}, {"output", "result"}});
+          if (index == 0) input.emplace_back(json::object{{"role", "developer"}, {"content", "Use the full result batch."}});
+        }
+        input.emplace_back(json::object{{"role", "system"}, {"content", std::string(batch)}});
+      };
+      const auto markers = [](const json::object& wire) {
+        std::vector<std::string> paths;
+        const auto visit = [&](const json::array& blocks, const std::string& path) {
+          for (std::size_t index = 0; index < blocks.size(); ++index)
+            if (rt::get(blocks[index], "cache_control")) paths.push_back(path + ":" + std::to_string(index));
+        };
+        visit(wire.at("tools").as_array(), "tools");
+        visit(wire.at("system").as_array(), "system");
+        const auto& messages = wire.at("messages").as_array();
+        for (std::size_t index = 0; index < messages.size(); ++index)
+          visit(messages[index].at("content").as_array(), std::to_string(index));
+        return paths;
+      };
+      const auto prefix = [](const json::object& prior, const json::object& appended) {
+        EXPECT_EQ(rt::jsonStringify(prior.at("tools")), rt::jsonStringify(appended.at("tools")));
+        EXPECT_EQ(rt::jsonStringify(prior.at("system")), rt::jsonStringify(appended.at("system")));
+        const auto stripMarkers = [](json::array messages) {
+          for (auto& message : messages)
+            for (auto& block : message.at("content").as_array()) block.as_object().erase("cache_control");
+          return messages;
+        };
+        const auto earlier = stripMarkers(prior.at("messages").as_array());
+        auto extended = stripMarkers(appended.at("messages").as_array());
+        ASSERT(extended.size() > earlier.size());
+        extended.resize(earlier.size());
+        EXPECT_EQ(rt::jsonStringify(earlier), rt::jsonStringify(extended));
+      };
+      const SurplusClaudeRequestOptions options{.provider = "claude_code", .useNativeSystemMessages = useNative};
+      appendBatch("short", 2);
+      const auto first = buildSurplusClaudeRequest(body, std::nullopt, options);
+      ASSERT(first);
+      EXPECT_EQ(markers(first->body), (std::vector<std::string>{"tools:0", "system:0", useNative ? "2:1" : "2:3"}));
+      appendBatch("long", 13);
+      const auto second = buildSurplusClaudeRequest(body, std::nullopt, options);
+      ASSERT(second);
+      prefix(first->body, second->body);
+      EXPECT_EQ(markers(second->body),
+                (std::vector<std::string>{"tools:0", "system:0", useNative ? "2:1" : "2:3", useNative ? "5:12" : "4:14"}));
+      appendBatch("next", 2);
+      const auto third = buildSurplusClaudeRequest(body, std::nullopt, options);
+      ASSERT(third);
+      prefix(second->body, third->body);
+      EXPECT_EQ(markers(third->body), (std::vector<std::string>{"tools:0", "system:0", useNative ? "8:1" : "6:3"}));
+    }
+  }
+}
+
 TEST("Surplus Claude images retain base64 media type and remote URL without fetching") {
   const auto result = buildSurplusClaudeRequest(withBase(R"({
     "input": [

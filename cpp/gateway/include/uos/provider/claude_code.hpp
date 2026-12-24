@@ -253,6 +253,7 @@ namespace uos::provider::claude_code {
     std::optional<bool> systemAttribution{};
     std::optional<bool> supportsNativeDisabledThinking{};
     std::optional<std::vector<std::string>> nativeReasoningEfforts{};
+    bool useNativeSystemMessages = true;
   };
 
   /**
