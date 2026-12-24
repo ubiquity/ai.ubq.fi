@@ -8,6 +8,10 @@ The DeepSeek Flash waterfall may retry the official DeepSeek hop once when its s
 
 The Responses, Anthropic Messages and Claude Chat SSE parsers remove at most one leading space after `data:` with a plain prefix check instead of a 1 MiB-capped regular expression, so a valid single-line frame within the 8 MiB line bound parses normally.
 
+## 2026-12-24 — Normalized error telemetry survives native early-header and Chat Completions failures
+
+Normalized upstream HTTP errors carry their provider label, provider request ID, failure kind and public error code through native early-header SSE failures and Chat Completions error responses without replacing dispatch, account or usage telemetry. A native early-header SSE failure also records the parsed public error code when no normalized telemetry was attached. Claude's `request-id` header takes precedence over `x-request-id` for normalized error correlation and is scrubbed from client responses like every other provider-native correlation header.
+
 ## 2026-12-24 — Orchestrator conversation pins survive worker handoff
 
 Orchestrator and family-latest conversation pins keep a bounded process-local first-level cache and persist the same keyed affinity in existing KV under `uos_ai/orchestrator_pins/v1` shards. Each stored row contains only the model id and expiry/LRU timestamps with the seven-day TTL, 64 pins per shard for 4,096 total, and no prompt text. A cache miss reads the durable row with strong consistency, and a successful delivery writes through with bounded compare-and-set so a new worker sees pins written before handoff. The advisory read/write path has a 100 ms total budget, and local-cache freshness plus persisted timestamps prevent an expired read or older CAS retry from replacing a newer pin. Repeated same-model turns reuse a durable row refreshed within the last hour without another KV read or write, while a model change writes immediately. KV failures fail open without failing or noticeably delaying a request, native early headers still commit at first dispatch, and missing pins or genuine model/provider switches retain the existing provider-state stripping.

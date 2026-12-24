@@ -98,6 +98,8 @@ std::optional<openai_telemetry::UsageContext> nativeHeaderUsageContext(rt::Reque
 rt::Task<rt::Response> nativeFailureAfterEarlyHeaders(rt::Request req, rt::Response response, openai_telemetry::UsageContext context) {
   const rt::Regex contentType("^text/event-stream(?:\\s*;|$)", "i");
   if (response.ok() || contentType.test(response.headers().get("content-type").value_or("")) || !runtime::http_early_sse::earlySseHeadersCommitted(req) || req.signal().aborted()) co_return response;
+  const auto* attached = openai_telemetry::responseTelemetry.find(response);
+  const std::shared_ptr<openai_telemetry::ResponseTelemetryState> normalizedTelemetry = attached ? *attached : nullptr;
   bounded_response_body::ReadBoundedResponseBodyOptions options;
   options.signal = req.signal(); options.cancellationReason = "Selected native HTTP error body incomplete";
   auto task = bounded_response_body::readBoundedResponseBody(response, options); const auto captured = co_await std::move(task); co_await rt::microtask();
@@ -123,8 +125,11 @@ rt::Task<rt::Response> nativeFailureAfterEarlyHeaders(rt::Request req, rt::Respo
   originalFailures.set(req, NativeHttpFailure{static_cast<double>(response.status()), headers, truncated, captured.complete ? originalError : json::value(nullptr), captured.complete});
   const auto telemetry = context.responseTelemetry;
   if (telemetry) {
+    if (normalizedTelemetry && normalizedTelemetry != telemetry)
+      openai_telemetry::mergeNormalizedErrorTelemetry(*telemetry, *normalizedTelemetry);
     telemetry->completed = false; telemetry->semanticOutputObserved = false; telemetry->stream = true; telemetry->streamTerminalType = "response.failed";
     if (!telemetry->failureKind) telemetry->failureKind = code;
+    if (!telemetry->errorCode) telemetry->errorCode = code;
     telemetry->syntheticTerminalType = "response.failed"; telemetry->responseCreatedObserved = true; openai_telemetry::recordStreamTerminal(&context);
   }
   co_return result;

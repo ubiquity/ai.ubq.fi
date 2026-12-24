@@ -21,6 +21,7 @@
 // The three async/graph cases follow as explicit tests. No higher handler stand-ins.
 #include "uos/input_normalization.hpp"
 #include "uos/upstream_wire.hpp"
+#include "uos/openai_telemetry.hpp"
 #include "uos/config.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/deepseek/index.hpp"
@@ -279,6 +280,14 @@ TEST("upstream wire: response request-id aliases retain nullish precedence") {
   EXPECT_EQ(w::providerRequestIdFromResponse(one), std::optional<std::string>("req-2"));
   const rt::Response absent("", {.headers = rt::Headers{}}); EXPECT(!w::providerRequestIdFromResponse(absent));
   const rt::Response firstBlank("", {.headers = rt::Headers{{"X-Request-Id", ""}, {"X-Api-Request-Id", "later"}}}); EXPECT(!w::providerRequestIdFromResponse(firstBlank));
+  const rt::Response claudeOnly("", {.headers = rt::Headers{{"request-id", "req-claude"}}});
+  EXPECT_EQ(w::providerRequestIdFromResponse(claudeOnly), std::optional<std::string>("req-claude"));
+  const rt::Response claudeFirst("", {.headers = rt::Headers{{"request-id", "req-claude"}, {"X-Request-Id", "req-codex"}}});
+  EXPECT_EQ(w::providerRequestIdFromResponse(claudeFirst), std::optional<std::string>("req-claude"));
+  const rt::Response claudeFallback("", {.headers = rt::Headers{{"X-Request-Id", "req-codex"}}});
+  EXPECT_EQ(w::providerRequestIdFromResponse(claudeFallback), std::optional<std::string>("req-codex"));
+  const rt::Response codexFirst("", {.headers = rt::Headers{{"X-Api-Request-Id", "req-api"}, {"X-Request-Id", "req-codex"}}});
+  EXPECT_EQ(w::providerRequestIdFromResponse(codexFirst), std::optional<std::string>("req-codex"));
 }
 
 namespace {
@@ -326,6 +335,29 @@ ASYNC_TEST("OpenAI HTTP errors retain bounded provider request IDs without forwa
       auto reading = response.json(); const auto body = co_await std::move(reading);
       EXPECT_EQ(rt::getString(*rt::getObject(body, "error"), "code"), std::optional<std::string_view>("fixture_error"));
     }
+  }
+}
+
+ASYNC_TEST("Claude request-id-only normalized errors retain correlation and scrub the native header") {
+  Isolated isolated;
+  for (const auto& [header, id] : std::vector<std::pair<std::string, std::string>>{{"request-id", "req-claude-only"}, {"x-request-id", "req-claude-fallback"}}) {
+    const rt::Response upstream(R"({"error":{"message":"claude refusal","type":"invalid_request_error","code":"claude_rejected"}})",
+      {.status = 400, .headers = rt::Headers{{header, id}}});
+    const rt::AbortController controller;
+    auto task = w::toOpenAiUpstreamErrorResponse(upstream, "claude_code", controller.signal());
+    const auto response = co_await std::move(task);
+    EXPECT_EQ(response.status(), 400);
+    EXPECT_EQ(response.headers().get("x-uos-upstream"), std::optional<std::string>("claude_code"));
+    EXPECT_EQ(response.headers().get("x-uos-provider-request-id"), std::optional<std::string>(id));
+    EXPECT(!response.headers().get(header));
+    const auto telemetry = uos::openai_telemetry::getResponseTelemetry(response);
+    ASSERT(telemetry);
+    EXPECT_EQ(telemetry->provider, std::optional<std::string>("claude_code"));
+    EXPECT_EQ(telemetry->providerRequestId, std::optional<std::string>(id));
+    EXPECT_EQ(telemetry->errorCode, std::optional<std::string>("claude_rejected"));
+    EXPECT_EQ(telemetry->failureKind, std::optional<std::string>("upstream_http_4xx"));
+    auto reading = response.json(); const auto body = co_await std::move(reading);
+    EXPECT_EQ(rt::getString(*rt::getObject(body, "error"), "code"), std::optional<std::string_view>("claude_rejected"));
   }
 }
 

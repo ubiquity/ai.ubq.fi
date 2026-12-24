@@ -9,6 +9,7 @@
 #include "uos/http.hpp"
 #include "uos/request.hpp"
 #include "uos/responses_native_headers.hpp"
+#include "uos/upstream_wire.hpp"
 #include "uos/runtime/http.hpp"
 #include "uos/runtime/http_early_sse.hpp"
 
@@ -320,6 +321,71 @@ ASYNC_TEST("bounded native error evidence reaches the real terminal log after CO
   const auto serialized = rt::jsonStringify(recorded[0]);
   EXPECT(!rt::includes(serialized, "private-cookie"));
   EXPECT(!rt::includes(serialized, "private-auth"));
+}
+
+ASYNC_TEST("native early-header SSE failures carry normalized error telemetry into the shared state") {
+  fixture::Isolation isolation;
+  const rt::RequestInit init{.method = "POST", .headers = nativeHeaders()};
+  const rt::Request req("http://localhost/v1/responses", init);
+  const auto remove = early::registerEarlySseHeaders(req, [](const auto&) { return true; });
+  const auto cleanup = rt::scopeExit(remove);
+  const auto context = usage();
+  context.responseTelemetry->provider = "claude_code";
+  context.responseTelemetry->model = "claude-fable-5-2";
+  context.responseTelemetry->accountSlot = 1;
+  context.responseTelemetry->inputTokens = 17;
+  auto dispatching = dispatch(native::nativeHeaderUsageContext(req, nativeRaw(), &context), "claude_code");
+  const auto receipt = co_await std::move(dispatching);
+  EXPECT(!receipt);
+  EXPECT(early::earlySseHeadersCommitted(req));
+  const rt::Response upstream(R"({"error":{"message":"claude refusal","type":"invalid_request_error","code":"claude_rejected"}})",
+    {.status = 500, .headers = rt::Headers{{"request-id", "req-native-claude"}}});
+  const rt::AbortController controller;
+  auto normalizing = upstream_wire::toOpenAiUpstreamErrorResponse(upstream, "claude_code", controller.signal());
+  const auto normalized = co_await std::move(normalizing);
+  auto encoding = native::nativeFailureAfterEarlyHeaders(req, normalized, context);
+  const auto encoded = co_await std::move(encoding);
+  EXPECT_EQ(encoded.status(), 200);
+  const auto text = co_await encoded.text();
+  EXPECT(rt::includes(text, "response.failed"));
+  EXPECT(rt::includes(text, "claude_rejected"));
+  EXPECT_EQ(context.responseTelemetry->provider, std::optional<std::string>("claude_code"));
+  EXPECT_EQ(context.responseTelemetry->model, std::optional<std::string>("claude-fable-5-2"));
+  EXPECT_EQ(context.responseTelemetry->accountSlot, std::optional<double>(1));
+  EXPECT_EQ(context.responseTelemetry->inputTokens, std::optional<double>(17));
+  EXPECT_EQ(context.responseTelemetry->providerRequestId, std::optional<std::string>("req-native-claude"));
+  EXPECT_EQ(context.responseTelemetry->failureKind, std::optional<std::string>("upstream_http_5xx"));
+  EXPECT_EQ(context.responseTelemetry->errorCode, std::optional<std::string>("claude_rejected"));
+  EXPECT_EQ(context.responseTelemetry->streamTerminalType, std::optional<std::string>("response.failed"));
+  const auto evidence = native::originalNativeHttpFailure(req);
+  ASSERT(evidence);
+  EXPECT_EQ(evidence->status, 500.0);
+}
+
+ASYNC_TEST("native early-header SSE failure records the parsed error code without normalized telemetry") {
+  fixture::Isolation isolation;
+  const rt::RequestInit init{.method = "POST", .headers = nativeHeaders()};
+  const rt::Request req("http://localhost/v1/responses", init);
+  const auto remove = early::registerEarlySseHeaders(req, [](const auto&) { return true; });
+  const auto cleanup = rt::scopeExit(remove);
+  const auto context = usage();
+  context.responseTelemetry->provider = "deepseek";
+  auto dispatching = dispatch(native::nativeHeaderUsageContext(req, nativeRaw(), &context), "deepseek");
+  const auto receipt = co_await std::move(dispatching);
+  EXPECT(!receipt);
+  EXPECT(early::earlySseHeadersCommitted(req));
+  const rt::Response failure(R"({"error":{"message":"No eligible DeepSeek waterfall provider could serve the request.","type":"server_error","code":"deepseek_waterfall_unavailable"}})",
+    {.status = 503, .headers = rt::Headers{{"content-type", "application/json"}}});
+  auto encoding = native::nativeFailureAfterEarlyHeaders(req, failure, context);
+  const auto encoded = co_await std::move(encoding);
+  EXPECT_EQ(encoded.status(), 200);
+  const auto text = co_await encoded.text();
+  EXPECT(rt::includes(text, "deepseek_waterfall_unavailable"));
+  EXPECT_EQ(context.responseTelemetry->provider, std::optional<std::string>("deepseek"));
+  EXPECT_EQ(context.responseTelemetry->errorCode, std::optional<std::string>("deepseek_waterfall_unavailable"));
+  const auto evidence = native::originalNativeHttpFailure(req);
+  ASSERT(evidence);
+  EXPECT_EQ(evidence->status, 503.0);
 }
 
 ASYNC_TEST("oversized selected HTTP error body is cancelled and never presented as complete original evidence") {
