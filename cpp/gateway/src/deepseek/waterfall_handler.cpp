@@ -16,7 +16,9 @@
 #include "uos/rt/text_codec.hpp"
 #include "uos/upstream_wire.hpp"
 #include <algorithm>
+#include <charconv>
 #include <initializer_list>
+#include <system_error>
 namespace uos::deepseek::waterfall_handler {
 namespace {
   namespace wf = waterfall;
@@ -82,22 +84,33 @@ namespace {
                                 "content_policy_violation", "permission_denied", "unsupported_value", "validation_error"});
   }
 
+  bool isTransientStatus(double status) {
+    return status == 408 || status >= 500;
+  }
+
   std::optional<AvailabilityFailure> availabilityFailure(std::optional<double> status, const json::object& error) {
     if (isGatewayPolicyError(error) || (status && !wf::isDeepSeekWaterfallAvailabilityStatus(*status))) return std::nullopt;
+    // A transient transport status or explicit infrastructure failure defeats quota
+    // and credential claims in the provider's error payload.
+    if ((status && isTransientStatus(*status)) ||
+        matchesError(error, {"timeout", "timeout_error", "request_timeout", "server_timeout", "upstream_timeout", "gateway_timeout",
+                             "deadline", "deadline_exceeded", "overloaded_error", "service_unavailable", "capacity_unavailable",
+                             "provider_overloaded", "model_overloaded"}))
+      return AvailabilityFailure::transient;
 
-    // Authentication failures and quota/capacity refusals give different
-    // authority to cross the paid tier boundary. Generic 403 and 429 are
-    // ambiguous. Require structured evidence, never infer from message text.
-    if (status == 401 || matchesError(error, {"authentication_error", "auth_invalid", "invalid_api_key", "unauthorized"}))
+    // The wire status must agree with the structured refusal. A generic
+    // 403 or 429 on its own does not authorize paid continuation.
+    if (status == 401 || ((!status || status == 403) &&
+        matchesError(error, {"authentication_error", "auth_invalid", "invalid_api_key", "unauthorized"})))
       return AvailabilityFailure::credential;
-    if (matchesError(error, {"insufficient_quota", "insufficient_credit", "local:insufficient_quota", "quota_exhausted",
-                             "capacity_exhausted", "capacity_unavailable", "provider_overloaded", "model_overloaded"}))
+    if ((!status || status == 402 || status == 403 || status == 429) &&
+        matchesError(error, {"insufficient_quota", "insufficient_credit", "local:insufficient_quota", "quota_exhausted",
+                             "capacity_exhausted"}))
       return AvailabilityFailure::quotaOrCapacity;
     if (status == 403 || isClientError(error)) return std::nullopt;
     if (status || matchesError(error, {"rate_limit_error", "rate_limit_exceeded", "too_many_requests", "server_error", "internal_error",
-                                        "internal_server_error", "upstream_error", "timeout", "overloaded_error", "service_unavailable",
-                                        "gateway_timeout", "empty_upstream_completion", "deepseek_upstream_stream_error",
-                                        "lithos_upstream_stream_error", "openrouter_upstream_stream_error"}))
+                                        "internal_server_error", "upstream_error", "empty_upstream_completion",
+                                        "deepseek_upstream_stream_error", "lithos_upstream_stream_error", "openrouter_upstream_stream_error"}))
       return AvailabilityFailure::transient;
     return std::nullopt;
   }
@@ -115,12 +128,22 @@ namespace {
   }
 
   std::optional<double> streamFailureStatus(const json::object& error, const json::object& event) {
-    for (const auto* record : {&error, &event}) {
+    std::optional<double> first;
+    for (const auto* record : {&error, rt::getObject(event, "response"), &event}) {
+      if (!record) continue;
       for (const auto* field : {"status", "status_code", "code"}) {
-        if (const auto status = rt::getNumber(*record, field); status && *status >= 400 && *status <= 599) return status;
+        auto status = rt::getNumber(*record, field);
+        if (const auto value = rt::getString(*record, field); !status && value && value->size() == 3) {
+          int parsed = 0;
+          const auto result = std::from_chars(value->data(), value->data() + value->size(), parsed);
+          if (result.ec == std::errc{} && result.ptr == value->data() + value->size()) status = static_cast<double>(parsed);
+        }
+        if (!status || *status < 400 || *status > 599) continue;
+        if (isTransientStatus(*status)) return status;
+        if (!first) first = status;
       }
     }
-    return std::nullopt;
+    return first;
   }
 
   rt::Task<HopResult> gateStreamingHop(rt::Response response, rt::AbortSignal signal, std::string provider) {

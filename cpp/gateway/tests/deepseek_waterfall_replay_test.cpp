@@ -711,6 +711,59 @@ ASYNC_TEST("deepseek waterfall: paid transitions require authoritative availabil
   co_await h::settleHarness();
 }
 
+ASYNC_TEST("deepseek waterfall: transient HTTP and SSE evidence cannot authorize paid continuation") {
+  h::Fixture fixture;
+  MeteredTestAccess metered;
+  enum class RefusalWire { http, stream, outerStreamStatus, streamTimeout, streamOverload };
+  struct Scenario {
+    std::string provider;
+    RefusalWire wire;
+    int status;
+    std::string code;
+  };
+  const std::vector<Scenario> scenarios{
+    {"deepseek", RefusalWire::http, 503, "provider_overloaded"},
+    {"deepseek", RefusalWire::http, 408, "invalid_api_key"},
+    {"deepseek", RefusalWire::stream, 504, "insufficient_quota"},
+    {"deepseek", RefusalWire::outerStreamStatus, 503, "invalid_api_key"},
+    {"deepseek", RefusalWire::streamTimeout, 0, "invalid_api_key"},
+    {"surplus", RefusalWire::http, 503, "capacity_unavailable"},
+    {"surplus", RefusalWire::http, 408, "insufficient_credit"},
+    {"surplus", RefusalWire::stream, 502, "insufficient_credit"},
+    {"surplus", RefusalWire::outerStreamStatus, 408, "insufficient_credit"},
+    {"surplus", RefusalWire::streamTimeout, 0, "insufficient_credit"},
+    {"surplus", RefusalWire::streamOverload, 0, "insufficient_credit"},
+  };
+  for (const auto& scenario : scenarios) {
+    const auto options = scriptedOptions([&](const wf::DeepSeekWaterfallDispatchInput& input) -> rt::Task<rt::Response> {
+      if (input.provider == scenario.provider) {
+        if (scenario.wire == RefusalWire::http) co_return providerRefusal(scenario.status, scenario.code);
+        json::object error{{"code", scenario.code}};
+        json::object terminal{{"type", "error"}};
+        if (scenario.wire == RefusalWire::stream) error["status_code"] = scenario.status;
+        if (scenario.wire == RefusalWire::outerStreamStatus) {
+          error["status"] = 402;
+          terminal["status_code"] = std::to_string(scenario.status);
+        }
+        if (scenario.wire == RefusalWire::streamTimeout) error["type"] = "upstream_timeout";
+        if (scenario.wire == RefusalWire::streamOverload) error["type"] = "provider_overloaded";
+        terminal["error"] = std::move(error);
+        co_return responsesFixture("resp_transient", {terminal});
+      }
+      if (input.provider == "surplus" || input.provider == "openlux") co_return servingResponse();
+      co_return providerRefusal(402, "insufficient_quota");
+    });
+    const auto response = co_await postWaterfall(options);
+    EXPECT_EQ(response.status(), 503);
+    const std::string expected = scenario.provider == "surplus" ? "deepseek,lithos,openrouter,surplus" : "deepseek,lithos,openrouter";
+    EXPECT_EQ(response.headers().get("x-uos-attempted-providers"), expected);
+    const auto output = co_await response.text();
+    EXPECT(output.find("deepseek_waterfall_unavailable") != std::string::npos);
+    EXPECT(output.find("FALLBACK_ANSWER") == std::string::npos);
+  }
+  co_await h::settleHarness();
+}
+
 ASYNC_TEST("deepseek waterfall: an error after semantic output cannot dispatch another provider") {
   h::Fixture fixture;
   MeteredTestAccess metered;
