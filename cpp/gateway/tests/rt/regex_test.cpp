@@ -1028,3 +1028,22 @@ TEST("the base64 alphabet replacements admit encoded input at the byte limit") {
   input.push_back('A');
   EXPECT_THROWS_MESSAGE(rt::replace(input, dash, "+"), rt::RangeError, "regular expression subject is too large");
 }
+
+
+TEST("the mixed SSE boundary pattern retains the SSE subject allowance and still bounds subjects") {
+  const rt::Regex boundary("(?:\\r\\n|\\r(?!\\n)|\\n)(?:\\r\\n?|\\n)");
+  constexpr auto defaultBytes = rt::limits::kRegexSubjectBytes;
+  constexpr auto sseBytes = rt::limits::kSseRegexSubjectBytes;
+  EXPECT_EQ(boundary.program().workBudget.pollsFor(defaultBytes), rt::limits::kSseRegexWorkBudget.pollsFor(defaultBytes));
+
+  std::string subject(defaultBytes + 1, 'a');
+  subject += "\r\n\n";
+  EXPECT_EQ(rt::search(subject, boundary), static_cast<std::int64_t>(subject.size() - 3));
+
+  std::string overLimit(sseBytes + 1, 'a');
+  EXPECT_THROWS_MESSAGE(boundary.test(overLimit), rt::RangeError, "regular expression subject is too large");
+
+  const rt::Regex plain("a");
+  std::string plainOversized(defaultBytes + 1, 'a');
+  EXPECT_THROWS_MESSAGE(plain.test(plainOversized), rt::RangeError, "regular expression subject is too large");
+}
