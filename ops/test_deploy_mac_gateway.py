@@ -1168,6 +1168,8 @@ Path(a.output).write_bytes(b'fixture archive')
         self.assertIn("VERSION does not match the captured Git commit and tree", self.read_log())
         self.assertEqual(os.readlink(self.service / "current"), "releases/" + IDENTITY)
         self.assertEqual(self.events("launchctl"), [])
+        self.assertEqual(self.events("brew"), [])
+        self.assertFalse(any(event["args"][:1] == ["worktree"] for event in self.events("git")))
         self.assertFalse(self.lock.exists())
 
     def test_listener_mismatch_restores_previous_verified_release(self):

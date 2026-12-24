@@ -53,6 +53,7 @@ class MacGatewayHandoffTest(unittest.TestCase):
             service = state / ".data/cpp-gateway"
             for directory in (service, root / "home", root / "tmp"):
                 directory.mkdir(parents=True)
+            (state / ".env").write_text("FIXTURE_DEPLOY_GENERATION=first\n")
             with sqlite3.connect(state / ".data/fixture.sqlite") as db:
                 db.executescript("CREATE TABLE activations(identity TEXT); CREATE TABLE streams(id TEXT UNIQUE, identity TEXT);")
             binary = root / "fixture"
@@ -88,9 +89,9 @@ class MacGatewayHandoffTest(unittest.TestCase):
                         service_process.wait(timeout=5)
 
     def exercise_handoff(self, state, service, service_process, port):
-        def health():
+        def health(timeout=1.5):
             started = time.monotonic()
-            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=1.5)) as connection:
+            with contextlib.closing(http.client.HTTPConnection("127.0.0.1", port, timeout=timeout)) as connection:
                 connection.request("GET", "/health", headers={"Connection": "close"})
                 response = connection.getresponse()
                 latency = time.monotonic() - started
@@ -109,6 +110,7 @@ class MacGatewayHandoffTest(unittest.TestCase):
             self.fail("fixture did not start")
         pid = service_process.pid
         initial = request_control(service, pid, "STATUS").split()
+        self.assertEqual(request_control(service, pid, "CHECK_ENV").split(), initial)
         stop_probes = threading.Event()
         observations = []
 
@@ -164,10 +166,34 @@ class MacGatewayHandoffTest(unittest.TestCase):
         self.assertEqual({identity for identity, _ in observations}, {OLD, NEW})
         longest = max(latency for _, latency in observations)
         self.assertLess(longest, 1.0, "health probes exceeded the cutover latency budget")
+        before_stall = request_control(service, pid, "STATUS").split()
+        (state / "stall-retirement").touch()
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            stalled = pool.submit(request_control, service, pid, f"SWITCH {OLD} {NEW}")
+            for _ in range(200):
+                if (state / "retirement-stalled").exists():
+                    break
+                time.sleep(0.01)
+            self.assertTrue((state / "retirement-stalled").exists())
+            # Connect during the acknowledged retirement. The supervisor's
+            # socket queues the connection for the restored incumbent.
+            recovered_identity, recovery_latency = health(timeout=7)
+            self.assertEqual(recovered_identity, OLD)
+            self.assertLess(recovery_latency, 6)
+            self.assertTrue(stalled.result(timeout=7).startswith("ERROR"))
+        after_stall = request_control(service, pid, "STATUS").split()
+        self.assertEqual(after_stall[:2], before_stall[:2])
+        self.assertNotEqual(after_stall[2], before_stall[2])
+        self.assertEqual(os.readlink(service / "current"), "releases/" + OLD)
+        (state / ".env").write_text("FIXTURE_DEPLOY_GENERATION=second\n")
+        self.assertTrue(request_control(service, pid, "CHECK_ENV").startswith("ENV "))
+        self.assertTrue(request_control(service, pid, f"SWITCH {OLD} {NEW}").startswith("ENV "))
+        self.assertEqual(request_control(service, pid, "STATUS").split(), after_stall)
+        self.assertEqual(health()[0], OLD)
         with sqlite3.connect(state / ".data/fixture.sqlite") as db:
             streams = db.execute("SELECT id, identity FROM streams ORDER BY id").fetchall()
             self.assertEqual(streams, [(str(i), OLD) for i in range(8)])
-            self.assertEqual(db.execute("SELECT identity FROM activations ORDER BY rowid").fetchall(), [(OLD,), (NEW,), (NEW,), (OLD,)])
+            self.assertEqual(db.execute("SELECT identity FROM activations ORDER BY rowid").fetchall(), [(OLD,), (NEW,), (NEW,), (OLD,), (OLD,)])
         print(f"8 stream terminals, 1 writer, {len(observations)} continuous health probes, max TTFB {longest:.3f}s")
 
 

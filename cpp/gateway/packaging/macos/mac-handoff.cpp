@@ -6,6 +6,7 @@
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
+#include <optional>
 #include <poll.h>
 #include <spawn.h>
 #include <sstream>
@@ -23,6 +24,7 @@
 
 #ifdef __APPLE__
 #include <crt_externs.h>
+#include <libproc.h>
 #include <sys/event.h>
 #else
 extern char** environ;
@@ -32,10 +34,12 @@ namespace uos::mac_handoff {
   namespace {
     namespace fs = std::filesystem;
     using Clock = std::chrono::steady_clock;
-    constexpr std::string_view workerArgument = "--mac-service-worker";
     constexpr char controlPath[] = ".handoff.sock";
     constexpr int handoffStartMs = 5000;
     constexpr int initialStartMs = 30000;
+    constexpr int retirementExitMs = 1500;
+    constexpr int forcedExitMs = 1000;
+    constexpr char environmentDeferred[] = "ENV selected Mac gateway environment changed or could not be verified; approved restart required\n";
     volatile std::sig_atomic_t stopping = 0;
 
     void stop(int) { stopping = 1; }
@@ -87,6 +91,61 @@ namespace uos::mac_handoff {
               "invalid private Mac gateway handoff lock");
       if (::flock(lock.get(), LOCK_EX | LOCK_NB) != 0) systemFailure("lock Mac gateway handoff state");
       return lock;
+    }
+
+    struct EnvironmentFile {
+      dev_t device;
+      ino_t inode;
+      off_t size;
+      uid_t owner;
+      mode_t mode;
+      std::pair<std::int64_t, std::int64_t> modified;
+      std::pair<std::int64_t, std::int64_t> changed;
+      bool operator==(const EnvironmentFile&) const = default;
+    };
+
+    std::optional<EnvironmentFile> selectedEnvironment(const fs::path& path) {
+      struct stat file {};
+      if (::stat(path.c_str(), &file) != 0 || !S_ISREG(file.st_mode) || file.st_uid != ::getuid()) return std::nullopt;
+#ifdef __APPLE__
+      const auto modified = file.st_mtimespec;
+      const auto changed = file.st_ctimespec;
+#else
+      const auto modified = file.st_mtim;
+      const auto changed = file.st_ctim;
+#endif
+      return EnvironmentFile{file.st_dev, file.st_ino, file.st_size, file.st_uid, file.st_mode,
+                             {modified.tv_sec, modified.tv_nsec}, {changed.tv_sec, changed.tv_nsec}};
+    }
+
+    std::optional<EnvironmentFile> launchedEnvironment(const fs::path& path) {
+      const auto file = selectedEnvironment(path);
+#ifdef __APPLE__
+      // The installed shell launcher sources .env and execs this process.
+      // Reject even a file changed between the launcher start and this read.
+      struct proc_bsdinfo process {};
+      const int size = static_cast<int>(sizeof(process));
+      if (::proc_pidinfo(::getpid(), PROC_PIDTBSDINFO, 0, &process, size) != size) return std::nullopt;
+      const auto processStarted = std::pair{static_cast<std::int64_t>(process.pbi_start_tvsec),
+                                            static_cast<std::int64_t>(process.pbi_start_tvusec) * 1000};
+      if (file && (file->modified >= processStarted || file->changed >= processStarted)) return std::nullopt;
+#endif
+      return file;
+    }
+
+    Descriptor watchExit(pid_t pid) {
+#ifdef __APPLE__
+      Descriptor queue(::kqueue());
+      if (queue.get() < 0) systemFailure("watch Mac gateway worker");
+      if (::fcntl(queue.get(), F_SETFD, FD_CLOEXEC) != 0) systemFailure("protect the Mac gateway exit watcher");
+      struct kevent event {};
+      EV_SET(&event, static_cast<uintptr_t>(pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
+      if (::kevent(queue.get(), &event, 1, nullptr, 0, nullptr) != 0 && errno != ESRCH) systemFailure("register Mac gateway worker exit");
+      return queue;
+#else
+      (void)pid;
+      return Descriptor();
+#endif
     }
 
     void suppressPipeSignal(int fd) {
@@ -200,46 +259,50 @@ namespace uos::mac_handoff {
     struct Worker {
       pid_t pid = -1;
       Descriptor control;
+      Descriptor exitNotification;
       bool active = false;
+      bool retiring = false;
 
-      bool reap() {
+      std::optional<bool> reapExited() {
         if (pid < 0) return false;
-        // Once an active worker has promised to drain, its process exit is the
-        // fence for completing all KV writes and opening the next writer.
         int status = 0;
-        while (::waitpid(pid, &status, 0) < 0) {
-          if (errno != EINTR) systemFailure("reap Mac gateway worker");
-        }
+        pid_t result;
+        do {
+          result = ::waitpid(pid, &status, WNOHANG);
+        } while (result < 0 && errno == EINTR);
+        if (result == 0) return std::nullopt;
+        if (result < 0) systemFailure("reap Mac gateway worker");
         pid = -1;
         active = false;
+        retiring = false;
         control.reset();
+        exitNotification.reset();
         return WIFEXITED(status) && WEXITSTATUS(status) == 0;
       }
 
-      bool awaitExit(int timeoutMs) const {
-#ifdef __APPLE__
-        const auto queue = ownedDescriptor(::kqueue());
-        struct kevent registration {};
-        struct kevent exited {};
-        EV_SET(&registration, static_cast<uintptr_t>(pid), EVFILT_PROC, EV_ADD | EV_ONESHOT, NOTE_EXIT, 0, nullptr);
-        const timespec timeout{timeoutMs / 1000, (timeoutMs % 1000) * 1'000'000L};
-        const int count = ::kevent(queue.get(), &registration, 1, &exited, 1, &timeout);
-        return (count == 1 && (!(exited.flags & EV_ERROR) || exited.data == ESRCH)) || (count == -1 && errno == ESRCH);
-#else
-        pollfd event{control.get(), POLLIN, 0};
-        return ::poll(&event, 1, timeoutMs) > 0 && (event.revents & (POLLHUP | POLLERR));
-#endif
+      std::optional<bool> awaitExit(int timeoutMs) {
+        if (const auto exited = reapExited()) return exited;
+        const auto deadline = Clock::now() + std::chrono::milliseconds(timeoutMs);
+        // On Darwin this is the process event, independent of any bytes or
+        // EOF on that worker's Unix control socket.
+        const int event = exitNotification.get() >= 0 ? exitNotification.get() : control.get();
+        (void)readable(event, deadline);
+        return reapExited();
+      }
+
+      void signal(int signalNumber) const {
+        if (pid >= 0 && ::kill(pid, signalNumber) != 0 && errno != ESRCH) systemFailure("signal Mac gateway worker");
       }
 
       void terminate() {
         if (pid < 0) return;
-        // A staged worker has not accepted a public connection. TERM still
-        // gives it an opportunity to close startup state and the writer lock.
-        if (::kill(pid, SIGTERM) != 0 && errno != ESRCH) systemFailure("terminate Mac gateway worker");
-        if (!active && !awaitExit(handoffStartMs)) (void)::kill(pid, SIGKILL);
-        (void)reap();
+        signal(SIGTERM);
+        if (awaitExit(handoffStartMs)) return;
+        if (!active) {
+          signal(SIGKILL);
+          (void)awaitExit(forcedExitMs);
+        }
       }
-
     };
 
     Worker startWorker(int listener, const fs::path& state, const fs::path& package, int timeoutMs = handoffStartMs) {
@@ -277,19 +340,29 @@ namespace uos::mac_handoff {
       ::posix_spawn_file_actions_destroy(&actions);
       if (result != 0) throw std::system_error(result, std::generic_category(), "start immutable Mac gateway worker");
       child.reset();
-      Worker worker{pid, std::move(parent)};
+      Worker worker{pid, std::move(parent), Descriptor()};
+      try {
+        worker.exitNotification = watchExit(pid);
+      } catch (...) {
+        worker.terminate();
+        throw;
+      }
       const auto started = Clock::now();
       const auto deadline = started + std::chrono::milliseconds(timeoutMs);
-      if (receiveByte(worker.control.get(), deadline) != ready) {
+      const bool workerReady = receiveByte(worker.control.get(), deadline) == ready;
+      if (!workerReady) {
         const auto elapsed = std::chrono::duration_cast<std::chrono::milliseconds>(Clock::now() - started).count();
-        worker.terminate();
-        throw std::runtime_error("Mac gateway worker " + std::to_string(pid) + " did not become ready after " + std::to_string(elapsed) + " ms");
+        // The caller keeps tracking this process if it cannot be removed
+        // within the startup budget. Never replace a PID still owning KV.
+        std::fprintf(stderr, "Mac gateway worker %d did not become ready after %lld ms\n",
+                     static_cast<int>(pid), static_cast<long long>(elapsed));
+        worker.retiring = true;
       }
       return worker;
     }
 
     void startAccepting(Worker& worker) {
-      require(sendByte(worker.control.get(), accept), "gateway worker closed before activation");
+      require(!worker.retiring && sendByte(worker.control.get(), accept), "gateway worker was not ready for activation");
       worker.active = true;
     }
 
@@ -315,15 +388,32 @@ namespace uos::mac_handoff {
       return received < 0 && (errno == EAGAIN || errno == EWOULDBLOCK);
     }
 
+    void finishRetirement(Worker& worker, bool safe) {
+      worker.retiring = true;
+      const auto exited = worker.awaitExit(retirementExitMs);
+      if (exited && *exited) return;
+      if (exited) throw std::runtime_error("retiring Mac gateway worker did not close cleanly");
+      // The v2 acknowledgement certifies that all clients, durable request
+      // writes, migrations and startup maintenance have settled. SQLite
+      // recovery can discard an interrupted optional telemetry transaction.
+      // An unacknowledged process may still be serving and is never killed.
+      if (safe) {
+        worker.signal(SIGKILL);
+        if (worker.awaitExit(forcedExitMs)) throw std::runtime_error("retiring Mac gateway worker timed out; restoring prior release");
+      }
+      throw std::runtime_error("retiring Mac gateway worker has not exited; recovery awaits its writer lock");
+    }
+
     bool drain(Worker& worker) {
       require(sendByte(worker.control.get(), quiesce), "Mac gateway worker cannot receive quiesce command");
       const auto deadline = Clock::now() + std::chrono::milliseconds(idleDeadlineMs + 1000);
       const char result = receiveByte(worker.control.get(), deadline);
       if (result == busy) return false;
-      require(result == draining, "Mac gateway worker did not acknowledge quiesce");
-      require(worker.reap(), "retiring Mac gateway worker did not close cleanly");
+      require(result == safeRetirement || result == draining, "Mac gateway worker did not acknowledge quiesce");
+      finishRetirement(worker, result == safeRetirement);
       return true;
     }
+
   }
 
   int lockWriter(const fs::path& state) { return ownerLock(state / ".data/.mac-writer.lock").release(); }
@@ -350,6 +440,11 @@ namespace uos::mac_handoff {
   int supervise(const fs::path& state, const fs::path& package, in_addr_t address, std::uint16_t port) {
     const fs::path service = state / ".data/cpp-gateway";
     const auto identityAtStart = package.filename().string();
+    const auto environmentPath = state / ".env";
+    const auto initialEnvironment = launchedEnvironment(environmentPath);
+    const auto environmentCurrent = [&] {
+      return initialEnvironment && selectedEnvironment(environmentPath) == initialEnvironment;
+    };
     require(releasePath(service, identityAtStart) == package, "unexpected Mac gateway package root");
     if (::chdir(service.c_str()) != 0) systemFailure("enter private Mac gateway handoff state");
     const auto lock = ownerLock(".handoff.lock");
@@ -362,27 +457,38 @@ namespace uos::mac_handoff {
     const auto listener = bindListener(address, port);
     const auto control = bindControl();
     auto identity = identityAtStart;
+    std::optional<std::string> previousIdentity;
     Worker worker;
     try {
       // At initial launch nobody is retiring. Later handoffs bound startup
       // more tightly because new HTTP connections are already queued.
       worker = startWorker(listener.get(), state, package, initialStartMs);
       startAccepting(worker);
+      const auto restore = [&] {
+        require(worker.pid < 0, "previous Mac gateway worker still holds its writer");
+        worker = startWorker(listener.get(), state, releasePath(service, identity));
+        startAccepting(worker);
+      };
       while (!stopping) {
-        pollfd events[] = {{control.get(), POLLIN, 0}, {worker.control.get(), POLLIN, 0}};
-        const int available = ::poll(events, 2, -1);
+        pollfd events[] = {{control.get(), POLLIN, 0}, {worker.retiring ? -1 : worker.control.get(), POLLIN, 0},
+                          {worker.exitNotification.get(), POLLIN, 0}};
+        const int available = ::poll(events, 3, -1);
         if (available < 0 && errno == EINTR) continue;
         if (available < 0) systemFailure("wait for Mac gateway supervisor events");
-        if (events[1].revents & (POLLHUP | POLLERR)) {
-          worker.reap();
-          worker = startWorker(listener.get(), state, releasePath(service, identity));
-          startAccepting(worker);
-        } else if (events[1].revents & POLLIN) {
+        if (events[2].revents & (POLLIN | POLLHUP | POLLERR)) {
+          if (worker.reapExited()) restore();
+        } else if (events[1].revents & (POLLIN | POLLHUP | POLLERR)) {
           char lateResponse = 0;
-          if (::recv(worker.control.get(), &lateResponse, 1, 0) == 0) {
-            (void)worker.reap();
-            worker = startWorker(listener.get(), state, releasePath(service, identity));
-            startAccepting(worker);
+          if (::recv(worker.control.get(), &lateResponse, 1, MSG_DONTWAIT) == 0) {
+            worker.retiring = true;
+            if (worker.reapExited()) restore();
+          } else if (lateResponse == safeRetirement || lateResponse == draining) {
+            try {
+              finishRetirement(worker, lateResponse == safeRetirement);
+            } catch (const std::exception& error) {
+              std::fprintf(stderr, "Mac gateway late handoff: %s\n", error.what());
+            }
+            if (worker.pid < 0) restore();
           }
         }
         if (!(events[0].revents & POLLIN)) continue;
@@ -390,14 +496,25 @@ namespace uos::mac_handoff {
         suppressPipeSignal(client.get());
         if (!ownerConnected(client.get())) continue;
         const auto requested = command(client.get());
-        if (requested == "STATUS") {
-          status(client.get(), worker, identity);
+        if (worker.retiring) {
+          reply(client.get(), "ERROR previous Mac gateway worker has not exited; listener retained pending recovery\n");
+          continue;
+        }
+        if (requested == "STATUS" || requested == "CHECK_ENV") {
+          if (requested == "CHECK_ENV" && !environmentCurrent()) reply(client.get(), environmentDeferred);
+          else status(client.get(), worker, identity);
           continue;
         }
         std::istringstream arguments(requested);
         std::string operation, previous, next, extra;
-        if (!(arguments >> operation >> previous >> next) || arguments >> extra || operation != "SWITCH" || previous != identity || next == previous) {
+        if (!(arguments >> operation >> previous >> next) || arguments >> extra || (operation != "SWITCH" && operation != "ROLLBACK") ||
+            previous != identity || next == previous || (operation == "ROLLBACK" && previousIdentity != next)) {
           reply(client.get(), "ERROR invalid handoff or stale release\n");
+          continue;
+        }
+        const bool rollingBack = operation == "ROLLBACK";
+        if (!rollingBack && !environmentCurrent()) {
+          reply(client.get(), environmentDeferred);
           continue;
         }
         try {
@@ -409,6 +526,13 @@ namespace uos::mac_handoff {
           }
           require(callerConnected(client.get()), "Mac gateway deploy ended before the old worker drained");
           worker = startWorker(listener.get(), state, candidate);
+          if (!rollingBack && !environmentCurrent()) {
+            worker.retiring = true;
+            worker.terminate();
+            if (worker.pid < 0) restore();
+            reply(client.get(), environmentDeferred);
+            continue;
+          }
           require(callerConnected(client.get()), "Mac gateway deploy ended before candidate activation");
           select(identity, next);
           try {
@@ -417,16 +541,18 @@ namespace uos::mac_handoff {
             select(next, identity);
             throw;
           }
+          previousIdentity = identity;
           identity = next;
           status(client.get(), worker, identity);
         } catch (const std::exception& error) {
-          if (worker.pid < 0 || !worker.active) {
+          if (worker.pid >= 0 && !worker.active) {
+            worker.retiring = true;
             worker.terminate();
-            worker = startWorker(listener.get(), state, releasePath(service, identity));
-            startAccepting(worker);
           }
+          if (worker.pid < 0) restore();
           std::fprintf(stderr, "Mac gateway handoff failed: %s\n", error.what());
-          reply(client.get(), "ERROR activation could not be completed\n");
+          if (worker.retiring) reply(client.get(), "ERROR retiree has not exited; listener retained pending writer recovery\n");
+          else reply(client.get(), "ERROR activation could not be completed; prior release retained or restored\n");
         }
       }
       worker.terminate();

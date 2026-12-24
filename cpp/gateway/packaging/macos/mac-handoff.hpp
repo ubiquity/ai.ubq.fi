@@ -3,6 +3,7 @@
 #include <cstdint>
 #include <filesystem>
 #include <netinet/in.h>
+#include <string_view>
 
 namespace uos::mac_handoff {
   constexpr int listenerDescriptor = 3;
@@ -14,6 +15,9 @@ namespace uos::mac_handoff {
   constexpr char quiesce = 'Q';
   constexpr char busy = 'B';
   constexpr char draining = 'D';
+  constexpr char safeRetirement = 'S';
+  constexpr std::string_view workerArgument = "--mac-service-worker-v2";
+  constexpr std::string_view legacyWorkerArgument = "--mac-service-worker";
 
   int supervise(const std::filesystem::path& state, const std::filesystem::path& package,
                 in_addr_t address = INADDR_ANY, std::uint16_t port = servicePort);

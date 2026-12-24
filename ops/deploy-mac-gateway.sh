@@ -72,8 +72,9 @@ Options:
 
 The service rolls back if activation cannot verify the new release. If an
 existing handoff-capable worker remains busy, it keeps serving and deployment
-exits 22. The first upgrade of a legacy process requires a restart. Logs and the source identity are written under
-.data/cpp-gateway/.
+exits 22. A changed selected environment defers activation with exit 23.
+The first legacy upgrade requires a restart. Logs and source identity are
+written under .data/cpp-gateway/.
 EOF
 }
 
@@ -1224,7 +1225,7 @@ try:
     if not stat.S_ISSOCK(info.st_mode) or info.st_uid != os.getuid() or info.st_mode & 0o077:
         raise ValueError("control socket is not owner-private")
     with socket.socket(socket.AF_UNIX) as control:
-        control.settimeout(48 if request[0] == "SWITCH" else 2)
+        control.settimeout(48 if request[0] in ("SWITCH", "ROLLBACK") else 2)
         control.connect(".handoff.sock")
         peer, = struct.unpack("i", control.getsockopt(0, 0x002, 4))  # Darwin LOCAL_PEERPID
         if peer != int(supervisor):
@@ -1234,6 +1235,11 @@ try:
     if result.startswith("BUSY "):
         print(result, file=sys.stderr)
         raise SystemExit(22)
+    if result.startswith("ENV "):
+        print(result, file=sys.stderr)
+        raise SystemExit(23)
+    if result.startswith("ERROR "):
+        raise ValueError(result)
     protocol, owner, worker, identity = result.split()
     if protocol != "UOS_MAC_HANDOFF_V1" or owner != supervisor or int(worker) <= 1 or worker == owner:
         raise ValueError("unexpected handoff response")
@@ -1241,7 +1247,7 @@ try:
         raise ValueError("invalid handoff release identity")
     if os.readlink("current") != "releases/" + identity:
         raise ValueError("handoff worker and release selector differ")
-    if request[0] == "SWITCH" and request[-1] != identity:
+    if request[0] in ("SWITCH", "ROLLBACK") and request[-1] != identity:
         raise ValueError("handoff did not select the requested package")
     print(worker, identity)
 except (OSError, ValueError) as error:
@@ -1276,7 +1282,7 @@ verify_listener() {
 
 handoff_capable() {
   local probe
-  probe=$("$1/bin/uos-gateway" --mac-service-worker /nonexistent /nonexistent 2>&1 || true)
+  probe=$("$1/bin/uos-gateway" --mac-service-worker-v2 /nonexistent /nonexistent 2>&1 || true)
   case "$probe" in
     *"Native macOS service refused"*) return 0 ;;
     *) return 1 ;;
@@ -1358,7 +1364,7 @@ rollback() {
   old_sha=$(release_sha "$previous_target") || old_sha=$(basename "$previous_target")
   [ "$(readlink "$SERVICE/current")" = "$new_target" ] || die "rollback precondition failed"
   if [ -n "$handoff_pid" ]; then
-    handoff_command "$handoff_pid" SWITCH "$identity" "$old_sha" || die "previous release could not regain the listener"
+    handoff_command "$handoff_pid" ROLLBACK "$identity" "$old_sha" || die "previous release could not regain the listener"
   else
     temp=$(make_link "$previous_target") || die "cannot create rollback selector"
     cas_link "$new_target" "$temp" || die "rollback CAS failed"
@@ -1372,6 +1378,19 @@ rollback() {
   fi
   die "rollback failed to verify health and listener for $old_sha"
 }
+
+if [ -n "$handoff_pid" ]; then
+  if handoff_command "$handoff_pid" CHECK_ENV >/dev/null; then
+    :
+  else
+    environment_rc=$?
+    if [ "$environment_rc" = 23 ] && health_has "${current_target##*/}" && verify_listener "${current_target##*/}"; then
+      write_status deferred-environment
+      exit 23
+    fi
+    die "cannot verify the active supervisor environment; an approved restart may be required"
+  fi
+fi
 
 if [ "$current_target" = "$new_target" ]; then
   line "current already selects $new_target"
@@ -1418,6 +1437,10 @@ if [ -n "$handoff_pid" ]; then
     if [ "$handoff_rc" = 22 ] && health_has "$old_sha" && verify_listener "$old_sha"; then
       write_status deferred-busy
       exit 22
+    fi
+    if [ "$handoff_rc" = 23 ] && wait_health "$old_sha" 5 && verify_listener "$old_sha"; then
+      write_status deferred-environment
+      exit 23
     fi
     if wait_health "$old_sha" 5 && verify_listener "$old_sha"; then
       write_status rolled-back
