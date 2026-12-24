@@ -74,7 +74,8 @@ namespace {
       refuse("KV database must be an owner-private regular file: " + database.string());
   }
 
-  rt::Task<void> watchHandoff(asio::posix::stream_descriptor& channel, http::HttpServer server, std::function<void()> shutdown) {
+  rt::Task<void> watchHandoff(asio::posix::stream_descriptor& channel, http::HttpServer server, rt::Promise<void> startup,
+                              std::function<void()> shutdown, char retirementAck) {
     if (!handoff::sendByte(channel.native_handle(), handoff::ready)) {
       shutdown();
       co_return;
@@ -99,9 +100,16 @@ namespace {
         shutdown();
         co_return;
       }
+      // Startup migrations and account/analytics maintenance can write KV.
+      // A retiring worker acknowledges safety only after these have settled.
+      if (!startup.settled()) {
+        if (handoff::sendByte(channel.native_handle(), handoff::busy)) continue;
+        shutdown();
+        co_return;
+      }
       const auto decision = server.shutdownWhenIdle(handoff::idleDeadlineMs);
       const bool drained = co_await decision.wait();
-      if (!handoff::sendByte(channel.native_handle(), drained ? handoff::draining : handoff::busy)) {
+      if (!handoff::sendByte(channel.native_handle(), drained ? retirementAck : handoff::busy)) {
         shutdown();
         co_return;
       }
@@ -109,7 +117,7 @@ namespace {
     }
   }
 
-  uos::rt::Task<void> serveMac(std::string databasePath, bool inherited) {
+  uos::rt::Task<void> serveMac(std::string databasePath, bool inherited, char retirementAck) {
     auto opening = uos::storage::kv::openKv(std::move(databasePath));
     std::shared_ptr<uos::rt::Kv> store = co_await std::move(opening);
     uos::kv::initializeKv(store);
@@ -177,7 +185,11 @@ namespace {
       const auto address = co_await server->ready.wait();
       std::fprintf(stderr, "[ai.ubq.fi] Native C++ Mac service %s on http://%s:%d/\n", channel ? "prepared" : "listening", address.hostname.c_str(),
                    static_cast<int>(address.port));
-      if (channel) handoffWatch.emplace(watchHandoff(*channel, *server, shutdown));
+      if (channel) {
+        auto startup = rt::allSettled(std::vector<rt::Promise<void>>{stopMaintenance(), *migration})
+                           .then([](const std::vector<rt::SettledResult<void>>&) {});
+        handoffWatch.emplace(watchHandoff(*channel, *server, std::move(startup), shutdown, retirementAck));
+      }
       co_await server->finished.wait();
     } catch (...) {
       failure = std::current_exception();
@@ -248,7 +260,9 @@ int uosMacServiceMain(int argc, char** argv) {
     if (executable != expected) refuse("executable is outside the selected package: " + executable.string());
 
     (void)::umask(0077);
-    const bool inherited = std::string_view(argv[1]) == "--mac-service-worker";
+    const std::string_view mode(argv[1]);
+    const bool safeProtocol = mode == handoff::workerArgument;
+    const bool inherited = safeProtocol || mode == handoff::legacyWorkerArgument;
     if (inherited) handoff::verifyWorkerDescriptors();
     else if (package.parent_path() == state / ".data/cpp-gateway/releases") return handoff::supervise(state, package);
     const int writerDescriptor = handoff::lockWriter(state);
@@ -261,7 +275,8 @@ int uosMacServiceMain(int argc, char** argv) {
     (void)uos::rt::installHttpClientTransport();
     uos::rt::loop().setUncaughtPolicy(uos::rt::UncaughtPolicy::report);
 
-    auto serving = serveMac((state / uos::storage::kv::BUN_KV_DATABASE_PATH).string(), inherited);
+    auto serving = serveMac((state / uos::storage::kv::BUN_KV_DATABASE_PATH).string(), inherited,
+                            safeProtocol ? handoff::safeRetirement : handoff::draining);
     uos::rt::blockOn(std::move(serving));
     return uos::rt::process::exitStatus();
   } catch (...) {

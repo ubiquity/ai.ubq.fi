@@ -89,7 +89,7 @@ namespace uos::serve {
       if (state->stopPromise) return *state->stopPromise;
       state->stopped = true;
       std::vector<rt::Promise<void>> tasks{state->reconciliation.value_or(rt::Promise<void>::resolve()), state->pruning.value_or(rt::Promise<void>::resolve())};
-      state->stopPromise = rt::all(std::move(tasks)).then([] {});
+      state->stopPromise = rt::allSettled(std::move(tasks)).then([](const std::vector<rt::SettledResult<void>>&) {});
       return *state->stopPromise;
     };
   }

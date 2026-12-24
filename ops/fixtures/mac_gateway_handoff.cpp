@@ -52,9 +52,16 @@ namespace {
       }
       if (waiting && streams.empty()) {
         (void)close(listener);
+        if (fs::exists(state / "stall-retirement")) {
+          fs::remove(state / "stall-retirement");
+          check(uos::mac_handoff::sendByte(control, uos::mac_handoff::safeRetirement));
+          std::ofstream(state / "retirement-stalled");
+          // Model a process stuck with the writer still held after ACK.
+          for (;;) (void)pause();
+        }
         check(sqlite3_close(database) == SQLITE_OK);
         (void)close(writer);
-        check(uos::mac_handoff::sendByte(control, 'D'));
+        check(uos::mac_handoff::sendByte(control, uos::mac_handoff::safeRetirement));
         return 0;
       }
       if (waiting && Clock::now() >= deadline) {
@@ -97,7 +104,7 @@ namespace {
 int main(int argc, char** argv) {
   try {
     if (argc != 4) return 64;
-    if (std::string(argv[1]) == "--mac-service-worker") return work(argv[2], argv[3]);
+    if (std::string_view(argv[1]) == uos::mac_handoff::workerArgument) return work(argv[2], argv[3]);
     const char* port = std::getenv("HANDOFF_PORT");
     if (!port) return 64;
     return uos::mac_handoff::supervise(argv[2], argv[3], INADDR_LOOPBACK, static_cast<std::uint16_t>(std::stoi(port)));
