@@ -182,6 +182,7 @@ namespace {
       auto response = co_await pending.wait();
       if (context_admission_failure::isLocalContextAdmissionFailure(response)) co_return response;
       if (!response.ok()) {
+        if (upstream_wire::isGatewayDeadlineResponse(response, req.signal())) co_return response;
         const auto status = response.status();
         const auto policy = response.headers().get("RateLimit-Policy").value_or("");
         if (!wf::isDeepSeekWaterfallAvailabilityStatus(status) || policy.starts_with("\"api-key\"")) co_return response;
