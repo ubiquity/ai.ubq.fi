@@ -324,6 +324,57 @@ namespace {
     }
   };
 
+  /** Delegates to MemoryKv and can hold the next sharded pin-row read after it snapshots the value. */
+  class PinGateKv final : public rt::Kv {
+  public:
+    explicit PinGateKv(std::shared_ptr<rt::MemoryKv> backing)
+        : entered(rt::withResolvers<void>()), release(rt::withResolvers<void>()),
+          completed(rt::withResolvers<void>()), backing(std::move(backing)) {}
+    rt::Task<rt::KvEntryMaybe<>> get(rt::KvKey key, rt::KvGetOptions options = {}) override {
+      if (isPinRowKey(key)) ++pinRowReads;
+      const bool blocked = blockNextPinRow && isPinRowKey(key);
+      if (blocked) blockNextPinRow = false;
+      auto value = co_await backing->get(std::move(key), options);
+      if (blocked) {
+        entered.resolve();
+        co_await release.promise.wait();
+        completed.resolve();
+      }
+      co_return value;
+    }
+    rt::Task<std::vector<rt::KvEntryMaybe<>>> getMany(std::vector<rt::KvKey> keys, rt::KvGetOptions options = {}) override {
+      return backing->getMany(std::move(keys), options);
+    }
+    rt::Task<rt::KvCommitResult> set(rt::KvKey key, rt::KvValue value, rt::KvSetOptions options = {}) override {
+      return backing->set(std::move(key), std::move(value), options);
+    }
+    rt::Task<void> delete_(rt::KvKey key) override { return backing->delete_(std::move(key)); }
+    std::unique_ptr<rt::KvListIterator> list(rt::KvListSelector selector, rt::KvListOptions options = {}) override {
+      return backing->list(std::move(selector), options);
+    }
+    std::unique_ptr<rt::AtomicOperation> atomic() override {
+      ++pinAtomicCalls;
+      return backing->atomic();
+    }
+    void close() override { backing->close(); }
+
+    bool blockNextPinRow = false;
+    std::size_t pinRowReads = 0;
+    std::size_t pinAtomicCalls = 0;
+    rt::Resolvers<void> entered;
+    rt::Resolvers<void> release;
+    rt::Resolvers<void> completed;
+
+  private:
+    std::shared_ptr<rt::MemoryKv> backing;
+    static bool isPinRowKey(const rt::KvKey& key) {
+      return key.size() >= 6 && key[0].isString() && key[0].string() == "uos_ai" &&
+             key[1].isString() && key[1].string() == "orchestrator_pins" &&
+             key[2].isString() && key[2].string() == "v1" &&
+             key[3].isString() && key[3].string() == "pins";
+    }
+  };
+
   struct FakeUpstream {
     std::vector<std::string> models;
     std::vector<json::object> bodies;
@@ -4374,6 +4425,101 @@ ASYNC_TEST("orchestrator handler: durable conversation pin preserves provider st
   auto restarted = co_await std::move(restartedTask);
   ASSERT(restarted.has_value());
   EXPECT_EQ(*restarted, *baseline);
+}
+
+ASYNC_TEST("orchestrator handler: a blocked pin KV read cannot delay persistence or drop local affinity") {
+  Fixture fixture;
+  auto gated = std::make_shared<PinGateKv>(fixture.store);
+  uos::kv::setKvForTest(gated);
+  orchestrator::setPinKvBudgetMsForTest(50);
+  const auto restoreBudget = rt::scopeExit([] { orchestrator::setPinKvBudgetMsForTest(std::nullopt); });
+  gated->blockNextPinRow = true;
+  auto persistTask = orchestrator::persistConversationPin("blocked-pin", SOL, rt::dateNow());
+  co_await std::move(persistTask);
+  EXPECT(!gated->blockNextPinRow);
+  EXPECT_EQ(orchestrator::conversationPin("blocked-pin", rt::dateNow()), std::optional<std::string>(std::string(SOL)));
+  gated->release.resolve();
+  co_await gated->completed.promise.wait();
+  co_await rt::microtask();
+  co_await rt::microtask();
+}
+
+ASYNC_TEST("orchestrator handler: a late durable pin read keeps a newer local pin") {
+  Fixture fixture;
+  const double now = rt::dateNow();
+  auto persistTask = orchestrator::persistConversationPin("late-read", SOL, now);
+  co_await std::move(persistTask);
+  orchestrator::resetPinsForTest();
+  auto gated = std::make_shared<PinGateKv>(fixture.store);
+  uos::kv::setKvForTest(gated);
+  orchestrator::setPinKvBudgetMsForTest(5'000);
+  const auto restoreBudget = rt::scopeExit([] { orchestrator::setPinKvBudgetMsForTest(std::nullopt); });
+  gated->blockNextPinRow = true;
+  rt::Promise<std::optional<std::string>> reading(orchestrator::resolveConversationPin("late-read", now + 1));
+  co_await gated->entered.promise.wait();
+  orchestrator::recordConversationPin("late-read", ASTRA, now + 1);
+  gated->release.resolve();
+  auto resolved = co_await reading.wait();
+  EXPECT_EQ(resolved, std::optional<std::string>(std::string(ASTRA)));
+  EXPECT_EQ(orchestrator::conversationPin("late-read", now + 1), std::optional<std::string>(std::string(ASTRA)));
+  co_await gated->completed.promise.wait();
+}
+
+ASYNC_TEST("orchestrator handler: an older pin write cannot overwrite a newer durable pin") {
+  Fixture fixture;
+  const double now = rt::dateNow();
+  auto gated = std::make_shared<PinGateKv>(fixture.store);
+  uos::kv::setKvForTest(gated);
+  orchestrator::setPinKvBudgetMsForTest(5'000);
+  const auto restoreBudget = rt::scopeExit([] { orchestrator::setPinKvBudgetMsForTest(std::nullopt); });
+  gated->blockNextPinRow = true;
+  rt::Promise<void> oldWrite(orchestrator::persistConversationPin("stale-order", SOL, now));
+  co_await gated->entered.promise.wait();
+  rt::Promise<void> newerWrite(orchestrator::persistConversationPin("stale-order", ASTRA, now + 1'000));
+  co_await newerWrite.wait();
+  orchestrator::resetPinsForTest();
+  gated->release.resolve();
+  co_await oldWrite.wait();
+  orchestrator::resetPinsForTest();
+  auto resolved = co_await orchestrator::resolveConversationPin("stale-order", now + 1'001);
+  EXPECT_EQ(resolved, std::optional<std::string>(std::string(ASTRA)));
+  co_await gated->completed.promise.wait();
+}
+
+ASYNC_TEST("orchestrator handler: repeated pin turns reuse a recent durable row and a model change writes immediately") {
+  Fixture fixture;
+  auto counting = std::make_shared<PinGateKv>(fixture.store);
+  uos::kv::setKvForTest(counting);
+  orchestrator::setPinKvBudgetMsForTest(5'000);
+  const auto restoreBudget = rt::scopeExit([] { orchestrator::setPinKvBudgetMsForTest(std::nullopt); });
+  const double now = rt::dateNow();
+
+  auto firstTask = orchestrator::persistConversationPin("repeated-pin", SOL, now);
+  co_await std::move(firstTask);
+  EXPECT_EQ(counting->pinRowReads, 1u);
+  EXPECT_EQ(counting->pinAtomicCalls, 1u);
+
+  auto repeatTask = orchestrator::persistConversationPin("repeated-pin", SOL, now + 60'000);
+  co_await std::move(repeatTask);
+  EXPECT_EQ(counting->pinRowReads, 1u);
+  EXPECT_EQ(counting->pinAtomicCalls, 1u);
+
+  auto switchTask = orchestrator::persistConversationPin("repeated-pin", ASTRA, now + 60'001);
+  co_await std::move(switchTask);
+  EXPECT_EQ(counting->pinRowReads, 2u);
+  EXPECT_EQ(counting->pinAtomicCalls, 2u);
+
+  orchestrator::resetPinsForTest();
+  auto restartedRepeatTask = orchestrator::persistConversationPin("repeated-pin", ASTRA, now + 120'000);
+  co_await std::move(restartedRepeatTask);
+  EXPECT_EQ(counting->pinRowReads, 3u);
+  EXPECT_EQ(counting->pinAtomicCalls, 2u);
+
+  orchestrator::resetPinsForTest();
+  auto restartedSwitchTask = orchestrator::persistConversationPin("repeated-pin", SOL, now + 120'001);
+  co_await std::move(restartedSwitchTask);
+  EXPECT_EQ(counting->pinRowReads, 4u);
+  EXPECT_EQ(counting->pinAtomicCalls, 3u);
 }
 
 ASYNC_TEST("orchestrator handler: durable conversation pins expire after seven days") {
