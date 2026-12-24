@@ -34,13 +34,29 @@ namespace uos::cache::prompt_cache_warning {
       std::optional<std::string> session;
     };
 
-    struct Session {
-      double misses;
-      double warningAtMs;
-      double lastMissAtMs;
+    struct Observation {
+      double atMs;
+      double input;
+      double cached;
+      std::optional<double> written;
+      std::string cohort;
       std::string provider;
       std::string model;
-      std::optional<double> written;
+    };
+
+    struct Session {
+      double misses = 0;
+      double warningAtMs = 0;
+      double lastMissAtMs = 0;
+      std::string provider{};
+      std::string model{};
+      std::optional<double> written{};
+      std::optional<double> missInput{};
+      double missCached = 0;
+      double observedAtMs = 0;
+      double previousInput = 0;
+      double previousPrefix = 0;
+      std::string cohort{};
     };
 
     struct State {
@@ -87,25 +103,50 @@ namespace uos::cache::prompt_cache_warning {
       return prefix;
     }
 
-    // Fields are individually validated before they become new state or enter the admin view.
+    bool tokenCount(double value) {
+      return rt::Number::isSafeInteger(value) && value >= 0;
+    }
+
+    std::optional<double> readCount(const rt::KvValue& value) {
+      return value.isNumber() && tokenCount(value.asNumber()) ? std::optional(value.asNumber()) : std::nullopt;
+    }
+
     std::optional<Session> readSession(const rt::KvValue& row, double now) {
       if (!row.isObject()) return std::nullopt;
-      const auto& misses = row["misses"];
-      const auto& warning = row["warning_at_ms"];
-      const auto& last = row["last_miss_at_ms"];
+      const auto count = readCount(row["misses"]);
+      const auto warning = readCount(row["warning_at_ms"]);
+      const auto last = readCount(row["last_miss_at_ms"]);
       const auto& provider = row["provider"];
       const auto& model = row["model"];
-      const auto& written = row["written"];
-      if (!misses.isNumber() || !warning.isNumber() || !last.isNumber() || !provider.isString() || !model.isString()) return std::nullopt;
-      const auto count = misses.asNumber();
-      const auto at = warning.asNumber();
-      const auto observed = last.asNumber();
-      if (!rt::Number::isSafeInteger(count) || count < 1 || !rt::Number::isSafeInteger(at) || at < 0 ||
-          !rt::Number::isSafeInteger(observed) || observed <= 0 || at > observed || (count == 1) != (at == 0) ||
-          now - observed >= SESSION_TTL_MS || provider.asString().size() > 64 || model.asString().size() > 256) return std::nullopt;
-      if (!written.isNullish() && (!written.isNumber() || !rt::Number::isSafeInteger(written.asNumber()) || written.asNumber() < 0)) return std::nullopt;
-      return Session{count, at, observed, provider.asString(), model.asString(),
-                     written.isNumber() ? std::optional(written.asNumber()) : std::nullopt};
+      const auto& cohort = row["cohort"];
+      const auto observed = readCount(row["observed_at_ms"]);
+      const auto input = readCount(row["previous_input"]);
+      const auto prefix = readCount(row["previous_prefix"]);
+      if (!count || !warning || !last || *warning > *last || (*count == 0) != (*last == 0) ||
+          (*count < 2) != (*warning == 0) || !provider.isString() || provider.asString().size() > 64 ||
+          !model.isString() || model.asString().size() > 256) return std::nullopt;
+
+      // Older rows contain an episode but have no comparison baseline.
+      Session session{.observedAtMs = *last};
+      if (observed && *observed >= *last && input && *input > 0 && prefix && *prefix <= *input &&
+          cohort.isString() && cohort.asString().size() == 64) {
+        session.observedAtMs = *observed;
+        session.previousInput = *input;
+        session.previousPrefix = *prefix;
+        session.cohort = cohort.asString();
+      }
+      if (session.observedAtMs <= 0 || now - session.observedAtMs >= SESSION_TTL_MS) return std::nullopt;
+      if (*count > 0 && now - *last < SESSION_TTL_MS) {
+        session.misses = *count;
+        session.warningAtMs = *warning;
+        session.lastMissAtMs = *last;
+        session.provider = provider.asString();
+        session.model = model.asString();
+        session.written = readCount(row["written"]);
+        session.missInput = readCount(row["miss_input"]);
+        session.missCached = readCount(row["miss_cached"]).value_or(0);
+      }
+      return session;
     }
 
     rt::KvValue storedSession(const Session& session) {
@@ -116,6 +157,12 @@ namespace uos::cache::prompt_cache_warning {
         {"provider", session.provider},
         {"model", session.model},
         {"written", session.written ? rt::KvValue(*session.written) : rt::KvValue(nullptr)},
+        {"miss_input", session.missInput ? rt::KvValue(*session.missInput) : rt::KvValue(nullptr)},
+        {"miss_cached", session.missCached},
+        {"observed_at_ms", session.observedAtMs},
+        {"previous_input", session.previousInput},
+        {"previous_prefix", session.previousPrefix},
+        {"cohort", session.cohort},
       });
     }
 
@@ -134,7 +181,7 @@ namespace uos::cache::prompt_cache_warning {
         double oldestAt = 0;
         for (const auto& candidate : rows) {
           const auto parsed = readSession(candidate.value, now);
-          const double at = parsed ? parsed->lastMissAtMs : 0;
+          const double at = parsed ? parsed->observedAtMs : 0;
           if (!oldest || at < oldestAt) { oldest = &candidate; oldestAt = at; }
         }
         atomic->check(*oldest).delete_(oldest->key);
@@ -212,28 +259,34 @@ namespace uos::cache::prompt_cache_warning {
       state->notifications = optional_telemetry_queue::createOptionalTelemetryQueue(std::move(options));
     }
 
-    rt::Task<void> persistCompleted(std::shared_ptr<State> owner, std::size_t shard, std::string digest, bool hit, Session observation) {
+    rt::Task<void> persistCompleted(std::shared_ptr<State> owner, std::size_t shard, std::string digest, Observation observation) {
       try {
         auto key = sessionPrefix(shard);
         key.emplace_back(std::move(digest));
         for (int attempt = 0; attempt < MAX_CONFLICT_ATTEMPTS; ++attempt) {
           const double now = rt::dateNow();
           const auto entry = co_await owner->kv->get(key);
-          const auto previous = readSession(entry.value, now);
-          if (hit) {
-            // A read before the first warning keeps the first cold miss counted.
-            if (!previous || previous->misses == 1) co_return;
-            auto atomic = owner->kv->atomic();
-            atomic->check(entry).delete_(key);
-            if ((co_await atomic->commit()).ok) co_return;
-            continue;
+          Session next = readSession(entry.value, now).value_or(Session{});
+          const bool comparable = next.cohort == observation.cohort && observation.input >= next.previousInput;
+          const bool miss = comparable && (observation.cached == 0 || observation.cached < next.previousPrefix / 2);
+          const bool raise = miss && next.misses == 1;
+          if (miss) {
+            next.misses = std::min(next.misses + 1, rt::Number::MAX_SAFE_INTEGER);
+            next.lastMissAtMs = std::max(next.lastMissAtMs, observation.atMs);
+            if (raise) next.warningAtMs = next.lastMissAtMs;
+            next.provider = observation.provider;
+            next.model = observation.model;
+            next.written = observation.written;
+            next.missInput = observation.input;
+            next.missCached = observation.cached;
+          } else if (next.misses >= 2 && observation.cached > 0 && (comparable || next.cohort.empty())) {
+            // A hit clears a raised warning. A single miss remains counted until expiry.
+            next = Session{.observedAtMs = next.observedAtMs};
           }
-          Session next = observation;
-          if (previous) {
-            next.misses = std::min(previous->misses + 1, rt::Number::MAX_SAFE_INTEGER);
-            next.lastMissAtMs = std::max(previous->lastMissAtMs, next.lastMissAtMs);
-            next.warningAtMs = next.misses == 2 ? next.lastMissAtMs : previous->warningAtMs;
-          }
+          next.observedAtMs = std::max({next.observedAtMs, next.lastMissAtMs, observation.atMs});
+          next.previousInput = observation.input;
+          next.previousPrefix = std::min(observation.input, observation.cached + observation.written.value_or(0));
+          next.cohort = observation.cohort;
           if (!entry.versionstamp) {
             if (co_await addSession(owner->kv, shard, entry, next, now)) co_return;
             continue;
@@ -242,7 +295,7 @@ namespace uos::cache::prompt_cache_warning {
           atomic->check(entry).set(key, storedSession(next), {.expireIn = SESSION_TTL_MS});
           if (!(co_await atomic->commit()).ok) continue;
           // The winning persisted transition owns the sole notification attempt, even when two workers serve the session.
-          if (next.misses == 2 && owner->notifications && owner->notifications->enqueue(true) != "enqueued")
+          if (raise && owner->notifications && owner->notifications->enqueue(true) != "enqueued")
             rt::console::warn("[ai.ubq.fi] Cache warning notification was dropped.");
           co_return;
         }
@@ -305,23 +358,26 @@ namespace uos::cache::prompt_cache_warning {
     // A request identity can contribute at most one terminal, including after recovery.
     if (!bound || !owner->requests.delete_(request) || !bound->session || !validUsage(usage)) return rt::Promise<void>::resolve();
     const auto shard = shardOf(*bound->session);
-    const bool hit = *usage.cachedInputTokens > 0;
-    const auto written = usage.cacheWriteInputTokens;
     const auto observedAt = rt::Math::trunc(rt::dateNow());
     if (!rt::Number::isSafeInteger(observedAt) || observedAt <= 0) return rt::Promise<void>::resolve();
-    Session observation{
-      .misses = 1,
-      .warningAtMs = 0,
-      .lastMissAtMs = observedAt,
+    // Persist only a keyed digest of the serving cohort in the comparison baseline.
+    std::string cohortScope(usage.provider);
+    cohortScope.push_back('\0');
+    cohortScope.append(usage.model);
+    Observation observation{
+      .atMs = observedAt,
+      .input = *usage.inputTokens,
+      .cached = *usage.cachedInputTokens,
+      .written = usage.cacheWriteInputTokens && tokenCount(*usage.cacheWriteInputTokens) ? usage.cacheWriteInputTokens : std::nullopt,
+      .cohort = scopedHash(owner->identityKey, cohortScope, usage.accountCohortId),
       .provider = std::string(usage.provider.size() <= 64 ? usage.provider : "unknown"),
       .model = std::string(usage.model.size() <= 256 ? usage.model : "unknown"),
-      .written = written && rt::Number::isSafeInteger(*written) && *written >= 0 ? written : std::nullopt,
     };
     // Serialize local writers in this shard. CAS arbitrates overlapping Mac service generations.
     auto& tail = owner->writes[shard];
     const auto previous = tail.value_or(rt::Promise<void>::resolve());
-    auto next = previous.then([owner, shard, digest = std::move(*bound->session), hit, observation = std::move(observation)] {
-      return rt::Promise<void>(persistCompleted(owner, shard, digest, hit, observation));
+    auto next = previous.then([owner, shard, digest = std::move(*bound->session), observation = std::move(observation)] {
+      return rt::Promise<void>(persistCompleted(owner, shard, digest, observation));
     }).catch_(rt::ignoreRejection);
     tail = next;
     (void)next.finally_([weak = std::weak_ptr<State>(owner), shard, next] {
@@ -356,8 +412,9 @@ namespace uos::cache::prompt_cache_warning {
           {"session_ref", reference},
           {"provider", session.provider},
           {"model", session.model},
-          {"zero_cache_requests", rt::makeNumber(session.misses)},
-          {"cached_input_tokens", 0},
+          {"miss_requests", rt::makeNumber(session.misses)},
+          {"input_tokens", session.missInput ? rt::makeNumber(*session.missInput) : json::value(nullptr)},
+          {"cached_input_tokens", rt::makeNumber(session.missCached)},
           {"cache_write_input_tokens", session.written ? rt::makeNumber(*session.written) : json::value(nullptr)},
           {"warning_at_ms", rt::makeNumber(session.warningAtMs)},
           {"last_miss_at_ms", rt::makeNumber(session.lastMissAtMs)},

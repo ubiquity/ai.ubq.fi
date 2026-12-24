@@ -108,6 +108,7 @@ namespace {
 ASYNC_TEST("cache warning restart preserves cold, raised and recovered state without repeating alerts") {
   Fixture fixture;
   co_await fixture.start();
+  co_await observe(hit).wait();
   const auto initial = observe(miss);
   co_await fixture.restart();
   co_await initial.wait();
@@ -123,7 +124,7 @@ ASYNC_TEST("cache warning restart preserves cold, raised and recovered state wit
   const auto raised = co_await view();
   EXPECT_EQ(rt::getNumber(raised, "active_count"), 1);
   const auto firstRef = reference(raised);
-  EXPECT_EQ(rt::getNumber(rt::getArray(raised, "warnings")->front(), "zero_cache_requests"), 2);
+  EXPECT_EQ(rt::getNumber(rt::getArray(raised, "warnings")->front(), "miss_requests"), 2);
   EXPECT_EQ(fixture.posts, 1U);
   const auto rows = co_await fixture.rows();
   ASSERT_EQ(rows.size(), 1U);
@@ -151,6 +152,81 @@ ASYNC_TEST("cache warning restart preserves cold, raised and recovered state wit
   EXPECT_EQ(fixture.posts, 2U);
 }
 
+ASYNC_TEST("cache warning counts loss of a previously written prefix across restarts") {
+  Fixture fixture;
+  co_await fixture.start();
+  const warning::Usage warm{"fixture-provider", "fixture-model", "reported", 150'000, 148'372, 1'628, "account-a"};
+  const warning::Usage partial{"fixture-provider", "fixture-model", "reported", 156'888, 8'945, 147'943, "account-a"};
+  const warning::Usage recovered{"fixture-provider", "fixture-model", "reported", 156'888, 148'372, 8'516, "account-a"};
+  co_await observe(warm).wait();
+  co_await fixture.restart();
+  co_await observe(partial).wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+  co_await fixture.restart();
+  co_await observe(partial).wait();
+  co_await fixture.restart();
+  const auto raised = co_await view();
+  const auto* warnings = rt::getArray(raised, "warnings");
+  ASSERT(warnings && warnings->size() == 1);
+  const auto& row = warnings->front();
+  EXPECT_EQ(rt::getNumber(row, "miss_requests"), 2);
+  EXPECT_EQ(rt::getNumber(row, "input_tokens"), 156'888);
+  EXPECT_EQ(rt::getNumber(row, "cached_input_tokens"), 8'945);
+  EXPECT_EQ(rt::getNumber(row, "cache_write_input_tokens"), 147'943);
+  EXPECT_EQ(fixture.posts, 1U);
+
+  co_await observe(partial).wait();
+  co_await warning::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts, 1U);
+  co_await observe(recovered).wait();
+  co_await fixture.restart();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+}
+
+ASYNC_TEST("cache warnings establish a baseline on cold starts, context shrinks and cohort changes") {
+  Fixture fixture;
+  co_await fixture.start();
+  const warning::Usage cold{"fixture-provider", "fixture-model", "reported", 156'888, 0, 156'888, "account-a"};
+  const warning::Usage compacted{"fixture-provider", "fixture-model", "reported", 10'000, 0, 10'000, "account-a"};
+  co_await observe(cold).wait();
+  co_await observe(compacted).wait();
+  auto switched = cold;
+  switched.model = "other-model";
+  co_await observe(switched).wait();
+  switched.accountCohortId = "account-b";
+  co_await observe(switched).wait();
+  co_await observe(switched).wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+  co_await observe(switched).wait();
+  co_await warning::flushNotificationsForTest().wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 1);
+  EXPECT_EQ(fixture.posts, 1U);
+}
+
+ASYNC_TEST("cache warnings load and recover episodes from the old row format") {
+  Fixture fixture;
+  co_await fixture.start();
+  co_await observe(hit).wait();
+  const auto rows = co_await fixture.rows();
+  ASSERT_EQ(rows.size(), 1U);
+  const auto now = rt::Math::trunc(rt::dateNow());
+  auto writing = fixture.kv->set(rows.front().key, rt::KvValue::object({
+    {"misses", 2}, {"warning_at_ms", now}, {"last_miss_at_ms", now},
+    {"provider", "fixture-provider"}, {"model", "fixture-model"}, {"written", 3},
+  }));
+  EXPECT((co_await std::move(writing)).ok);
+  co_await fixture.restart();
+  const auto legacy = co_await view();
+  const auto* warnings = rt::getArray(legacy, "warnings");
+  ASSERT(warnings && warnings->size() == 1);
+  EXPECT_EQ(rt::getNumber(warnings->front(), "miss_requests"), 2);
+  EXPECT_EQ(rt::getNumber(warnings->front(), "cached_input_tokens"), 0);
+  EXPECT(!rt::getNumber(warnings->front(), "input_tokens"));
+  co_await observe(hit).wait();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+  EXPECT_EQ(fixture.posts, 0U);
+}
+
 ASYNC_TEST("cache warning storage ignores malformed state and never replaces a corrupt identity key") {
   Fixture fixture;
   co_await fixture.start();
@@ -161,6 +237,8 @@ ASYNC_TEST("cache warning storage ignores malformed state and never replaces a c
   auto corrupting = fixture.kv->set(key, rt::KvValue("corrupt row"));
   EXPECT((co_await std::move(corrupting)).ok);
   co_await fixture.restart();
+  EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
+  co_await observe(miss).wait();
   EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
   co_await observe(miss).wait();
   EXPECT_EQ(rt::getNumber(co_await view(), "active_count"), 0);
@@ -223,6 +301,7 @@ ASYNC_TEST("cache warning episodes expire after seven days without a miss") {
   const auto before = rt::dateNow();
   const auto restore = rt::scopeExit([platformClock] { rt::globalDateNow() = platformClock; });
   rt::globalDateNow() = [before] { return before; };
+  co_await observe(hit).wait();
   co_await observe(miss).wait();
   co_await observe(miss).wait();
   co_await warning::flushNotificationsForTest().wait();
@@ -237,6 +316,7 @@ ASYNC_TEST("cache warning episodes expire after seven days without a miss") {
 ASYNC_TEST("overlapping cache warning trackers publish only for the winning CAS transition") {
   Fixture fixture;
   co_await fixture.start();
+  co_await observe(hit).wait();
   co_await observe(miss).wait();
   co_await warning::closeNotifications().wait();
   warning::resetForTest();
@@ -265,7 +345,7 @@ ASYNC_TEST("overlapping cache warning trackers publish only for the winning CAS 
   EXPECT_EQ(rt::getNumber(latest, "active_count"), 1);
   const auto* warnings = rt::getArray(latest, "warnings");
   ASSERT(warnings && warnings->size() == 1);
-  EXPECT_EQ(rt::getNumber(warnings->front(), "zero_cache_requests"), 3);
+  EXPECT_EQ(rt::getNumber(warnings->front(), "miss_requests"), 3);
   EXPECT_EQ(fixture.posts, 1U);
   priorKv->close();
 }

@@ -523,6 +523,7 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
     EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
     co_await send(1, cacheA, session);
     EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
+    co_await send(0, cacheA, session);
     co_await send(0, cacheA, "separate-fixture-session");
     EXPECT_EQ(rt::getNumber(co_await fixture.loadCacheWarnings(), "active_count"), 0);
     co_await send(0, cacheB, session, true);
@@ -535,7 +536,8 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
     ASSERT(reference && reference->size() == 32);
     EXPECT_EQ(rt::getString(row, "model"), MODEL);
     EXPECT_EQ(rt::getString(row, "provider"), "chatgpt_codex");
-    EXPECT_EQ(rt::getNumber(row, "zero_cache_requests"), 2);
+    EXPECT_EQ(rt::getNumber(row, "miss_requests"), 2);
+    EXPECT_EQ(rt::getNumber(row, "input_tokens"), 2);
     EXPECT_EQ(rt::getNumber(row, "cached_input_tokens"), 0);
     EXPECT_EQ(rt::getNumber(row, "cache_write_input_tokens"), 2);
     EXPECT(rt::getNumber(row, "warning_at_ms").value_or(0) > 0);
@@ -561,7 +563,7 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
     const auto* secondRows = rt::getArray(second, "warnings");
     ASSERT(secondRows && secondRows->size() == 1);
     EXPECT_EQ(rt::getString(secondRows->front(), "session_ref"), reference);
-    EXPECT_EQ(rt::getNumber(secondRows->front(), "zero_cache_requests"), 2);
+    EXPECT_EQ(rt::getNumber(secondRows->front(), "miss_requests"), 2);
     co_await warning::flushNotificationsForTest().wait();
     EXPECT_EQ(fixture.notificationPosts, 2);
   } catch (...) {

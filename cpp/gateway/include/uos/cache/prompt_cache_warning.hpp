@@ -23,6 +23,7 @@ namespace uos::cache::prompt_cache_warning {
     std::optional<double> inputTokens;
     std::optional<double> cachedInputTokens;
     std::optional<double> cacheWriteInputTokens;
+    std::string_view accountCohortId{};
   };
   // Request delivery has settled before this call. The terminal task drains the durable write.
   rt::Promise<void> recordCompleted(const rt::Request& request, const Usage& usage);

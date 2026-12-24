@@ -270,11 +270,14 @@ namespace uos::handler::terminal_log {
       const bool completed = !data.streamReadFailure && telemetry && telemetry->completed;
       auto cacheWarningWrite = rt::Promise<void>::resolve();
       if (completed && data.response.ok() && data.deliveryOutcome == "delivered" && input.request) {
-        const auto model = telemetry->orchestratorDecision && telemetry->orchestratorDecision->servedModel
-          ? *telemetry->orchestratorDecision->servedModel : telemetry->model.value_or("unknown");
-        cacheWarningWrite = cache::prompt_cache_warning::recordCompleted(*input.request, {
-          provider, model, telemetry->usageTelemetryStatus, telemetry->inputTokens, telemetry->cachedInputTokens, telemetry->cacheWriteInputTokens,
-        });
+        const auto& model = telemetry->orchestratorDecision && telemetry->orchestratorDecision->servedModel
+          ? telemetry->orchestratorDecision->servedModel : telemetry->model;
+        if (model) {
+          cacheWarningWrite = cache::prompt_cache_warning::recordCompleted(*input.request, {
+            provider, *model, telemetry->usageTelemetryStatus, telemetry->inputTokens, telemetry->cachedInputTokens, telemetry->cacheWriteInputTokens,
+            accountCohortId ? std::string_view(*accountCohortId) : std::string_view{},
+          });
+        }
       }
       if (input.authenticatedRequest == false) {
         co_await cacheWarningWrite.wait();
