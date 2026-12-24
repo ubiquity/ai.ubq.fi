@@ -491,6 +491,66 @@ ASYNC_TEST("direct Claude retries a system role rejection once and remembers the
   EXPECT_EQ(rt::getString(captured[4].at("messages").at(1), "role"), "system");
 }
 
+ASYNC_TEST("direct Claude recognizes an unindexed messages system role rejection") {
+  auto body = codexBody(json::array{
+    json::object{{"role", "user"}, {"content", "question"}},
+    json::object{{"role", "developer"}, {"content", "note"}},
+    json::object{{"role", "user"}, {"content", "continuation"}},
+  });
+  body["model"] = "claude-future-role-probe-44";
+  body["instructions"] = "stable policy";
+  std::vector<json::object> captured;
+  const rt::Fetch fetcher([&](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+    captured.push_back(rt::jsonParse(std::get<std::string>(*init.body)).as_object());
+    if (captured.size() == 1)
+      return rt::Response(R"({"type":"error","error":{"type":"invalid_request_error","message":"messages: Unexpected role \"system\". The Messages API accepts a top-level system parameter."}})",
+                          {.status = 400, .headers = rt::Headers{{"content-type", "application/json"}}});
+    return messagesSse();
+  });
+  auto options = directOptions(fetcher);
+  AWAIT(first, cc::fetchClaudeCodeResponses(body, options));
+  EXPECT_EQ(first.response.status(), 200.0);
+  EXPECT_EQ(first.classification.kind, "ok");
+  EXPECT((co_await first.response.text()).find("OK") != std::string::npos);
+  ASSERT_EQ(captured.size(), 2u);
+  EXPECT_EQ(rt::getString(captured[0].at("messages").at(1), "role"), "system");
+  EXPECT_EQ(rt::jsonStringify(captured[0].at("system")), rt::jsonStringify(captured[1].at("system")));
+  ASSERT_EQ(captured[1].at("messages").as_array().size(), 1u);
+  const auto& fallback = captured[1].at("messages").at(0).at("content");
+  EXPECT_EQ(rt::getString(fallback.at(0), "text"), "question");
+  EXPECT_EQ(rt::getString(fallback.at(1), "text"), "[Earlier instruction, quoted as user context]\n{\"role\":\"developer\",\"content\":\"note\"}");
+  EXPECT_EQ(rt::getString(fallback.at(2), "text"), "continuation");
+
+  AWAIT(second, cc::fetchClaudeCodeResponses(body, options));
+  EXPECT_EQ(second.response.status(), 200.0);
+  ASSERT_EQ(captured.size(), 3u);
+  EXPECT_EQ(rt::jsonStringify(captured[1]), rt::jsonStringify(captured[2]));
+}
+
+ASYNC_TEST("direct Claude falls back to quoted reminders when native placement breaks explicit TTL order") {
+  auto body = codexBody(json::array{
+    json::object{{"role", "user"}, {"content", "question"}},
+    json::object{{"role", "developer"}, {"content", json::array{json::object{{"type", "input_text"}, {"text", "policy"}, {"cache_control", json::object{{"type", "ephemeral"}, {"ttl", "1h"}}}}}}},
+    json::object{{"role", "user"}, {"content", json::array{json::object{{"type", "input_text"}, {"text", "more"}, {"cache_control", json::object{{"type", "ephemeral"}, {"ttl", "5m"}}}}}}},
+  });
+  std::vector<json::object> captured;
+  const rt::Fetch fetcher([&](rt::RequestInfo, rt::RequestInit init) {
+    captured.push_back(rt::jsonParse(std::get<std::string>(*init.body)).as_object());
+    return messagesSse();
+  });
+  AWAIT(result, cc::fetchClaudeCodeResponses(body, directOptions(fetcher)));
+  EXPECT_EQ(result.response.status(), 200.0);
+  ASSERT_EQ(captured.size(), 1u);
+  EXPECT(!rt::get(captured[0], "system"));
+  const auto& messages = captured[0].at("messages").as_array();
+  ASSERT_EQ(messages.size(), 1u);
+  const auto& content = messages.at(0).at("content").as_array();
+  ASSERT_EQ(content.size(), 3u);
+  EXPECT_EQ(rt::getString(content.at(1).at("cache_control"), "ttl"), "1h");
+  EXPECT_EQ(rt::getString(content.at(2).at("cache_control"), "ttl"), "5m");
+  EXPECT(rt::startsWith(rt::getString(content.at(1), "text").value_or(""), "[Earlier instruction, quoted as user context]"));
+}
+
 ASYNC_TEST("direct Claude preserves grouped shell and high-detail view_image results in order across retry") {
   const std::string redBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mP4z8DwHwAFAAH/VscvDQAAAABJRU5ErkJggg==";
   const std::string greenBase64 = "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNg+M/wHwAEAQH/rrVV9QAAAABJRU5ErkJggg==";
