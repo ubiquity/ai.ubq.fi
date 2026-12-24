@@ -73,6 +73,10 @@ case "$tool" in
     exit 0
     ;;
   git)
+    if [ "${1:-}" = -C ]; then
+      cd "$2" || exit 66
+      shift 2
+    fi
     case "${1:-}" in
       rev-parse)
         case " $* " in
@@ -83,6 +87,9 @@ case "$tool" in
         esac
         last=
         for arg in "$@"; do last=$arg; done
+        case "$last" in
+          *'^{'tree'}') printf '%s\n' "$TEST_REPO_TREE"; exit 0 ;;
+        esac
         if [ "$last" = HEAD ]; then
           if [ -f "$TEST_LOCK_PATH/pid" ]; then
             cat "$TEST_LOCK_PATH/pid" > "$TEST_LOCK_OBSERVED"
@@ -94,10 +101,19 @@ case "$tool" in
           exit 0
         fi
         ;;
-      ls-files|diff|status)
+      ls-files|ls-tree|diff|status)
         exit 0
         ;;
       worktree)
+        if [ -n "${TEST_BUILD_FIXTURE:-}" ]; then
+          case "${2:-}" in
+            add)
+              cp -R "$TEST_BUILD_FIXTURE/." "$4/" || exit 66
+              printf '%s\n' "$4" > "$TEST_SERVICE_ROOT/test-worktree"
+              exit 0
+              ;;
+          esac
+        fi
         printf '%s\n' 'fixture git refuses worktree operations' >&2
         exit 9
         ;;
@@ -125,7 +141,7 @@ case "$tool" in
     done
     [ -n "$staging" ] || exit 64
     mkdir -p "$staging/bin"
-    printf '{"gitCommit":"%s"}\n' "$TEST_REPO_ID" > "$staging/VERSION"
+    printf '{"gitCommit":"%s","gitTree":"%s"}\n' "${TEST_ARCHIVE_ID:-$TEST_REPO_ID}" "$TEST_REPO_TREE" > "$staging/VERSION"
     cat > "$staging/bin/uos-gateway" <<EOF
 #!/bin/sh
 if [ "\$1" = "--version" ]; then
@@ -447,6 +463,7 @@ raise SystemExit("network sandbox did not deny external connection")
             "TEST_FAKE_BIN": str(self.bin),
             "TEST_FAKE_LOG": str(self.fake_log),
             "TEST_REPO_ID": IDENTITY,
+            "TEST_REPO_TREE": "3" * 40,
             "TEST_SERVICE_ROOT": str(self.service),
             "TEST_LOCK_PATH": str(self.lock),
             "TEST_LOCK_OBSERVED": str(self.observed_lock_pid),
@@ -1092,6 +1109,64 @@ raise SystemExit("network sandbox did not deny external connection")
         )
         return old_process, old_daemon_pid, new_process, new_daemon_pid
 
+    def test_fast_package_uses_snapshot_and_accepts_absent_previous_release_on_bash_32(self):
+        fixture = self.root / "source snapshot"
+        wrapper = fixture / "cpp" / "gateway" / "packaging" / "macos" / "mac-service.cpp"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text("captured wrapper\n")
+        (fixture / "static").mkdir()
+        (fixture / "static" / "asset.js").write_text("captured asset\n")
+        (self.repo / "static").mkdir()
+        (self.repo / "static" / "asset.js").write_text("changed live asset\n")
+        packager = fixture / "ops" / "package-mac-from-build-root.py"
+        self.write_executable(packager, """#!/usr/bin/python3
+import argparse
+from pathlib import Path
+p = argparse.ArgumentParser()
+for flag in ('source', 'work-dir', 'archive', 'build-root', 'sqlite-object', 'identity', 'output'):
+    p.add_argument('--' + flag)
+a = p.parse_args()
+source = Path(a.source)
+assert source == Path(__file__).resolve().parents[1]
+assert source.name.startswith('worktree.')
+assert (source / 'cpp/gateway/packaging/macos/mac-service.cpp').read_text() == 'captured wrapper\\n'
+assert (source / 'static/asset.js').read_text() == 'captured asset\\n'
+Path(a.output).write_bytes(b'fixture archive')
+""")
+        build_root = self.root / "completed build"
+        receipt = build_root / "runs" / "1" / "provenance.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(json.dumps({
+            "source_identity": {"worktree_clean": True, "commit": IDENTITY},
+            "identity_unchanged": True,
+            "inputs_unchanged": True,
+            "arguments": {"release_commit": IDENTITY},
+        }))
+        (build_root / "libuos_gateway.a").touch()
+        sqlite_object = self.root / "sqlite.o"
+        sqlite_object.touch()
+
+        result = self.run_script("--dry-run", "--build-root", build_root, "--sqlite-object", sqlite_object,
+                                 overrides={"TEST_BUILD_FIXTURE": fixture})
+
+        self.assertEqual(result.returncode, 0, self.read_log())
+        self.assertIn("fast packaging from verified build root", self.read_log())
+        self.assertNotIn("falling back", self.read_log())
+        self.assertFalse(self.lock.exists())
+
+    def test_stale_supplied_archive_is_rejected_even_with_existing_release(self):
+        archive = self.root / "archive.tar.gz"
+        archive.write_bytes(b"fixture archive\n")
+        initial = self.run_script("--dry-run", "--archive", archive)
+        self.assertEqual(initial.returncode, 0, self.read_log())
+        (self.service / "current").symlink_to("releases/" + IDENTITY)
+        result = self.run_script("--archive", archive, overrides={"TEST_ARCHIVE_ID": "8" * 40})
+        self.assertEqual(result.returncode, 1, self.read_log())
+        self.assertIn("VERSION does not match the captured Git commit and tree", self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + IDENTITY)
+        self.assertEqual(self.events("launchctl"), [])
+        self.assertFalse(self.lock.exists())
+
     def test_listener_mismatch_restores_previous_verified_release(self):
         previous_id = "2" * 40
         previous = self.service / "releases" / previous_id
@@ -1131,17 +1206,7 @@ raise SystemExit("network sandbox did not deny external connection")
             "0.180.0",
             "0.180.0",
         )
-        release = self.service / "releases" / IDENTITY
-        self.write_executable(
-            release / "bin" / "uos-gateway",
-            "#!/bin/sh\n"
-            "if [ \"${1:-}\" = \"--version\" ]; then printf 'uos-gateway %s\\n' \"$TEST_REPO_ID\"; "
-            "else printf 'Native macOS service refused\\n' >&2; fi\n",
-        )
-        (release / "VERSION").write_text(
-            json.dumps({"gitCommit": IDENTITY}) + "\n",
-            encoding="utf-8",
-        )
+        self.service.mkdir(parents=True)
         (self.service / "current").symlink_to("releases/" + IDENTITY)
         archive = self.root / "gateway archive.tar.gz"
         archive.write_bytes(b"fixture archive\n")

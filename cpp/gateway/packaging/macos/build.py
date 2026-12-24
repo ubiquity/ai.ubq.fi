@@ -47,7 +47,10 @@ def run(*command, env, cwd=ROOT):
 
 
 def source_identity(env):
-    if capture("git", "status", "--porcelain", env=env):
+    if capture("git", "status", "--porcelain", "--untracked-files=all", env=env) or capture(
+        "git", "status", "--porcelain", "--ignored", "--untracked-files=all", "--",
+        "cpp/gateway", "static", "favicon.png", "favicon-32.png", env=env,
+    ):
         raise ValueError("A committed, clean source checkout is required")
     return capture("git", "show", "-s", "--format=%H%n%T%n%ct", "HEAD", env=env).splitlines()
 
@@ -219,11 +222,11 @@ def build(work, output, jobs):
                "buildDate": datetime.fromtimestamp(int(epoch), timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
                "compiler": profile["compiler"], "sdk": capture("xcrun", "--show-sdk-version", env=env), "static": versions}
     (stage / "VERSION").write_text(json.dumps(version, sort_keys=True, indent=2) + "\n")
-    if source_identity(env) != [commit, tree, epoch]:
-        raise ValueError("Source identity changed during packaging")
     with tempfile.TemporaryDirectory(prefix=".uos-gateway.", dir=output.parent) as scratch:
         archive = Path(scratch) / output.name
         archive_tree(stage, archive, int(epoch))
+        if source_identity(env) != [commit, tree, epoch]:
+            raise ValueError("Source identity changed during packaging")
         os.link(archive, output)
 
 

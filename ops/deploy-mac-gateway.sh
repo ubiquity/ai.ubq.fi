@@ -37,6 +37,7 @@ SQLITE_OBJECT_OVERRIDE=""
 SQLITE_PREFIX="${SQLITE_PREFIX:-/opt/homebrew/opt/sqlite}"
 DEPLOY_SUCCESS=0
 worktree=""
+staging=""
 lock=""
 lock_recovery=""
 lock_pid_tmp=""
@@ -769,8 +770,10 @@ write_status() {
 
 cleanup() {
   if [ -n "${worktree:-}" ] && [ -d "$worktree" ] && [ "${DEPLOY_SUCCESS:-0}" = 1 ]; then
-    git -C "$ROOT" worktree remove --force "$worktree" >/dev/null 2>&1 || true
-    git -C "$ROOT" worktree prune >/dev/null 2>&1 || true
+    git -C "$ROOT" worktree remove "$worktree" >/dev/null 2>&1 || true
+  fi
+  if [ -n "${staging:-}" ]; then
+    rm -rf "$staging" 2>/dev/null || true
   fi
   if [ -n "${lock_pid_tmp:-}" ]; then
     rm -f "$lock_pid_tmp" 2>/dev/null || true
@@ -969,6 +972,19 @@ else
   use_archive=0
 fi
 
+verify_build_worktree() {
+  [ "$(git -C "$worktree" rev-parse HEAD)" = "$identity" ] || die "build worktree identity changed: $worktree"
+  local changes
+  changes=$(git -C "$worktree" status --porcelain --untracked-files=all --ignored) || die "cannot inspect build worktree: $worktree"
+  [ -z "$changes" ] || die "build worktree differs from captured commit: $worktree"
+}
+
+create_build_worktree() {
+  worktree=$(mktemp -d "$deploy_root/worktree.XXXXXXXX") || die "cannot allocate build worktree"
+  git worktree add --detach "$worktree" "$identity" || die "cannot create build worktree"
+  verify_build_worktree
+}
+
 if [ "$use_archive" = 0 ]; then
   write_status build
   if [ -f "$archive" ]; then
@@ -990,6 +1006,7 @@ if [ "$use_archive" = 0 ]; then
   fi
 
   if [ ! -f "$archive" ]; then
+    create_build_worktree
     build_root=""
     if [ -n "$BUILD_ROOT_OVERRIDE" ]; then
       build_root=$(cd "$BUILD_ROOT_OVERRIDE" && pwd -P)
@@ -1011,27 +1028,31 @@ import sys
 
 paths = sorted(glob.glob(os.path.join(sys.argv[1], "runs", "*", "provenance.json")), key=os.path.getmtime)
 if paths:
-    print(json.load(open(paths[-1])).get("arguments", {}).get("release_commit") or "")
+    receipt = json.load(open(paths[-1]))
+    source = receipt.get("source_identity", {})
+    if source.get("worktree_clean") and receipt.get("identity_unchanged") and receipt.get("inputs_unchanged"):
+        commit = source.get("commit")
+        if commit == receipt.get("arguments", {}).get("release_commit"):
+            print(commit)
 PY
 )
       if [ "$build_release_commit" != "$identity" ]; then
         line "rebuilding release identity in $build_root"
-        if ! ( cd "$ROOT" && bash cpp/gateway/tools/macos-build.sh --build-root "$build_root" \
-          --sqlite-prefix "$SQLITE_PREFIX" --jobs "$JOBS" --suite none --release-commit "$identity" ); then
+        if ! ( cd "$worktree" && bash cpp/gateway/tools/macos-build.sh --build-root "$build_root" \
+          --sqlite-prefix "$SQLITE_PREFIX" --jobs "$JOBS" --suite none --require-clean --release-commit "$identity" ); then
           die "release-identity rebuild failed in $build_root"
         fi
       fi
       package_work="$deploy_root/package-work-$(date +%s)-$$"
       line "fast packaging from verified build root $build_root"
-      previous_release_args=()
+      set --
       current_for_build=$(readlink "$SERVICE/current" 2>/dev/null || true)
       if [ -n "$current_for_build" ] && [ -d "$SERVICE/$current_for_build" ]; then
-        previous_release_args=(--previous-release "$SERVICE/$current_for_build")
+        set -- --previous-release "$SERVICE/$current_for_build"
       fi
-      if python3 -B "$ROOT/ops/package-mac-from-build-root.py" \
-        --source "$ROOT" --identity "$identity" --build-root "$build_root" \
-        --output "$archive" --work-dir "$package_work" --sqlite-object "$sqlite_object" \
-        "${previous_release_args[@]}"; then
+      if python3 -B "$worktree/ops/package-mac-from-build-root.py" \
+        --source "$worktree" --identity "$identity" --build-root "$build_root" \
+        --output "$archive" --work-dir "$package_work" --sqlite-object "$sqlite_object" "$@"; then
         shasum -a 256 "$archive" | awk '{print $1}' > "$archive.sha256"
         line "archive sha256=$(cat "$archive.sha256")"
       else
@@ -1044,22 +1065,7 @@ PY
   fi
 
   if [ ! -f "$archive" ]; then
-    worktree="$deploy_root/worktree"
-    if [ -d "$worktree" ]; then
-      existing_head=$(git -C "$worktree" rev-parse HEAD 2>/dev/null || true)
-      existing_dirty=$(git -C "$worktree" status --porcelain 2>/dev/null || true)
-      if [ "$existing_head" = "$identity" ] && [ -z "$existing_dirty" ]; then
-        line "reusing clean build worktree $worktree"
-      else
-        line "replacing stale build worktree $worktree"
-        git worktree remove --force "$worktree" || die "cannot remove stale build worktree: $worktree"
-        git worktree prune
-        git worktree add --detach "$worktree" "$identity" || die "cannot create build worktree"
-      fi
-    else
-      git worktree add --detach "$worktree" "$identity" || die "cannot create build worktree"
-    fi
-
+    verify_build_worktree
     line "building macOS package from $identity (this is the slow stage)"
     if ! ( cd "$worktree" && python3 -B cpp/gateway/packaging/macos/build.py "$archive" --jobs "$JOBS" ); then
       die "macOS package build failed; worktree retained at $worktree"
@@ -1082,11 +1088,44 @@ fi
 write_status extract
 release="$SERVICE/releases/$identity"
 verify_release() {
-  local dir="$1" commit version probe lib
-  [ -f "$dir/VERSION" ] || die "release has no VERSION: $dir"
-  [ -x "$dir/bin/uos-gateway" ] || die "release has no executable: $dir/bin/uos-gateway"
-  commit=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1]))["gitCommit"])' "$dir/VERSION") || die "release VERSION is invalid: $dir"
-  [ "$commit" = "$identity" ] || die "release commit $commit does not match source identity $identity"
+  local dir="$1" version probe lib linked
+  [ -f "$dir/VERSION" ] && [ ! -L "$dir/VERSION" ] || die "release has no regular VERSION: $dir"
+  [ -f "$dir/bin/uos-gateway" ] && [ ! -L "$dir/bin/uos-gateway" ] && [ -x "$dir/bin/uos-gateway" ] || die "release has no regular executable: $dir/bin/uos-gateway"
+  if ! python3 - "$dir" "$identity" <<'PYVERIFY'
+import json
+from pathlib import Path
+import subprocess
+import sys
+
+release, identity = Path(sys.argv[1]), sys.argv[2]
+version = json.loads((release / "VERSION").read_text())
+tree = subprocess.check_output(["git", "rev-parse", identity + "^{tree}"], text=True).strip()
+if (version.get("gitCommit"), version.get("gitTree")) != (identity, tree):
+    sys.exit("VERSION does not match the captured Git commit and tree")
+install = "cpp/gateway/packaging/macos/INSTALL.md"
+entries = subprocess.check_output(["git", "ls-tree", "-rz", identity, "--", "static", "favicon.png", "favicon-32.png", install])
+expected_static = set()
+for entry in entries.split(b"\0"):
+    if not entry:
+        continue
+    metadata, raw_relative = entry.split(b"\t", 1)
+    mode, kind, expected = metadata.split()
+    relative = raw_relative.decode("utf-8", "surrogateescape")
+    target = release / ("INSTALL.md" if relative == install else relative)
+    if kind != b"blob" or mode not in (b"100644", b"100755") or not target.is_file() or target.is_symlink() or target.resolve() != target:
+        sys.exit("Invalid captured package input: " + relative)
+    actual = subprocess.check_output(["git", "hash-object", "--no-filters", str(target)]).strip()
+    if actual != expected:
+        sys.exit("Package input differs from the captured commit: " + relative)
+    if relative.startswith("static/"):
+        expected_static.add(target)
+actual_static = {path for path in (release / "static").rglob("*") if not path.is_dir() or path.is_symlink()}
+if actual_static != expected_static:
+    sys.exit("Package contains unexpected static assets")
+PYVERIFY
+  then
+    die "release is not bound to captured inputs: $dir"
+  fi
   version=$("$dir/bin/uos-gateway" --version) || die "release --version failed: $dir"
   [ "$version" = "uos-gateway $identity" ] || die "release --version reported '$version'"
   probe=$("$dir/bin/uos-gateway" --mac-service /nonexistent /nonexistent 2>&1 || true)
@@ -1095,26 +1134,33 @@ verify_release() {
     *) die "release does not reach the --mac-service entrypoint: $probe" ;;
   esac
   codesign --verify --strict "$dir/bin/uos-gateway" || die "release code signature is invalid"
+  linked=$(otool -L "$dir/bin/uos-gateway") || die "cannot verify release dylibs"
   while IFS= read -r lib; do
     [ -n "$lib" ] || continue
     case "$lib" in
       /usr/lib/*|/System/Library/*) ;;
       *) die "release links a non-system dylib: $lib" ;;
     esac
-  done < <(otool -L "$dir/bin/uos-gateway" | tail -n +2 | awk '{print $1}')
+  done < <(printf '%s\n' "$linked" | tail -n +2 | awk '{print $1}')
 }
 
-if [ -d "$release" ]; then
-  verify_release "$release"
-  line "reusing extracted release $release"
-else
+if [ "$use_archive" = 1 ] || [ ! -d "$release" ]; then
   mkdir -p "$SERVICE/releases"
-  staging="$SERVICE/releases/.staging-$identity-$$"
-  mkdir -p "$staging"
+  staging=$(mktemp -d "$SERVICE/releases/.staging-$identity.XXXXXXXX") || die "cannot allocate release staging"
   tar --no-same-owner --no-same-permissions -xzf "$archive" -C "$staging" || die "archive extraction failed"
   verify_release "$staging"
+  [ "$(shasum -a 256 "$archive" | awk '{print $1}')" = "$archive_sha" ] || die "archive changed during extraction"
+fi
+if [ -d "$release" ]; then
+  verify_release "$release"
+  if [ -n "$staging" ]; then
+    diff -qr "$staging" "$release" || die "supplied archive differs from the installed immutable release"
+  fi
+  line "reusing extracted release $release"
+else
   [ ! -e "$release" ] || die "release appeared during extraction: $release"
   mv "$staging" "$release" || die "cannot install release $release"
+  staging=""
   line "installed release $release"
 fi
 
