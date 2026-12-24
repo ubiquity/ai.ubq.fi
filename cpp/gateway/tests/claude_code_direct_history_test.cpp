@@ -541,7 +541,10 @@ ASYNC_TEST("direct Claude falls back to quoted reminders when native placement b
   AWAIT(result, cc::fetchClaudeCodeResponses(body, directOptions(fetcher)));
   EXPECT_EQ(result.response.status(), 200.0);
   ASSERT_EQ(captured.size(), 1u);
-  EXPECT(!rt::get(captured[0], "system"));
+  const auto* system = rt::getArray(captured[0], "system");
+  ASSERT(system != nullptr);
+  ASSERT_EQ(system->size(), 1u);
+  EXPECT_EQ(rt::getString((*system)[0], "text"), std::optional<std::string>(std::string(cc::CLAUDE_CODE_SYSTEM_ATTRIBUTION)));
   const auto& messages = captured[0].at("messages").as_array();
   ASSERT_EQ(messages.size(), 1u);
   const auto& content = messages.at(0).at("content").as_array();
