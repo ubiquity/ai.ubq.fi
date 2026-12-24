@@ -1153,12 +1153,18 @@ verify_listener() {
   local pids count pid
   pids=$(lsof -nP -iTCP:7999 -sTCP:LISTEN 2>/dev/null | awk 'NR > 1 {print $2}' | sort -u | tr '\n' ' ' || true)
   count=$(printf '%s' "$pids" | wc -w | tr -d ' ')
-  [ "$count" = 1 ] || die "expected one listener on :7999, found: $pids"
+  if [ "$count" != 1 ]; then
+    line "expected one listener on :7999, found: $pids" >&2
+    return 1
+  fi
   pid=$(launchctl print "$JOB" 2>/dev/null | awk '/^[[:space:]]*pid = / {print $3; exit}' || true)
-  [ -n "$pid" ] || die "LaunchAgent has no running PID"
+  if [ -z "$pid" ]; then
+    line "LaunchAgent has no running PID" >&2
+    return 1
+  fi
   case " $pids " in
     *" $pid "*) ;;
-    *) die "listener PID(s) $pids do not match LaunchAgent PID $pid" ;;
+    *) line "listener PID(s) $pids do not match LaunchAgent PID $pid" >&2; return 1 ;;
   esac
 }
 
@@ -1228,18 +1234,17 @@ rollback() {
   cas_link "$new_target" "$temp" || die "rollback CAS failed"
   line "current switched previous=$previous_target"
   launchctl kickstart -k "$JOB" || line "rollback kickstart returned nonzero"
-  if wait_health "$old_sha" 180; then
+  if wait_health "$old_sha" 180 && verify_listener; then
     line "rollback healthy sha=$old_sha"
     write_status rolled-back
     exit 20
   fi
-  die "rollback failed to reach health for $old_sha"
+  die "rollback failed to verify health and listener for $old_sha"
 }
 
 if [ "$current_target" = "$new_target" ]; then
   line "current already selects $new_target"
-  if wait_health "$identity" 10; then
-    verify_listener
+  if wait_health "$identity" 10 && verify_listener; then
     line "already healthy identity=$identity"
     DEPLOY_SUCCESS=1
     write_status success
@@ -1249,8 +1254,7 @@ if [ "$current_target" = "$new_target" ]; then
   fi
   line "current release is not healthy; restarting it"
   launchctl kickstart -k "$JOB" || line "kickstart returned nonzero"
-  if wait_health "$identity" 180; then
-    verify_listener
+  if wait_health "$identity" 180 && verify_listener; then
     line "healthy identity=$identity"
     DEPLOY_SUCCESS=1
     write_status success
@@ -1259,7 +1263,8 @@ if [ "$current_target" = "$new_target" ]; then
     exit 21
   fi
   previous_target=$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("previous_target", ""))' "$deploy_root/activation.json" 2>/dev/null || true)
-  [ -n "$previous_target" ] && [ "$previous_target" != "$new_target" ] || die "new release is unhealthy and no rollback target is recorded"
+  [ -n "$previous_target" ] && [ "$previous_target" != "$new_target" ] || die "new release could not be verified and no rollback target is recorded"
+  rollback
 else
   previous_target="$current_target"
 fi
@@ -1269,7 +1274,7 @@ if [ ! -x "$SERVICE/$previous_target/bin/uos-gateway" ]; then
 fi
 
 write_activation_receipt
-  temp=$(make_link "$new_target") || die "cannot create activation selector"
+temp=$(make_link "$new_target") || die "cannot create activation selector"
 cas_link "$current_target" "$temp" || die "activation CAS failed; current changed during deploy"
 line "current switched new=$new_target previous=$previous_target"
 if ! launchctl kickstart -k "$JOB"; then

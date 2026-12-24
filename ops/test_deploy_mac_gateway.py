@@ -155,7 +155,12 @@ EOF
       [ -z "$output" ] || printf '{"data":{"codex":{"status":"unchanged"}}}\n' > "$output"
       printf '200'
     else
-      printf '{"git_sha":"%s"}\n' "$TEST_REPO_ID"
+      identity=$TEST_REPO_ID
+      if [ "${TEST_HEALTH_FROM_SELECTOR:-0}" = 1 ]; then
+        selected=$(readlink "$TEST_SERVICE_ROOT/current")
+        identity=${selected##*/}
+      fi
+      printf '{"git_sha":"%s"}\n' "$identity"
     fi
     exit 0
     ;;
@@ -195,7 +200,14 @@ PY
   lsof)
     if [ -n "${TEST_LSOF_LISTENER_FILE:-}" ]; then
       case " $* " in
-        *" -iTCP:7999 "*) cat "$TEST_LSOF_LISTENER_FILE"; exit 0 ;;
+        *" -iTCP:7999 "*)
+          if [ -n "${TEST_LISTENER_REJECT_ID:-}" ] && [ "$(readlink "$TEST_SERVICE_ROOT/current")" = "releases/$TEST_LISTENER_REJECT_ID" ]; then
+            cat "$TEST_LSOF_LISTENER_FILE" | sed '2s/ [0-9][0-9]* / 2 /'
+          else
+            cat "$TEST_LSOF_LISTENER_FILE"
+          fi
+          exit 0
+          ;;
       esac
     fi
     [ -n "${TEST_LSOF_FILE:-}" ] && [ -f "$TEST_LSOF_FILE" ] || exit 1
@@ -435,6 +447,7 @@ raise SystemExit("network sandbox did not deny external connection")
             "TEST_FAKE_BIN": str(self.bin),
             "TEST_FAKE_LOG": str(self.fake_log),
             "TEST_REPO_ID": IDENTITY,
+            "TEST_SERVICE_ROOT": str(self.service),
             "TEST_LOCK_PATH": str(self.lock),
             "TEST_LOCK_OBSERVED": str(self.observed_lock_pid),
             "TEST_DEPLOY_PID_FILE": str(self.root / "deploy-pid"),
@@ -1078,6 +1091,35 @@ raise SystemExit("network sandbox did not deny external connection")
             encoding="utf-8",
         )
         return old_process, old_daemon_pid, new_process, new_daemon_pid
+
+    def test_listener_mismatch_restores_previous_verified_release(self):
+        previous_id = "2" * 40
+        previous = self.service / "releases" / previous_id
+        self.write_executable(previous / "bin" / "uos-gateway", "#!/bin/sh\nexit 0\n")
+        (previous / "VERSION").write_text(json.dumps({"gitCommit": previous_id}), encoding="utf-8")
+        (self.service / "current").symlink_to("releases/" + previous_id)
+        archive = self.root / "candidate.tar.gz"
+        archive.write_bytes(b"fixture archive\n")
+        pid = self.live_pid()
+        listener = self.root / "listener"
+        listener.write_text(f"COMMAND PID USER\nuos-gateway {pid} owner\n", encoding="utf-8")
+        gateway_launchctl = self.root / "gateway-launchctl"
+        gateway_launchctl.write_text(f"pid = {pid}\n", encoding="utf-8")
+
+        result = self.run_script("--archive", archive, "--skip-admin-smoke", overrides={
+            "TEST_HEALTH_FROM_SELECTOR": "1",
+            "TEST_LISTENER_REJECT_ID": IDENTITY,
+            "TEST_LSOF_LISTENER_FILE": listener,
+            "TEST_GATEWAY_LAUNCHCTL_FILE": gateway_launchctl,
+        })
+
+        self.assertEqual(result.returncode, 20, self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous_id)
+        self.assertEqual(json.loads((self.deploy_root / "status.json").read_text())["stage"], "rolled-back")
+        self.assertIn("do not match LaunchAgent PID", self.read_log())
+        kicks = [item for item in self.events("launchctl") if item["args"][0] == "kickstart"]
+        self.assertEqual(len(kicks), 2)
+        self.assertFalse(self.lock.exists())
 
     def test_ordinary_already_healthy_deploy_still_syncs_codex(self):
         self.write_codex_cli("0.180.0", daemon_version="0.180.0")
