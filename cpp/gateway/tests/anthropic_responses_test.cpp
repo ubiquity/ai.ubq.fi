@@ -247,7 +247,10 @@ TEST("Anthropic Responses usage preserves measured reads and original buyer micr
 
 TEST("Anthropic Responses usage adds mixed reads and writes without double counting") {
   const CredentialIsolation isolation;
-  const std::optional<JsonRecord> usage = toAnthropicResponsesUsage(val(R"({"input_tokens":15,"output_tokens":4,"cache_read_input_tokens":1000,"cache_creation_input_tokens":28})"));
+  const std::optional<JsonRecord> usage = toAnthropicResponsesUsage(val(R"({
+    "input_tokens":15,"output_tokens":4,"cache_read_input_tokens":1000,"cache_creation_input_tokens":28,
+    "cache_creation":{"ephemeral_5m_input_tokens":8,"ephemeral_1h_input_tokens":20}
+  })"));
   ASSERT(usage);
   EXPECT(rt::deepEqual(json::value(*usage),
                        val(R"({"input_tokens":1043,"input_tokens_details":{"cached_tokens":1000,"cache_write_tokens":28},"output_tokens":4,"total_tokens":1047})")));

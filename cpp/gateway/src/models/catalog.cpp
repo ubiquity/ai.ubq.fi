@@ -4,6 +4,8 @@
 #include "uos/deepseek/index.hpp"
 #include "uos/deepseek/waterfall.hpp"
 #include "uos/synthetic/orchestrator_catalog.hpp"
+#include "uos/synthetic/worker.hpp"
+#include "uos/recent_model_context.hpp"
 #include "uos/http.hpp"
 #include "uos/input_normalization.hpp"
 #include "uos/kv.hpp"
@@ -175,6 +177,55 @@ namespace {
     sources.provider = hint;
     addPublicModelCatalogEntry(models, std::string(synthetic::orchestrator::MODEL_ID), {"ubiquity", "ubiquity", {"/v1/responses", "/v1/chat/completions"}}, synthetic::orchestrator::CREATED, sources);
   }
+  synthetic::orchestrator::CatalogContract workerCatalogContract(const Selection& selection) {
+    return synthetic::worker::catalogContract(synthetic::orchestrator::catalogEnabled(selection),
+      deepseek::waterfall::deepSeekWaterfallCatalogEnabled(selection));
+  }
+
+  void addWorkerCatalogEntries(ModelMap& models, const Selection& selection) {
+    namespace worker = synthetic::worker;
+    if (!worker::catalogEnabled(selection)) return;
+    const auto contract = workerCatalogContract(selection);
+    metadata::ModelMetadataHint hint;
+    hint.context_window_tokens = contract.context_window;
+    hint.max_context_window_tokens = contract.context_window;
+    hint.effective_context_window_percent = synthetic::orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT;
+    hint.supported_reasoning_levels = json::value_from(contract.reasoning_levels).as_array();
+    hint.default_reasoning_effort = json::value(contract.default_reasoning_level);
+    metadata::ModelMetadataSources sources;
+    sources.provider = hint;
+    addPublicModelCatalogEntry(models, std::string(worker::MODEL_ID), {"ubiquity", "ubiquity", {"/v1/responses", "/v1/chat/completions"}}, worker::CREATED, sources);
+  }
+
+  void setWorkerListEntry(json::array& rows, const Selection& selection, bool capabilities) {
+    namespace worker = synthetic::worker;
+    for (auto row = rows.begin(); row != rows.end();) {
+      row = rt::getString(*row, "id") == worker::MODEL_ID ? rows.erase(row) : row + 1;
+    }
+    if (!worker::catalogEnabled(selection)) return;
+    json::object row{{"id", worker::MODEL_ID}, {"owned_by", "ubiquity"}};
+    if (!capabilities) {
+      row["object"] = "model";
+      row["created"] = worker::CREATED;
+    } else {
+      const auto contract = workerCatalogContract(selection);
+      row["object"] = "uos.model_capabilities";
+      row["display_name"] = worker::DISPLAY_NAME;
+      row["upstream_provider"] = "ubiquity";
+      row["supported_endpoints"] = json::array{"/v1/responses", "/v1/chat/completions"};
+      row["supported_reasoning_levels"] = json::value_from(contract.reasoning_levels);
+      row["default_reasoning_effort"] = contract.default_reasoning_level;
+      row["reasoning_effort_wire_map"] = json::object{{"ultra", "max"}};
+      row["context_window_tokens"] = contract.context_window;
+      row["max_context_window_tokens"] = contract.context_window;
+      row["auto_compact_token_limit_tokens"] = recent_model_context::deriveAutoCompactTokenLimit(contract.context_window);
+      row["effective_context_window_percent"] = synthetic::orchestrator::EFFECTIVE_CONTEXT_WINDOW_PERCENT;
+      row["context_source"] = "synthetic_pool";
+      row["reasoning_source"] = "synthetic_policy";
+    }
+    rows.push_back(std::move(row));
+  }
+
   void addDeepSeekWaterfallCatalogEntries(ModelMap& models) {
     namespace w = deepseek::waterfall;
     bool configured = false; for (auto provider : w::DEEPSEEK_WATERFALL_ORDER) if (w::deepSeekWaterfallProviderConfigured(provider)) configured = true;
@@ -323,6 +374,7 @@ rt::Task<rt::Response> handleModels(std::optional<rt::Request> req) {
   }
   std::vector<std::string> claudeIds;
   if (claude) for (const auto& model : claude->models) claudeIds.push_back(model.id);
+  setWorkerListEntry(merged, selection, false);
   appendFamilyLatestRows(merged, selection, wl, codexIds, claudeIds);
   auto data = codex_models_whitelist::filterWhitelistedModelList(merged, wl);
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModels() : json::array{};
@@ -359,7 +411,7 @@ static rt::Task<ModelCatalogSnapshot> buildModelCatalogSnapshot(bool includeVeni
     addPublicModelCatalogEntry(models, model.id, {"claude_code", "anthropic", {"/v1/responses", "/v1/chat/completions"}}, model.created, sources);
   }
   if (synthetic::orchestrator::catalogEnabled(selection)) co_await synthetic::orchestrator::resolveAdvertisedCatalogContract(selection, claude);
-  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models); const auto openrouter = addOpenRouterCatalogEntries(models);
+  const auto counts = addCredentialGatedCatalogProviders(models); addDeepSeekWaterfallCatalogEntries(models); addOrchestratorCatalogEntries(models); addWorkerCatalogEntries(models, selection); const auto openrouter = addOpenRouterCatalogEntries(models);
   const auto& discovered = std::get<4>(all);
   if (discovered) {
     for (const auto& model : discovered->models) {
@@ -445,6 +497,7 @@ rt::Task<rt::Response> handleModelCapabilities() {
   if (snapshot && sel::isProviderEnabled("codex", selection)) codexIds = family_latest::snapshotModelIds(*snapshot);
   std::vector<std::string> claudeIds;
   if (claude) for (const auto& model : claude->models) claudeIds.push_back(model.id);
+  setWorkerListEntry(data, selection, true);
   appendFamilyLatestRows(data, selection, wl, codexIds, claudeIds);
   auto filtered = codex_models_whitelist::filterWhitelistedModelList(data, wl); seen.clear(); for (const auto& row : filtered) seen.emplace(rt::getString(row, "id").value_or(""));
   const auto openrouter = sel::isProviderEnabled("openrouter", selection) ? norm::configuredOpenRouterModelCapabilities() : json::array{};

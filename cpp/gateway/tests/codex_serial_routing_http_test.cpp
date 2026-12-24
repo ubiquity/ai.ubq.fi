@@ -499,13 +499,14 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
   try {
     uos::config::config.adminTokens = {Fixture::adminToken};
     co_await fixture.start();
-    warning::enableForTest("fixture-topic-only", rt::Fetch(
+    auto enableWarning = warning::enableForTest("fixture-topic-only", rt::Fetch(
       [origin = fixture.providerOrigin](rt::RequestInfo input, rt::RequestInit init) -> rt::Task<rt::Response> {
         EXPECT_EQ(std::get<std::string>(input), "https://ntfy.sh/fixture-topic-only");
         EXPECT_EQ(init.redirect, "manual");
         auto task = rt::defaultFetch()(origin + "/ntfy", std::move(init));
         co_return co_await std::move(task);
-      }));
+      }), fixture.kv);
+    co_await std::move(enableWarning);
     const std::string session = "private-fixture-session";
     const std::string cacheA = "b255ac08-7190-49cb-81ba-4f318effa115";
     const std::string cacheB = "0a8eedee-4db2-45d4-8d49-315193d0d1ed";
@@ -534,7 +535,8 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
     ASSERT(reference && reference->size() == 32);
     EXPECT_EQ(rt::getString(row, "model"), MODEL);
     EXPECT_EQ(rt::getString(row, "provider"), "chatgpt_codex");
-    EXPECT_EQ(rt::getNumber(row, "zero_cache_requests"), 2);
+    EXPECT_EQ(rt::getNumber(row, "miss_requests"), 2);
+    EXPECT_EQ(rt::getNumber(row, "input_tokens"), 2);
     EXPECT_EQ(rt::getNumber(row, "cached_input_tokens"), 0);
     EXPECT_EQ(rt::getNumber(row, "cache_write_input_tokens"), 2);
     EXPECT(rt::getNumber(row, "warning_at_ms").value_or(0) > 0);
@@ -560,7 +562,7 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
     const auto* secondRows = rt::getArray(second, "warnings");
     ASSERT(secondRows && secondRows->size() == 1);
     EXPECT_EQ(rt::getString(secondRows->front(), "session_ref"), reference);
-    EXPECT_EQ(rt::getNumber(secondRows->front(), "zero_cache_requests"), 2);
+    EXPECT_EQ(rt::getNumber(secondRows->front(), "miss_requests"), 2);
     co_await warning::flushNotificationsForTest().wait();
     EXPECT_EQ(fixture.notificationPosts, 2);
   } catch (...) {
@@ -572,35 +574,44 @@ ASYNC_TEST("cache warnings use delivered Codex usage and isolate notification fa
   if (failure) std::rethrow_exception(failure);
 }
 
-TEST("cache warnings scope identity and count each request object once") {
+ASYNC_TEST("cache warnings scope identity and count each request object once") {
   rt::Fetch forbidden([](rt::RequestInfo, rt::RequestInit) -> rt::Response {
     EXPECT(false);
     return rt::Response(nullptr, {.status = 500});
   });
-  warning::enableForTest("invalid/topic", forbidden);
+  const auto kv = std::make_shared<rt::SqliteKv>(":memory:");
+  auto enableWarning = warning::enableForTest("invalid/topic", forbidden, kv);
+  co_await std::move(enableWarning);
   const std::string uuid = "559502bf-dd72-420b-9edd-2af9f0121c71";
   const warning::Usage miss{"provider", "model", "reported", 5, 0, std::nullopt};
   const warning::Usage hit{"provider", "model", "reported", 5, 2, std::nullopt};
-  auto observe = [&](std::string credential, std::optional<std::string> legacyHeader, std::string key, const warning::Usage& usage) {
+  auto observe = [&](std::string credential, std::optional<std::string> legacyHeader, std::string key, const warning::Usage& usage) -> rt::Task<void> {
     rt::RequestInit init;
     if (legacyHeader) init.headers = rt::Headers{{"session_id", *legacyHeader}};
     const rt::Request request("http://fixture.invalid/v1/responses", init);
     warning::bindPrincipal(request, "auth-method:admin_allowlist", credential);
     warning::bindSession(request, json::object{{"prompt_cache_key", key}});
-    warning::recordCompleted(request, usage);
-    warning::recordCompleted(request, usage);
+    const auto once = warning::recordCompleted(request, usage);
+    const auto duplicate = warning::recordCompleted(request, usage);
+    co_await rt::all(once, duplicate).wait();
   };
-  auto active = [] { return rt::getNumber(*warning::snapshot(), "active_count"); };
-  for (int i = 0; i < 2; ++i) observe("first", std::nullopt, "shared-model-cache-cohort", miss);
-  EXPECT_EQ(active(), 0);
-  observe("first", std::nullopt, uuid, miss);
-  observe("another", std::nullopt, uuid, miss);
-  EXPECT_EQ(active(), 0);
-  observe("first", uuid, "different-cache-key", miss);
-  EXPECT_EQ(active(), 1);
-  observe("another", uuid, "different-cache-key", hit);
-  EXPECT_EQ(active(), 1);
-  observe("first", uuid, "different-cache-key", hit);
-  EXPECT_EQ(active(), 0);
+  auto active = []() -> rt::Task<std::optional<double>> {
+    const auto view = co_await warning::snapshot();
+    ASSERT(view);
+    co_return rt::getNumber(*view, "active_count");
+  };
+  for (int i = 0; i < 2; ++i) co_await observe("first", std::nullopt, "shared-model-cache-cohort", miss);
+  EXPECT_EQ(co_await active(), 0);
+  co_await observe("first", std::nullopt, uuid, miss);
+  co_await observe("another", std::nullopt, uuid, miss);
+  EXPECT_EQ(co_await active(), 0);
+  co_await observe("first", uuid, "different-cache-key", miss);
+  EXPECT_EQ(co_await active(), 1);
+  co_await observe("another", uuid, "different-cache-key", hit);
+  EXPECT_EQ(co_await active(), 1);
+  co_await observe("first", uuid, "different-cache-key", hit);
+  EXPECT_EQ(co_await active(), 0);
+  co_await warning::closeNotifications().wait();
   warning::resetForTest();
+  kv->close();
 }

@@ -27,6 +27,7 @@
 #include <deque>
 #include <exception>
 #include <utility>
+#include <unistd.h>
 
 namespace uos::runtime::http {
   std::optional<std::string> reportTransportRejection(const std::function<void(const TransportRequestRejection&)>& observer, std::optional<int> status,
@@ -319,6 +320,10 @@ namespace uos::runtime::http {
       };
       std::vector<Registration> registrations;
       std::unique_ptr<asio::ip::tcp::acceptor> acceptor;
+      std::function<void()> onConnectionClosed;
+      bool inheritedListener = false;
+      bool inheritedAcceptStarted = false;
+      void beginListening(std::unique_ptr<asio::ip::tcp::acceptor> listeningSocket, std::function<void()> callback);
       std::optional<AddressInfo> bound;
       bool listening = false;
       bool closing = false;
@@ -1361,6 +1366,7 @@ namespace uos::runtime::http {
     void Server::Impl::connectionClosed(const std::shared_ptr<ConnectionState>& connection) {
         connections.delete_(connection.get());
         maybeEmitClose();
+        if (onConnectionClosed) onConnectionClosed();
       }
 
     void Server::Impl::maybeEmitClose() {
@@ -1381,6 +1387,25 @@ namespace uos::runtime::http {
     void Server::Impl::accept() {
         if (!acceptor || !listening) return;
         std::shared_ptr<Server> self = owner->shared_from_this();
+        if (inheritedListener) {
+          // Readiness does not dequeue a socket. Closing the old descriptor during
+          // handoff leaves pending connections in the supervisor's listen queue.
+          acceptor->async_wait(asio::ip::tcp::acceptor::wait_read, [self](const boost::system::error_code& waitError) {
+            Impl& impl = self->impl();
+            if (waitError || !impl.listening) return;
+            asio::ip::tcp::socket socket(rt::executor());
+            boost::system::error_code error;
+            impl.acceptor->accept(socket, error);
+            if (!error) impl.adopt(std::move(socket));
+            if (error && error != asio::error::would_block && error != asio::error::try_again) {
+              impl.retry = rt::detail::createTimer([self] { self->impl().accept(); }, 100, false);
+              impl.retry.unref();
+              return;
+            }
+            impl.accept();
+          });
+          return;
+        }
         acceptor->async_accept([self](const boost::system::error_code& error, asio::ip::tcp::socket socket) {
           Impl& impl = self->impl();
           if (error == asio::error::operation_aborted || !impl.listening) return;
@@ -1482,18 +1507,49 @@ namespace uos::runtime::http {
         }
         return;
       }
-      const asio::ip::tcp::endpoint local = acceptor->local_endpoint(error);
-      impl_->acceptor = std::move(acceptor);
-      impl_->bound = AddressInfo{local.address().to_string(), local.address().is_v4() ? "IPv4" : "IPv6", static_cast<double>(local.port())};
-      impl_->listening = true;
-      impl_->closing = false;
-      impl_->closeEmitted = false;
-      impl_->keepAlive = shared_from_this();
-      std::shared_ptr<Server> self = shared_from_this();
-      rt::queueMicrotask([self, callback] {
+      impl_->beginListening(std::move(acceptor), std::move(callback));
+    }
+
+    void Server::listenInherited(int descriptor, std::function<void()> callback) {
+      boost::system::error_code error;
+      auto listener = std::make_unique<asio::ip::tcp::acceptor>(rt::executor());
+      listener->assign(asio::ip::tcp::v4(), descriptor, error);
+      if (error) {
+        (void)::close(descriptor);
+      } else {
+        listener->non_blocking(true, error);
+      }
+      if (error) {
+        impl_->emitErrorLater(rt::makeReason(rt::JsError("Could not adopt the inherited TCP listener: " + error.message())));
+        return;
+      }
+      impl_->inheritedListener = true;
+      impl_->beginListening(std::move(listener), std::move(callback));
+    }
+
+    void Server::Impl::beginListening(std::unique_ptr<asio::ip::tcp::acceptor> listeningSocket, std::function<void()> callback) {
+      boost::system::error_code error;
+      const auto local = listeningSocket->local_endpoint(error);
+      if (error) {
+        emitErrorLater(rt::makeReason(rt::JsError("Could not read the TCP listener address: " + error.message())));
+        return;
+      }
+      acceptor = std::move(listeningSocket);
+      bound = AddressInfo{local.address().to_string(), local.address().is_v4() ? "IPv4" : "IPv6", static_cast<double>(local.port())};
+      listening = true;
+      closing = false;
+      closeEmitted = false;
+      keepAlive = owner->shared_from_this();
+      rt::queueMicrotask([self = keepAlive, callback = std::move(callback)] {
         if (callback) callback();
         self->impl().emit("listening", ServerEventArgs{});
       });
+      if (!inheritedListener) accept();
+    }
+
+    void Server::resumeInheritedListener() {
+      if (!impl_->inheritedListener || impl_->inheritedAcceptStarted || !impl_->listening) return;
+      impl_->inheritedAcceptStarted = true;
       impl_->accept();
     }
 
@@ -1848,11 +1904,13 @@ namespace uos::runtime::http {
       std::weak_ptr<ServerResponse> outgoing;
       rt::EventListener abortListener;
       IncomingListener eventListener;
+      rt::Timeout keepalive;
 
       explicit Readiness(rt::AbortSignal signal_) : signal(std::move(signal_)) {}
 
       void stop() {
         pending = false;
+        rt::clearInterval(keepalive);
         signal.removeEventListener("abort", abortListener);
         if (auto target = outgoing.lock()) {
           target->removeListener("close", eventListener);
@@ -1885,6 +1943,19 @@ namespace uos::runtime::http {
         responseHeaders(rt::Response(nullptr, std::move(init)), *target);
         target->flushHeaders();
         return true;
+      }, [weak](double intervalMs) {
+        const auto current = weak.lock();
+        if (!current || !current->pending || current->keepalive.active()) return;
+        current->keepalive = rt::setInterval([weak] {
+          const auto state = weak.lock();
+          if (!state || !state->pending) return;
+          const auto target = state->outgoing.lock();
+          if (!target || responseInterrupted(*target, state->signal)) {
+            state->stop();
+          } else if (target->writableLength() == 0) {
+            target->write(": keepalive\n\n");
+          }
+        }, intervalMs);
       });
       signal.addEventListener("abort", readiness->abortListener, {.once = true});
       outgoing->once("close", readiness->eventListener);
@@ -2028,11 +2099,23 @@ namespace uos::runtime::http {
       NetAddr address;
       std::shared_ptr<node_http::Server> server;
       rt::EventListener abort;
+      std::optional<rt::Resolve<bool>> idleShutdown;
+      rt::Timeout idleDeadline;
 
       ~ServeState() {
         if (options.signal) options.signal->removeEventListener("abort", abort);
       }
     };
+
+    void checkIdleShutdown(ServeState& state) {
+      if (!state.idleShutdown || state.active.size() != 0 || state.server->impl().connections.size() != 0 || !state.upgrades.idle()) return;
+      const auto ready = *std::exchange(state.idleShutdown, std::nullopt);
+      rt::clearTimeout(state.idleDeadline);
+      // This runs without yielding between the idle check and closing the old
+      // acceptor, so no new request can enter the retiring worker.
+      state.server->close();
+      ready(true);
+    }
 
     // `active.add(task); void task.finally(() => active.delete(task))` (`.catch(() => {})` too for upgrades).
     void track(const std::shared_ptr<ServeState>& state, const rt::Promise<void>& task, bool swallow) {
@@ -2040,7 +2123,10 @@ namespace uos::runtime::http {
       state->active.set(key, task);
       const std::weak_ptr<ServeState> weak = state;
       const rt::Promise<void> settled = task.finally_([weak, key] {
-        if (auto live = weak.lock()) live->active.delete_(key);
+        if (auto live = weak.lock()) {
+          live->active.delete_(key);
+          checkIdleShutdown(*live);
+        }
       });
       if (swallow) (void)settled.catch_(rt::ignoreRejection);
     }
@@ -2158,7 +2244,11 @@ namespace uos::runtime::http {
     auto state = std::make_shared<ServeState>();
     state->options = std::move(options);
     state->handler = std::move(handler);
-    state->upgrades = http_upgrade::createWebSocketUpgrades(state->options.upgrade, incomingRequest, state->options.onTransportRejection);
+    const std::weak_ptr<ServeState> weak = state;
+    const auto checkIdle = [weak] {
+      if (auto live = weak.lock()) checkIdleShutdown(*live);
+    };
+    state->upgrades = http_upgrade::createWebSocketUpgrades(state->options.upgrade, incomingRequest, state->options.onTransportRejection, checkIdle);
     auto readyResolvers = rt::withResolvers<NetAddr>();
     auto finishedResolvers = rt::withResolvers<void>();
     state->ready = readyResolvers.promise;
@@ -2171,10 +2261,10 @@ namespace uos::runtime::http {
     (void)state->ready.catch_(rt::ignoreRejection);
     (void)state->finished.catch_(rt::ignoreRejection);
     state->address = NetAddr{"tcp", state->options.hostname.value_or("0.0.0.0"), state->options.port.value_or(8000)};
-    const std::weak_ptr<ServeState> weak = state;
     // The server's listeners hold the state like the JS closures do; the server drops them
     // after its "close" event.
     state->server = node_http::createServer([state](std::shared_ptr<IncomingMessage> incoming, std::shared_ptr<ServerResponse> outgoing) { onRequest(state, incoming, outgoing); });
+    state->server->impl().onConnectionClosed = checkIdle;
     state->server->impl().applicationChatBodyRejection = state->options.applicationChatBodyRejection;
     state->server->impl().onTransportRejection = state->options.onTransportRejection;
     // Inference has application-owned deadlines. A quiet SSE or pending handler
@@ -2198,7 +2288,7 @@ namespace uos::runtime::http {
       const rt::Resolve<void> resolveFinished = *live->resolveFinished;
       (void)rt::allSettled(rt::arrayFrom(live->active.values())).then([resolveFinished](const std::vector<rt::SettledResult<void>>&) { resolveFinished(); });
     });
-    state->server->listen(state->address.port, state->address.hostname, [weak] {
+    const auto listening = [weak] {
       auto live = weak.lock();
       if (!live) return;
       const std::optional<node_http::AddressInfo> actual = live->server->address();
@@ -2221,7 +2311,9 @@ namespace uos::runtime::http {
         (*live->rejectFinished)(failure);
         live->server->close();
       }
-    });
+    };
+    if (state->options.inheritedListener) state->server->listenInherited(*state->options.inheritedListener, listening);
+    else state->server->listen(state->address.port, state->address.hostname, listening);
     /**
      * Bun does not always release a keep-alive connection through
      * `closeIdleConnections`, which leaves `server.close()` waiting until systemd
@@ -2242,6 +2334,11 @@ namespace uos::runtime::http {
     };
     const auto requestShutdown = [closeLingeringConnections](const std::shared_ptr<ServeState>& live) -> rt::Promise<void> {
       if (live->stopPromise) return *live->stopPromise;
+      if (live->idleShutdown) {
+        const auto cancelled = *std::exchange(live->idleShutdown, std::nullopt);
+        rt::clearTimeout(live->idleDeadline);
+        cancelled(false);
+      }
       const std::function<void()> closeLingering = [closeLingeringConnections] { (*closeLingeringConnections)(); };
       live->stopPromise = rt::Promise<void>(shutdownServer(live, closeLingering));
       return *live->stopPromise;
@@ -2271,6 +2368,23 @@ namespace uos::runtime::http {
     server.shutdown = [state, requestShutdown] { return requestShutdown(state); };
     server.ref = [state] { state->server->ref(); };
     server.unref = [state] { state->server->unref(); };
+    server.resumeInheritedListener = [state] { state->server->resumeInheritedListener(); };
+    server.shutdownWhenIdle = [state, weak](double timeoutMs) {
+      auto result = rt::withResolvers<bool>();
+      if (state->idleShutdown || state->stopPromise || !state->server->address()) {
+        result.resolve(false);
+        return result.promise;
+      }
+      state->idleShutdown = result.resolve;
+      state->idleDeadline = rt::setTimeout([weak] {
+        if (auto live = weak.lock(); live && live->idleShutdown) {
+          const auto expired = *std::exchange(live->idleShutdown, std::nullopt);
+          expired(false);
+        }
+      }, timeoutMs);
+      checkIdleShutdown(*state);
+      return result.promise;
+    };
     return server;
   }
 }

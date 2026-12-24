@@ -144,7 +144,12 @@ namespace uos::provider::openrouter_handlers {
   }
   rt::Task<rt::Response> handleOpenRouterResponses(rt::Request req, json::object rawRecord, std::string modelRaw, const UsageContext* usageContext, OpenRouterHandlerDeps deps) {
     auto upstreamModel = co_await resolveOpenRouterUpstreamModel(modelRaw);
-    if (!upstreamModel) co_return http::openaiError(400, "The requested model is not served by OpenRouter.", "openrouter_request_invalid", {.param = "model"});
+    if (!upstreamModel) {
+      if (deps.gatewaySelectedModel)
+        co_return http::openaiError(503, "The gateway-selected OpenRouter model is unavailable.", "openrouter_model_unavailable",
+                                    {.type = "server_error"});
+      co_return http::openaiError(400, "The requested model is not served by OpenRouter.", "openrouter_request_invalid", {.param = "model"});
+    }
     bool clientWantsStream = rt::getBool(rawRecord, "stream") == true;
     auto body = rawRecord; body["model"] = *upstreamModel;
     auto cacheRequest = withOpenRouterClaudePromptCache(openrouter_web_tools::withOpenRouterOpenAiWebTools(body, *upstreamModel), *upstreamModel); body = cacheRequest.body;

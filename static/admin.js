@@ -3545,7 +3545,7 @@ const renderPromptCacheWarnings = (snapshot) => {
     const title = document.createElement("strong");
     title.textContent = `${warning.model} · ${warning.provider}`;
     const details = document.createElement("span");
-    details.textContent = `${warning.zero_cache_requests.toLocaleString()} misses · ${warning.cached_input_tokens.toLocaleString()} tokens read · ${warning.cache_write_input_tokens?.toLocaleString() ?? "—"} tokens written`;
+    details.textContent = `${(warning.miss_requests ?? warning.zero_cache_requests).toLocaleString()} misses · ${warning.input_tokens?.toLocaleString() ?? "—"} input tokens · ${warning.cached_input_tokens.toLocaleString()} cached · ${warning.cache_write_input_tokens?.toLocaleString() ?? "—"} written`;
     const session = document.createElement("span");
     session.textContent = `Session ${warning.session_ref} · Last miss ${formatDate(warning.last_miss_at_ms)}`;
     item.append(title, details, session);

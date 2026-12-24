@@ -73,6 +73,10 @@ case "$tool" in
     exit 0
     ;;
   git)
+    if [ "${1:-}" = -C ]; then
+      cd "$2" || exit 66
+      shift 2
+    fi
     case "${1:-}" in
       rev-parse)
         case " $* " in
@@ -83,6 +87,9 @@ case "$tool" in
         esac
         last=
         for arg in "$@"; do last=$arg; done
+        case "$last" in
+          *'^{'tree'}') printf '%s\n' "$TEST_REPO_TREE"; exit 0 ;;
+        esac
         if [ "$last" = HEAD ]; then
           if [ -f "$TEST_LOCK_PATH/pid" ]; then
             cat "$TEST_LOCK_PATH/pid" > "$TEST_LOCK_OBSERVED"
@@ -94,10 +101,19 @@ case "$tool" in
           exit 0
         fi
         ;;
-      ls-files|diff|status)
+      ls-files|ls-tree|diff|status)
         exit 0
         ;;
       worktree)
+        if [ -n "${TEST_BUILD_FIXTURE:-}" ]; then
+          case "${2:-}" in
+            add)
+              cp -R "$TEST_BUILD_FIXTURE/." "$4/" || exit 66
+              printf '%s\n' "$4" > "$TEST_SERVICE_ROOT/test-worktree"
+              exit 0
+              ;;
+          esac
+        fi
         printf '%s\n' 'fixture git refuses worktree operations' >&2
         exit 9
         ;;
@@ -125,7 +141,7 @@ case "$tool" in
     done
     [ -n "$staging" ] || exit 64
     mkdir -p "$staging/bin"
-    printf '{"gitCommit":"%s"}\n' "$TEST_REPO_ID" > "$staging/VERSION"
+    printf '{"gitCommit":"%s","gitTree":"%s"}\n' "${TEST_ARCHIVE_ID:-$TEST_REPO_ID}" "$TEST_REPO_TREE" > "$staging/VERSION"
     cat > "$staging/bin/uos-gateway" <<EOF
 #!/bin/sh
 if [ "\$1" = "--version" ]; then
@@ -155,7 +171,17 @@ EOF
       [ -z "$output" ] || printf '{"data":{"codex":{"status":"unchanged"}}}\n' > "$output"
       printf '200'
     else
-      printf '{"git_sha":"%s"}\n' "$TEST_REPO_ID"
+      identity=$TEST_REPO_ID
+      if [ "${TEST_HEALTH_FROM_SELECTOR:-0}" = 1 ]; then
+        selected=$(readlink "$TEST_SERVICE_ROOT/current")
+        identity=${selected##*/}
+      fi
+      if [ "$identity" = "$TEST_REPO_ID" ] && [ -n "${TEST_CANDIDATE_HEALTH_DELAY:-}" ]; then
+        started=$(cat "$TEST_RESTART_STAMP")
+        [ "$(($(date +%s) - started))" -ge "$TEST_CANDIDATE_HEALTH_DELAY" ] || exit 7
+      fi
+      printf 'HTTP/1.1 200 OK\r\nx-uos-git-sha: %s\r\nx-uos-deployment-id: mac-%s\r\n\r\n' "$identity" "$identity"
+      printf '{"release":{"git_sha":"%s","deployment_id":"mac-%s"}}\n' "$identity" "$identity"
     fi
     exit 0
     ;;
@@ -172,6 +198,17 @@ for line in Path(os.environ["TEST_PS_FILE"]).read_text(encoding="utf-8").splitli
         continue
     pid, ppid, uid, started, command = line.split("|", 4)
     rows.append((int(pid), int(ppid), int(uid), started, command))
+if sys.argv[1:] == ["-axo", "pid=,ppid=,command="]:
+    marker = os.environ.get("TEST_CRASH_WORKER")
+    for pid, ppid, _uid, _started, command in rows:
+        if marker and "--mac-service-worker" in command:
+            crash = Path(marker)
+            if crash.exists():
+                pid += 1
+            else:
+                crash.touch()
+        print(pid, ppid, command)
+    raise SystemExit(0)
 pid_file = os.environ.get("TEST_DEPLOY_PID_FILE")
 if rows and pid_file and Path(pid_file).is_file():
     ancestor_uid = int(os.environ.get("TEST_PS_ANCESTOR_UID", "0"))
@@ -195,7 +232,14 @@ PY
   lsof)
     if [ -n "${TEST_LSOF_LISTENER_FILE:-}" ]; then
       case " $* " in
-        *" -iTCP:7999 "*) cat "$TEST_LSOF_LISTENER_FILE"; exit 0 ;;
+        *" -iTCP:7999 "*)
+          if [ -n "${TEST_LISTENER_REJECT_ID:-}" ] && [ "$(readlink "$TEST_SERVICE_ROOT/current")" = "releases/$TEST_LISTENER_REJECT_ID" ]; then
+            cat "$TEST_LSOF_LISTENER_FILE" | sed '2s/ [0-9][0-9]* / 2 /'
+          else
+            cat "$TEST_LSOF_LISTENER_FILE"
+          fi
+          exit 0
+          ;;
       esac
     fi
     [ -n "${TEST_LSOF_FILE:-}" ] && [ -f "$TEST_LSOF_FILE" ] || exit 1
@@ -231,7 +275,11 @@ PY
         esac
         ;;
       kickstart)
-        [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ]
+        [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ] || exit 1
+        if [ "$2" = "-kp" ]; then
+          date +%s > "$TEST_RESTART_STAMP"
+          awk '/^[[:space:]]*pid = / {print $3; exit}' "$TEST_GATEWAY_LAUNCHCTL_FILE"
+        fi
         ;;
       *)
         [ ! -f "${TEST_LAUNCHCTL_FAIL_MARKER:-/nonexistent}" ]
@@ -240,6 +288,7 @@ PY
     exit $?
     ;;
   sleep)
+    if [ "$*" = "0.1" ]; then exec /bin/sleep "$@"; fi
     exit 0
     ;;
   otool)
@@ -339,6 +388,8 @@ while True:
 
 
 class DeployMacGatewayTest(unittest.TestCase):
+    sandbox_preflight_timeout = 30
+
     @classmethod
     def setUpClass(cls):
         if os.uname().sysname != "Darwin" or not SANDBOX_EXEC.is_file():
@@ -382,7 +433,7 @@ raise SystemExit("network sandbox did not deny external connection")
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=cls.sandbox_preflight_timeout,
                 check=False,
             )
             if result.returncode != 0:
@@ -392,7 +443,7 @@ raise SystemExit("network sandbox did not deny external connection")
     def setUp(self):
         scratch = tempfile.TemporaryDirectory(prefix="deploy mac gateway test ")
         self.addCleanup(scratch.cleanup)
-        self.root = Path(scratch.name)
+        self.root = Path(scratch.name).resolve()
         self.repo = self.root / "repository with spaces"
         self.script = self.repo / "ops" / "deploy-mac-gateway.sh"
         self.home = self.root / "empty home"
@@ -410,6 +461,21 @@ raise SystemExit("network sandbox did not deny external connection")
         )
         self.script.write_text(source, encoding="utf-8")
         self.script.chmod(0o700)
+        smoke = self.repo / "cpp/gateway/packaging/macos/smoke.py"
+        smoke.parent.mkdir(parents=True)
+        smoke.write_text(r"""
+import os
+from pathlib import Path
+import sys
+
+release, flag, sha = sys.argv[1:]
+assert flag == "--expect-sha"
+assert Path(release) == Path(os.environ["TEST_SERVICE_ROOT"]) / "releases" / sha
+assert (Path(release) / "bin/uos-gateway").is_file()
+with open(os.environ["TEST_FAKE_LOG"], "ab") as log:
+    log.write(("\0".join(["smoke", release, flag, sha]) + "\0\0").encode())
+sys.exit(int(os.environ.get("TEST_SMOKE_EXIT", "0")))
+""", encoding="utf-8")
         helper = self.bin / "fixture-tool"
         helper.write_text(FAKE_TOOL, encoding="utf-8")
         helper.chmod(0o700)
@@ -435,10 +501,13 @@ raise SystemExit("network sandbox did not deny external connection")
             "TEST_FAKE_BIN": str(self.bin),
             "TEST_FAKE_LOG": str(self.fake_log),
             "TEST_REPO_ID": IDENTITY,
+            "TEST_REPO_TREE": "3" * 40,
+            "TEST_SERVICE_ROOT": str(self.service),
             "TEST_LOCK_PATH": str(self.lock),
             "TEST_LOCK_OBSERVED": str(self.observed_lock_pid),
             "TEST_DEPLOY_PID_FILE": str(self.root / "deploy-pid"),
             "TEST_BOOT_ID": "fixture-boot-id",
+            "TEST_RESTART_STAMP": str(self.root / "restart-stamp"),
         }
 
     def run_script(self, *args, overrides=None, timeout=15):
@@ -1079,6 +1148,135 @@ raise SystemExit("network sandbox did not deny external connection")
         )
         return old_process, old_daemon_pid, new_process, new_daemon_pid
 
+    def test_fast_package_uses_snapshot_and_accepts_absent_previous_release_on_bash_32(self):
+        fixture = self.root / "source snapshot"
+        wrapper = fixture / "cpp" / "gateway" / "packaging" / "macos" / "mac-service.cpp"
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text("captured wrapper\n")
+        (fixture / "static").mkdir()
+        (fixture / "static" / "asset.js").write_text("captured asset\n")
+        (self.repo / "static").mkdir()
+        (self.repo / "static" / "asset.js").write_text("changed live asset\n")
+        packager = fixture / "ops" / "package-mac-from-build-root.py"
+        self.write_executable(packager, """#!/usr/bin/python3
+import argparse
+from pathlib import Path
+p = argparse.ArgumentParser()
+for flag in ('source', 'work-dir', 'archive', 'build-root', 'sqlite-object', 'identity', 'output'):
+    p.add_argument('--' + flag)
+a = p.parse_args()
+source = Path(a.source)
+assert source == Path(__file__).resolve().parents[1]
+assert source.name.startswith('worktree.')
+assert (source / 'cpp/gateway/packaging/macos/mac-service.cpp').read_text() == 'captured wrapper\\n'
+assert (source / 'static/asset.js').read_text() == 'captured asset\\n'
+Path(a.output).write_bytes(b'fixture archive')
+""")
+        build_root = self.root / "completed build"
+        receipt = build_root / "runs" / "1" / "provenance.json"
+        receipt.parent.mkdir(parents=True)
+        receipt.write_text(json.dumps({
+            "source_identity": {"worktree_clean": True, "commit": IDENTITY},
+            "identity_unchanged": True,
+            "inputs_unchanged": True,
+            "arguments": {"release_commit": IDENTITY},
+        }))
+        (build_root / "libuos_gateway.a").touch()
+        sqlite_object = self.root / "sqlite.o"
+        sqlite_object.touch()
+
+        result = self.run_script("--dry-run", "--build-root", build_root, "--sqlite-object", sqlite_object,
+                                 overrides={"TEST_BUILD_FIXTURE": fixture})
+
+        self.assertEqual(result.returncode, 0, self.read_log())
+        self.assertIn("fast packaging from verified build root", self.read_log())
+        self.assertNotIn("falling back", self.read_log())
+        self.assertFalse(self.lock.exists())
+
+    def test_stale_supplied_archive_is_rejected_even_with_existing_release(self):
+        archive = self.root / "archive.tar.gz"
+        archive.write_bytes(b"fixture archive\n")
+        initial = self.run_script("--dry-run", "--archive", archive)
+        self.assertEqual(initial.returncode, 0, self.read_log())
+        (self.service / "current").symlink_to("releases/" + IDENTITY)
+        result = self.run_script("--archive", archive, overrides={"TEST_ARCHIVE_ID": "8" * 40})
+        self.assertEqual(result.returncode, 1, self.read_log())
+        self.assertIn("VERSION does not match the captured Git commit and tree", self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + IDENTITY)
+        self.assertEqual(self.events("launchctl"), [])
+        self.assertEqual(self.events("brew"), [])
+        self.assertFalse(any(event["args"][:1] == ["worktree"] for event in self.events("git")))
+        self.assertFalse(self.lock.exists())
+
+    def restart_fixture(self):
+        previous_id = "2" * 40
+        previous = self.service / "releases" / previous_id
+        self.write_executable(previous / "bin" / "uos-gateway", "#!/bin/sh\nexit 0\n")
+        (previous / "VERSION").write_text(json.dumps({"gitCommit": previous_id}), encoding="utf-8")
+        (self.service / "current").symlink_to("releases/" + previous_id)
+        archive = self.root / "candidate.tar.gz"
+        archive.write_bytes(b"fixture archive\n")
+        pid = self.live_pid()
+        listener = self.root / "listener"
+        listener.write_text(f"COMMAND PID USER\nuos-gateway {pid} owner\n", encoding="utf-8")
+        gateway_launchctl = self.root / "gateway-launchctl"
+        gateway_launchctl.write_text(f"pid = {pid}\n", encoding="utf-8")
+        # The launcher's own helper is a child of the same PID and must not count as a worker.
+        self.ps_file.write_text(f"19999|{pid}|{os.getuid()}|fixture|grep -aq -- --mac-service uos-gateway\n"
+                                f"20000|{pid}|{os.getuid()}|fixture|uos-gateway --mac-service-worker-v2 state release\n", encoding="utf-8")
+        options = {
+            "TEST_HEALTH_FROM_SELECTOR": "1",
+            "TEST_LSOF_LISTENER_FILE": listener,
+            "TEST_GATEWAY_LAUNCHCTL_FILE": gateway_launchctl,
+            "TEST_PS_FILE": self.ps_file,
+        }
+        return previous_id, archive, options
+
+    def test_preflight_failure_leaves_selector_and_service_untouched(self):
+        previous, archive, options = self.restart_fixture()
+        result = self.run_script("--archive", archive, overrides=dict(options, TEST_SMOKE_EXIT="1"))
+        self.assertEqual(result.returncode, 1, self.read_log())
+        self.assertIn("failed its spare-port preflight", self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous)
+        self.assertEqual(len(self.events("smoke")), 1)
+        self.assertEqual(self.events("launchctl"), [])
+        self.assertEqual(self.events("curl"), [])
+        self.assertFalse((self.deploy_root / "activation.json").exists())
+
+    def test_crash_looping_candidate_rolls_back_quickly(self):
+        previous, archive, options = self.restart_fixture()
+        start = time.monotonic()
+        result = self.run_script("--archive", archive, overrides=dict(
+            options, TEST_CRASH_WORKER=self.root / "worker-restarted", TEST_CANDIDATE_HEALTH_DELAY="60"))
+        self.assertLess(time.monotonic() - start, 8)
+        self.assertEqual(result.returncode, 20, self.read_log())
+        self.assertIn("candidate worker exited or restarted", self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous)
+        kicks = [item["args"][1] for item in self.events("launchctl") if item["args"][0] == "kickstart"]
+        self.assertEqual(kicks, ["-kp", "-k"])
+
+    def test_slow_healthy_restart_succeeds_within_deadline(self):
+        _, archive, options = self.restart_fixture()
+        result = self.run_script("--archive", archive, "--skip-admin-smoke",
+                                 overrides=dict(options, TEST_CANDIDATE_HEALTH_DELAY="8"), timeout=25)
+        self.assertEqual(result.returncode, 0, self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + IDENTITY)
+        self.assertIn("activation healthy", self.read_log())
+        kicks = [item["args"][1] for item in self.events("launchctl") if item["args"][0] == "kickstart"]
+        self.assertEqual(kicks, ["-kp"])
+
+    def test_listener_mismatch_restores_previous_verified_release(self):
+        previous, archive, options = self.restart_fixture()
+        result = self.run_script("--archive", archive, "--skip-admin-smoke",
+                                 overrides=dict(options, TEST_LISTENER_REJECT_ID=IDENTITY))
+        self.assertEqual(result.returncode, 20, self.read_log())
+        self.assertEqual(os.readlink(self.service / "current"), "releases/" + previous)
+        self.assertEqual(json.loads((self.deploy_root / "status.json").read_text())["stage"], "rolled-back")
+        self.assertIn("do not match LaunchAgent PID", self.read_log())
+        kicks = [item for item in self.events("launchctl") if item["args"][0] == "kickstart"]
+        self.assertEqual(len(kicks), 2)
+        self.assertFalse(self.lock.exists())
+
     def test_ordinary_already_healthy_deploy_still_syncs_codex(self):
         self.write_codex_cli("0.180.0", daemon_version="0.180.0")
         codex_launcher_pid = self.live_pid()
@@ -1089,17 +1287,7 @@ raise SystemExit("network sandbox did not deny external connection")
             "0.180.0",
             "0.180.0",
         )
-        release = self.service / "releases" / IDENTITY
-        self.write_executable(
-            release / "bin" / "uos-gateway",
-            "#!/bin/sh\n"
-            "if [ \"${1:-}\" = \"--version\" ]; then printf 'uos-gateway %s\\n' \"$TEST_REPO_ID\"; "
-            "else printf 'Native macOS service refused\\n' >&2; fi\n",
-        )
-        (release / "VERSION").write_text(
-            json.dumps({"gitCommit": IDENTITY}) + "\n",
-            encoding="utf-8",
-        )
+        self.service.mkdir(parents=True)
         (self.service / "current").symlink_to("releases/" + IDENTITY)
         archive = self.root / "gateway archive.tar.gz"
         archive.write_bytes(b"fixture archive\n")

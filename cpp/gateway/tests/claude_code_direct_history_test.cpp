@@ -12,6 +12,7 @@
 #include "uos/rt/env.hpp"
 #include "uos/rt/json.hpp"
 #include "uos/rt/test_async.hpp"
+#include "uos/rt/text_codec.hpp"
 #include "uos/sentinel/upstream_capture.hpp"
 
 #include <algorithm>
@@ -50,7 +51,7 @@ namespace {
     }, input);
   }
 
-  rt::Response messagesSse() {
+  rt::Response messagesSse(std::string_view extra = {}) {
     return rt::Response(
       "event: message_start\n"
       "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_fixture\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"stop_reason\":null,\"stop_sequence\":null,\"usage\":{\"input_tokens\":5,\"output_tokens\":0}}}\n\n"
@@ -60,6 +61,7 @@ namespace {
       "data: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"OK\"}}\n\n"
       "event: content_block_stop\n"
       "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+      + std::string(extra) +
       "event: message_delta\n"
       "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\",\"stop_sequence\":null},\"usage\":{\"output_tokens\":2}}\n\n"
       "event: message_stop\n"
@@ -175,7 +177,7 @@ namespace {
     EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
     const json::value expectedTools = json::array{json::object{
       {"name", "clock_curr_time"},
-      {"cache_control", json::object{{"type", "ephemeral"}}},
+      {"cache_control", json::object{{"type", "ephemeral"}, {"ttl", "1h"}}},
       {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
     EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
 
@@ -227,7 +229,7 @@ namespace {
     EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
     const json::value expectedTools = json::array{json::object{
       {"name", "clock_curr_time"},
-      {"cache_control", json::object{{"type", "ephemeral"}}},
+      {"cache_control", json::object{{"type", "ephemeral"}, {"ttl", "1h"}}},
       {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
     EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
     const std::string toolsJson = rt::jsonStringify(*rt::get(native, "tools"));
@@ -1097,4 +1099,257 @@ ASYNC_TEST("parallel historical results remain ordered and all native tool calls
       EXPECT(wire.find("https://example.test/output.png") != std::string::npos);
     }
   }
+}
+
+namespace {
+  json::object compactionSeed(std::string key) {
+    auto body = codexBody(json::array{
+      json::object{{"role", "user"}, {"content", "Use both tools."}},
+      json::object{{"type", "function_call"}, {"name", "lookup"}, {"call_id", "call_lookup"}, {"arguments", "{}"}},
+      json::object{{"type", "function_call"}, {"name", "curr_time"}, {"namespace", "clock"}, {"call_id", "call_clock"}, {"arguments", "{}"}},
+      json::object{{"type", "function_call_output"}, {"call_id", "call_lookup"}, {"output", "found"}},
+      json::object{{"type", "function_call_output"}, {"call_id", "call_clock"}, {"output", "12:00"}},
+    });
+    body.at("tools").as_array().push_back(json::object{
+      {"type", "function"}, {"name", "lookup"}, {"parameters", json::object{{"type", "object"}, {"properties", json::object{}}}},
+    });
+    body["instructions"] = "Stable system fixture.";
+    body["prompt_cache_key"] = std::move(key);
+    body["tool_choice"] = "auto";
+    body["parallel_tool_calls"] = true;
+    return body;
+  }
+
+  json::object compactionBody(json::object seed) {
+    seed["tools"] = json::array{};
+    seed["tool_choice"] = "auto";
+    seed["parallel_tool_calls"] = false;
+    auto& input = seed.at("input").as_array();
+    input.push_back(json::object{{"role", "assistant"}, {"content", "Both tools finished."}});
+    input.push_back(json::object{{"role", "user"}, {"content", "Summarize the existing conversation."}});
+    return seed;
+  }
+
+  void removeCacheMarkers(json::value& value) {
+    if (value.is_array()) for (auto& child : value.as_array()) removeCacheMarkers(child);
+    if (value.is_object()) {
+      auto& object = value.as_object();
+      object.erase("cache_control");
+      for (auto& member : object) removeCacheMarkers(member.value());
+    }
+  }
+
+  rt::Response toolUseSse() {
+    return rt::Response(
+      "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_discard\",\"type\":\"message\",\"role\":\"assistant\",\"content\":[],\"usage\":{\"input_tokens\":99}}}\n\n"
+      "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"discard this text\"}}\n\n"
+      "data: {\"type\":\"content_block_stop\",\"index\":0}\n\n"
+      "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"tool_use\",\"id\":\"toolu_discard\",\"name\":\"lookup\",\"input\":{}}}\n\n"
+      "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n"
+      "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"tool_use\"},\"usage\":{\"output_tokens\":9}}\n\n"
+      "data: {\"type\":\"message_stop\"}\n\n",
+      {.headers = rt::Headers{{"content-type", "text/event-stream"}, {"request-id", "req_discard"}}});
+  }
+
+  cc::ClaudeCodeAuthenticatedFetchOptions compactionOptions(rt::Fetch fetcher,
+      const std::string& cohort = "fixture-compaction-cohort") {
+    auto options = directOptions(std::move(fetcher));
+    options.compactionPrincipal = "fixture-compaction-principal";
+    options.accountBinding = accounts::ClaudeCodeAccountBinding{};
+    options.accountBinding->account_cohort_id = cohort;
+    return options;
+  }
+
+  rt::Task<std::string> compactionResponse(json::object body, cc::ClaudeCodeAuthenticatedFetchOptions options) {
+    AWAIT(result, cc::fetchClaudeCodeResponses(std::move(body), std::move(options)));
+    auto reading = result.response.text();
+    co_return co_await std::move(reading);
+  }
+}
+
+ASYNC_TEST("Codex compaction restores byte-identical Claude tools, settings, system and shared history") {
+  std::vector<json::object> native;
+  const auto options = compactionOptions(rt::Fetch([&](rt::RequestInfo, rt::RequestInit init) {
+    native.push_back(rt::jsonParse(std::get<std::string>(*init.body)).as_object());
+    return messagesSse();
+  }));
+  const auto seed = compactionSeed("prefix-fixture");
+  AWAIT(first, compactionResponse(seed, options));
+  EXPECT(first.find("response.completed") != std::string::npos);
+  AWAIT(summary, compactionResponse(compactionBody(seed), options));
+  EXPECT(summary.find("response.completed") != std::string::npos);
+  ASSERT_EQ(native.size(), 2u);
+  EXPECT_EQ(rt::jsonStringify(native[0].at("tool_choice")), rt::jsonStringify(native[1].at("tool_choice")));
+  EXPECT_EQ(rt::getBool(native[1].at("tool_choice"), "disable_parallel_tool_use"), false);
+  EXPECT_EQ(rt::getString(native[1].at("tools").as_array().back().at("cache_control"), "ttl"), "1h");
+  json::value before = native[0], after = native[1];
+  removeCacheMarkers(before);
+  removeCacheMarkers(after);
+  for (const auto field : {"tools", "system"})
+    EXPECT_EQ(rt::jsonStringify(before.at(field)), rt::jsonStringify(after.at(field)));
+  const auto& original = before.at("messages").as_array();
+  const auto& compacted = after.at("messages").as_array();
+  ASSERT(compacted.size() > original.size());
+  for (std::size_t i = 0; i < original.size(); ++i)
+    EXPECT_EQ(rt::jsonStringify(original[i]), rt::jsonStringify(compacted[i]));
+  const auto shared = rt::jsonStringify(original);
+  EXPECT(shared.find("\"name\":\"lookup\"") != std::string::npos);
+  EXPECT(shared.find("\"name\":\"clock_curr_time\"") != std::string::npos);
+}
+
+ASYNC_TEST("Claude compaction tool reuse is scoped and expires one hour after completion") {
+  bool hasTools = false;
+  auto options = compactionOptions(rt::Fetch([&](rt::RequestInfo, rt::RequestInit init) {
+    hasTools = rt::jsonParse(std::get<std::string>(*init.body)).as_object().contains("tools");
+    return messagesSse();
+  }));
+  options.compactionSession = "session-fixture";
+  const auto seed = compactionSeed("scope-fixture");
+  auto compact = compactionBody(seed);
+  AWAIT(primed, compactionResponse(seed, options));
+  EXPECT(hasTools && !primed.empty());
+  auto changed = options;
+  changed.compactionPrincipal = "different-principal";
+  (void)co_await compactionResponse(compact, changed);
+  EXPECT(!hasTools);
+  changed = options;
+  changed.compactionSession = "different-session";
+  (void)co_await compactionResponse(compact, changed);
+  EXPECT(!hasTools);
+  changed = options;
+  changed.accountBinding->account_cohort_id = "different-cohort";
+  (void)co_await compactionResponse(compact, changed);
+  EXPECT(!hasTools);
+  compact["model"] = MODEL + "-alternate";
+  (void)co_await compactionResponse(compact, options);
+  EXPECT(!hasTools);
+  compact = compactionBody(seed);
+  compact["prompt_cache_key"] = "different-key";
+  (void)co_await compactionResponse(compact, options);
+  EXPECT(!hasTools);
+  compact = compactionBody(seed);
+  compact["tool_choice"] = "none";
+  (void)co_await compactionResponse(compact, options);
+  EXPECT(!hasTools);
+  compact.erase("tools");
+  compact.erase("tool_choice");
+  rt::test::clock().advance(3'599'999);
+  (void)co_await compactionResponse(compact, options);
+  EXPECT(hasTools);
+  rt::test::clock().advance(2);
+  (void)co_await compactionResponse(compact, options);
+  EXPECT(!hasTools);
+}
+
+ASYNC_TEST("Claude compaction tool cache evicts by LRU entry count and serialized byte budget") {
+  bool hasTools = false;
+  const auto options = compactionOptions(rt::Fetch([&](rt::RequestInfo, rt::RequestInit init) {
+    hasTools = rt::jsonParse(std::get<std::string>(*init.body)).as_object().contains("tools");
+    return messagesSse();
+  }));
+  for (int i = 0; i < 128; ++i)
+    (void)co_await compactionResponse(compactionSeed("count-" + std::to_string(i)), options);
+  (void)co_await compactionResponse(compactionBody(compactionSeed("count-0")), options);
+  EXPECT(hasTools);
+  (void)co_await compactionResponse(compactionSeed("count-128"), options);
+  (void)co_await compactionResponse(compactionBody(compactionSeed("count-1")), options);
+  EXPECT(!hasTools);
+  (void)co_await compactionResponse(compactionBody(compactionSeed("count-0")), options);
+  EXPECT(hasTools);
+
+  for (int i = 0; i < 3; ++i) {
+    auto seed = compactionSeed("bytes-" + std::to_string(i));
+    seed.at("tools").as_array().back().as_object()["description"] = std::string(1'500'000, 'd');
+    (void)co_await compactionResponse(std::move(seed), options);
+  }
+  (void)co_await compactionResponse(compactionBody(compactionSeed("bytes-0")), options);
+  EXPECT(!hasTools);
+  (void)co_await compactionResponse(compactionBody(compactionSeed("bytes-1")), options);
+  EXPECT(hasTools);
+}
+
+ASYNC_TEST("Claude compaction discards tool attempts and admits only one dispatch for a tool-free retry") {
+  RouteFixture fixture;
+  AWAIT(roster, accounts::loadClaudeCodeAccountStore(fixture.store, fixture.env()));
+  ASSERT_EQ(roster.accounts.size(), 1u);
+  std::vector<bool> sentTools;
+  bool sendTool = false;
+  bool sendToolOnRetry = false;
+  auto options = compactionOptions(rt::Fetch([&](rt::RequestInfo, rt::RequestInit init) {
+    sentTools.push_back(rt::jsonParse(std::get<std::string>(*init.body)).as_object().contains("tools"));
+    if (std::exchange(sendTool, false) || sendToolOnRetry) return toolUseSse();
+    return messagesSse(
+      "data: {\"type\":\"content_block_start\",\"index\":1,\"content_block\":{\"type\":\"thinking\",\"thinking\":\"selected reasoning\"}}\n\n"
+      "data: {\"type\":\"content_block_stop\",\"index\":1}\n\n");
+  }));
+  options.kv = fixture.store;
+  options.accountBinding = roster.accounts.front();
+  const auto seed = compactionSeed("retry-fixture");
+  (void)co_await compactionResponse(seed, options);
+  sentTools.clear();
+  std::size_t admissions = 0;
+  std::size_t dispatches = 0;
+  options.beforeDispatch = [&]() -> rt::Task<std::optional<uos::api_key_policy::ApiKeyProviderDispatch>> {
+    ++admissions;
+    co_return std::nullopt;
+  };
+  options.onDispatch = [&] { ++dispatches; };
+  const auto recorder = uos::sentinel::upstream_capture::createSentinelUpstreamRecorder();
+  options.sentinelUpstreamRecorder = recorder;
+  sendTool = true;
+  AWAIT(output, compactionResponse(compactionBody(seed), options));
+  EXPECT_EQ(sentTools, (std::vector<bool>{true, false}));
+  EXPECT_EQ(admissions, 1u);
+  EXPECT_EQ(dispatches, 1u);
+  const auto terminal = output.find("event: response.completed");
+  ASSERT(terminal != std::string::npos);
+  EXPECT(output.find("event: response.completed", terminal + 1) == std::string::npos);
+  EXPECT(output.find("selected reasoning") != std::string::npos);
+  EXPECT(output.find("response.output_text.delta") != std::string::npos);
+  EXPECT(output.find("discard this text") == std::string::npos);
+  EXPECT(output.find("toolu_discard") == std::string::npos);
+  EXPECT(output.find("\"input_tokens\":99") == std::string::npos);
+  const auto trace = recorder.snapshotAndSeal();
+  ASSERT_EQ(trace.attempts.size(), 2u);
+  EXPECT(!trace.attempts[0].chunks_base64.empty());
+  EXPECT(!trace.attempts[1].chunks_base64.empty());
+  recorder.dispose();
+  options.sentinelUpstreamRecorder.reset();
+
+  sentTools.clear();
+  sendToolOnRetry = true;
+  EXPECT_REJECTS(compactionResponse(compactionBody(seed), options), cc::ClaudeCodeError);
+  EXPECT_EQ(sentTools, (std::vector<bool>{true, false}));
+  EXPECT_EQ(admissions, 2u);
+  EXPECT_EQ(dispatches, 2u);
+}
+
+ASYNC_TEST("downstream cancellation interrupts Claude compaction while its output is buffered") {
+  const rt::AbortController client;
+  const auto cancelled = rt::withResolvers<void>();
+  bool stalling = false;
+  std::size_t calls = 0;
+  auto options = compactionOptions(rt::Fetch([&](rt::RequestInfo, rt::RequestInit) {
+    ++calls;
+    if (!stalling) return messagesSse();
+    rt::UnderlyingSource<rt::ByteChunk> source;
+    source.start = [](auto controller) {
+      controller.enqueue(rt::encodeUtf8(
+        "data: {\"type\":\"message_start\",\"message\":{\"type\":\"message\",\"role\":\"assistant\",\"content\":[]}}\n\n"
+        "data: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"held\"}}\n\n"));
+    };
+    source.pull = [client](auto) {
+      (void)rt::setTimeout([client] { client.abort(rt::makeReason(rt::DOMException("Client disconnected.", "AbortError"))); }, 1);
+    };
+    source.cancel = [resolve = cancelled.resolve](rt::Reason) { resolve(); };
+    return rt::Response(rt::BodyInit(rt::ByteStream(std::move(source))), {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+  }));
+  const auto seed = compactionSeed("cancel-fixture");
+  (void)co_await compactionResponse(seed, options);
+  stalling = true;
+  options.signal = client.signal();
+  // The provider fetch itself must reject before it can hand any output to the caller.
+  EXPECT_REJECTS(cc::fetchClaudeCodeResponses(compactionBody(seed), options), rt::DOMException);
+  co_await cancelled.promise.wait();
+  EXPECT_EQ(calls, 2u);
 }
