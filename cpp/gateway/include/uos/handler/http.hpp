@@ -78,13 +78,14 @@ namespace uos::handler::http {
    *
    * Every header a provider reader accepts must be listed here, or that
    * provider's own spelling can survive to the client.
-   * `getCerebrasProviderRequestId` reads the first four spellings and
+   * `getCerebrasProviderRequestId` reads `x-request-id`, `x-api-request-id`,
+   * `x-oneapi-request-id` and `x-cerebras-request-id`;
    * `getDeepSeekProviderRequestId` reads `x-request-id`, `x-ds-request-id` and
-   * `x-deepseek-request-id`.
+   * `x-deepseek-request-id`; Claude reads `request-id` before `x-request-id`.
    */
-  inline constexpr std::array<std::string_view, 7> PROVIDER_NATIVE_CORRELATION_HEADERS = {
-    "x-request-id",           "x-api-request-id",      "x-oneapi-request-id",       "x-cerebras-request-id",
-    "x-ds-request-id",        "x-deepseek-request-id", "x-uos-provider-request-id",
+  inline constexpr std::array<std::string_view, 8> PROVIDER_NATIVE_CORRELATION_HEADERS = {
+    "request-id",             "x-request-id",          "x-api-request-id",          "x-oneapi-request-id",
+    "x-cerebras-request-id",  "x-ds-request-id",       "x-deepseek-request-id",     "x-uos-provider-request-id",
   };
 
   void scrubProviderNativeCorrelationHeaders(rt::Headers& headers);

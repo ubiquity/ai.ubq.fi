@@ -35,6 +35,11 @@ namespace uos::provider::lithos_rate_limits {
   /** Test seam: drop every window so fixtures cannot leak into each other. */
   void clearLithosFailoverWindows();
 
+  /** A 402 insufficient_quota refusal parks Lithos out of the waterfall for this process. */
+  inline constexpr double LITHOS_QUOTA_COOLDOWN_MS = 15 * 60'000;
+  void lithosOpenQuotaCooldown(double nowMs, double waitMs = LITHOS_QUOTA_COOLDOWN_MS);
+  bool lithosQuotaCoolingDown(double nowMs);
+
   /** Records the final tier that served a request, or clears it when the requested tier served. */
   // `model: string | null`: std::nullopt is null.
   void recordLithosFailoverModel(const openai_telemetry::UsageContext* usageContext, const std::optional<std::string>& model);

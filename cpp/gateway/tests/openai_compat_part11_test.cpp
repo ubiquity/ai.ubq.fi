@@ -234,7 +234,7 @@ ASYNC_TEST("chat: upstream HTTP 400 is not reported as a failed Responses SSE te
                              {"type", "invalid_request_error"},
                              {"code", "invalid_request_error"},
                              {"param", "messages"}};
-    const rt::ResponseInit init{.status = 400, .headers = rt::Headers{{"Retry-After", "7"}}};
+    const rt::ResponseInit init{.status = 400, .headers = rt::Headers{{"Retry-After", "7"}, {"X-Request-Id", "provider-chat-400"}}};
     auto task = exchange(true, body(true, stream, std::string(h::DEFAULT_TEST_MODEL)),
                          fixed(rt::Response::json(json::object{{"error", error}}, init)));
     const auto value = co_await std::move(task);
@@ -245,6 +245,10 @@ ASYNC_TEST("chat: upstream HTTP 400 is not reported as a failed Responses SSE te
     EXPECT(value.telemetry);
     EXPECT(!value.telemetry->completed);
     EXPECT_EQ(value.telemetry->streamTerminalType, std::optional<std::string>("http.error"));
+    EXPECT_EQ(value.telemetry->provider, std::optional<std::string>("chatgpt_codex"));
+    EXPECT_EQ(value.telemetry->providerRequestId, std::optional<std::string>("provider-chat-400"));
+    EXPECT_EQ(value.telemetry->failureKind, std::optional<std::string>("upstream_http_4xx"));
+    EXPECT_EQ(value.telemetry->errorCode, std::optional<std::string>("invalid_request_error"));
     co_await h::settleHarness();
   }
 }

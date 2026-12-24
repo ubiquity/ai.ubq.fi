@@ -293,6 +293,13 @@ namespace uos::openai_telemetry {
   rt::Response attachResponseTelemetry(rt::Response response, std::shared_ptr<ResponseTelemetryState> state);
 
   /**
+   * Merge provider-consistent fields from a normalized error response's
+   * telemetry into the shared request state. Existing dispatch, account and
+   * usage fields win; a provider mismatch leaves the state untouched.
+   */
+  void mergeNormalizedErrorTelemetry(ResponseTelemetryState& state, const ResponseTelemetryState& normalized);
+
+  /**
    * Attaches completed, answer-bearing telemetry to a gateway-produced Responses
    * result that did not come from a provider dispatch (the local Jev compaction
    * answer). The terminal wrapper's normal completion decision reads this state,

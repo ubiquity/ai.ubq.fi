@@ -345,7 +345,10 @@ namespace uos::upstream_wire {
   std::optional<std::string> normalizeProviderRequestId(const json::value* value) { return value && value->is_string() ? normalizeProviderRequestId(std::string_view(value->as_string())) : std::nullopt; }
   std::optional<std::string> normalizeProviderRequestId(const json::value& value) { return normalizeProviderRequestId(&value); }
   std::optional<std::string> providerRequestIdFromResponse(const rt::Response& response) {
-    auto id = response.headers().get("X-Request-Id"); if (!id) id = response.headers().get("X-Api-Request-Id"); if (!id) id = response.headers().get("X-Oneapi-Request-Id");
+    auto id = response.headers().get("request-id");
+    if (!id) id = response.headers().get("X-Request-Id");
+    if (!id) id = response.headers().get("X-Api-Request-Id");
+    if (!id) id = response.headers().get("X-Oneapi-Request-Id");
     return id ? normalizeProviderRequestId(std::string_view(*id)) : std::nullopt;
   }
   rt::Response toCodexErrorResponse(const rt::Reason& error, const std::optional<std::string>& provider) {
@@ -410,6 +413,7 @@ namespace uos::upstream_wire {
     // Keep trusted normalization metadata on the response, not just in headers:
     // the terminal wrapper deliberately scrubs native correlation headers.
     auto telemetry = openai_telemetry::createResponseTelemetryState();
+    telemetry->provider = provider;
     telemetry->providerRequestId = requestId;
     telemetry->failureKind = upstream.status() >= 500 ? "upstream_http_5xx" : upstream.status() >= 400 ? "upstream_http_4xx" : "upstream_http_error";
     telemetry->errorCode = details.code.value_or("upstream_error");

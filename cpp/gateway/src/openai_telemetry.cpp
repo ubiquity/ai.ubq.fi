@@ -641,6 +641,14 @@ namespace uos::openai_telemetry {
     }
   }
 
+  void mergeNormalizedErrorTelemetry(ResponseTelemetryState& state, const ResponseTelemetryState& normalized) {
+    if (state.provider && state.provider != normalized.provider) return;
+    if (!state.provider) state.provider = normalized.provider;
+    if (!state.providerRequestId) state.providerRequestId = normalized.providerRequestId;
+    if (!state.failureKind) state.failureKind = normalized.failureKind;
+    if (!state.errorCode) state.errorCode = normalized.errorCode;
+  }
+
   rt::Task<rt::Response> runWithResponseTelemetry(std::optional<UsageContext> context, std::function<rt::Task<rt::Response>(UsageContext)> run) {
     std::shared_ptr<ResponseTelemetryState> state = createResponseTelemetryState();
     const UsageContext telemetryContext = withResponseTelemetryContext(context, state);
@@ -654,15 +662,7 @@ namespace uos::openai_telemetry {
     // replacing dispatch/accounting state or borrowing another provider's ID.
     if (!response.ok()) {
       const auto* returned = responseTelemetry.find(response);
-      if (returned && *returned && *returned != state) {
-        const auto& errorState = **returned;
-        if (!state->provider || state->provider == errorState.provider) {
-          if (!state->provider) state->provider = errorState.provider;
-          if (!state->providerRequestId) state->providerRequestId = errorState.providerRequestId;
-          if (!state->failureKind) state->failureKind = errorState.failureKind;
-          if (!state->errorCode) state->errorCode = errorState.errorCode;
-        }
-      }
+      if (returned && *returned && *returned != state) mergeNormalizedErrorTelemetry(*state, **returned);
     }
     // Attempt-level terminal types can be abandoned during failover. Record a
     // precommit terminal time only after the handler has selected the final

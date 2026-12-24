@@ -191,8 +191,11 @@ namespace {
     // Settlement still needs a failed lifecycle terminal, but no Responses SSE
     // terminal was observed: expose the actual HTTP failure to telemetry/Sentinel.
     lifecycle.terminal("response.failed", std::nullopt); tel::recordStreamTerminalType(context, "http.error"); co_await tel::recordErrorUsage(context).wait();
-    auto cleanup = rt::scopeExit(clear); rt::Promise<rt::Response> pending(upstream_wire::toOpenAiUpstreamErrorResponse(upstream, provider, signal)); const auto normalized = co_await pending.wait();
-    co_return tel::attachResponseTelemetry(normalized, context && context->responseTelemetry ? context->responseTelemetry : tel::createResponseTelemetryState());
+    auto cleanup = rt::scopeExit(clear); rt::Promise<rt::Response> pending(upstream_wire::toOpenAiUpstreamErrorResponse(upstream, provider, signal)); auto normalized = co_await pending.wait();
+    const auto shared = context && context->responseTelemetry ? context->responseTelemetry : tel::createResponseTelemetryState();
+    if (const auto* returned = tel::responseTelemetry.find(normalized); returned && *returned && *returned != shared)
+      tel::mergeNormalizedErrorTelemetry(*shared, **returned);
+    co_return tel::attachResponseTelemetry(std::move(normalized), std::move(shared));
   }
   struct Dispatched { rs::PreflightedResponsesStream preflight; std::string provider; tel::MeteredTransportLifecycle lifecycle; rt::AbortSignal signal; std::function<void(std::string)> resolveCodexProbe; std::vector<std::string> combinedWarnings; };
   rt::Task<void> cancelPreparedChatSource(rs::ResponsesStreamIterator iterator, std::function<void(rt::Reason)> abort, rt::Reason reason) {

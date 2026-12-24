@@ -30,6 +30,7 @@
 #include "uos/rt/crypto.hpp"
 #include "uos/rt/http.hpp"
 #include "uos/rt/json.hpp"
+#include "uos/rt/limits.hpp"
 #include "uos/rt/number.hpp"
 #include "uos/rt/regex.hpp"
 #include "uos/rt/stream.hpp"
@@ -400,6 +401,25 @@ ASYNC_TEST("Anthropic Responses SSE emits full text lifecycle and gross terminal
   EXPECT_EQ(stringAt(terminalResponse(events), "status"), std::optional<std::string>("completed"));
   EXPECT(rt::deepEqual(*rt::get(terminalResponse(events), "usage"),
                        val(R"({"input_tokens":1043,"input_tokens_details":{"cached_tokens":1028},"output_tokens":4,"total_tokens":1047,"buyer_cost_micro":69})")));
+}
+
+ASYNC_TEST("Anthropic Responses SSE accepts a single-line event above the 1 MiB regex subject cap") {
+  const CredentialIsolation isolation;
+  const std::string text(1100 * 1024, 'a');
+  std::vector<JsonRecord> native = textEvents();
+  native[2] = json::object{{"type", "content_block_delta"}, {"index", 0},
+    {"delta", json::object{{"type", "text_delta"}, {"text", text}}}};
+  native[3] = json::object{{"type", "content_block_delta"}, {"index", 0},
+    {"delta", json::object{{"type", "text_delta"}, {"text", ""}}}};
+  const rt::Response streamed = streamResponse(native);
+  const std::vector<JsonRecord> events = co_await collectNormalized(streamed);
+  std::string decoded;
+  for (const JsonRecord& event : events) {
+    if (rt::getString(event, "type") != std::optional<std::string_view>("response.output_text.delta")) continue;
+    if (const auto delta = rt::getString(event, "delta")) decoded += std::string(*delta);
+  }
+  EXPECT_EQ(decoded, text);
+  EXPECT_EQ(stringAt(terminalResponse(events), "status"), std::optional<std::string>("completed"));
 }
 
 ASYNC_TEST("Anthropic Responses SSE closes signed thinking before tool calls and preserves fragmented arguments") {
