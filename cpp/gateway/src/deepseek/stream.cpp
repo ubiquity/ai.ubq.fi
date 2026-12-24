@@ -42,14 +42,18 @@ namespace uos::deepseek::stream {
      */
     // std::nullopt is null.
     std::optional<DeepSeekStreamFrame> parseSseEventBlock(std::string_view raw, const std::string& requestedModel) {
-      static const rt::Regex LEADING_SPACE("^ ");
       std::vector<std::string> data;
       std::vector<std::string> comments;
       for (const std::string& line : rt::split(raw, index::SSE_LINE_BOUNDARY)) {
         if (line.empty()) continue;
         if (line.starts_with(":")) comments.push_back(line);
         else if (line == "data") data.push_back("");
-        else if (line.starts_with("data:")) data.push_back(rt::replace(rt::slice(line, 5), LEADING_SPACE, ""));
+        else if (line.starts_with("data:")) {
+          // SSE removes at most one leading space after the field colon.
+          std::string_view payload = std::string_view(line).substr(5);
+          if (payload.starts_with(' ')) payload.remove_prefix(1);
+          data.emplace_back(payload);
+        }
       }
       if (data.empty()) {
         if (comments.empty()) return std::nullopt;
