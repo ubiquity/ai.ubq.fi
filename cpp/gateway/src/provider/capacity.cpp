@@ -1,4 +1,5 @@
 #include "uos/provider/capacity.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 
 #include "uos/cache/prompt_analytics_read.hpp"
 #include "uos/codex/capacity_routing.hpp"
@@ -1144,6 +1145,7 @@ namespace uos::provider::capacity {
       rt::Promise<json::value> building(withClaude(withAnalyticsHistory(emptyUnavailableView(rt::dateNow()), context->remoteHistory), context));
       body = co_await building.wait();
     }
+    if (auto warnings = cache::prompt_cache_warning::snapshot()) body->as_object()["prompt_cache_warnings"] = std::move(*warnings);
     co_return http::json(200, *body, noStore());
   }
 }

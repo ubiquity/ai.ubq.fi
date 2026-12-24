@@ -15,6 +15,8 @@ nohup bash ops/deploy-mac-gateway.sh >> /tmp/deploy-mac-gateway.nohup 2>&1 &
 
 Use `--dry-run` to build and install the release without switching the service. When `/tmp/cppgw-admin-refresh-build` exists with matching source hashes, the script reuses its production archive and links only the Mac service wrapper; otherwise it runs the official full packager. Use `--build-root PATH` to select another completed build tree, or `--archive PATH` to activate an existing package whose `VERSION.gitCommit` matches the current source identity. The script writes the deploy log, `status.json` and `DEPLOY-RECEIPT.json` under `.data/cpp-gateway/deploy-<identity>/`.
 
+The Mac gateway shows active repeated prompt-cache misses on the authenticated Analytics tab. For an optional high-priority push, put the existing private topic name in `UOS_GATEWAY_CACHE_NTFY_TOPIC` in the Mac service's owner-local `.env`. The gateway accepts 1–64 ASCII letters, digits, underscores and hyphens and sends the fixed warning text to that topic on `https://ntfy.sh`. With the setting omitted or invalid, the Analytics warning still works. The configuration loads on the next authorized service start.
+
 The post-activation smoke sends the installed `codex --version` as `client_version` to `POST /admin/models/refresh`, so the stored Codex snapshot follows the real CLI instead of a synthetic version.
 
 The deploy is owner-local only. It does not touch the VPS, Cloudflare, or production KV. A successful deploy prints the new release, the previous release and the receipt path.

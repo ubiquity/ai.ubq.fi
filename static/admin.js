@@ -106,6 +106,7 @@ const cacheFreshAdminRead = (response, cacheKey, scope, epoch) => {
     .json()
     .then((payload) => {
       if (epoch !== adminCacheEpoch || scope !== adminCacheScope) return;
+      if (cacheKey.split("?")[0] === "/admin/providers/capacity" && payload) delete payload.prompt_cache_warnings;
       void adminSnapshotCache.write(scope, cacheKey, payload);
     })
     .catch(() => {});
@@ -273,6 +274,9 @@ const providerCapacityBadge = mustGet("provider-capacity-badge");
 const providerCapacityUpdated = mustGet("provider-capacity-updated");
 const providerCapacityChart = mustGet("provider-capacity-chart");
 const providerCapacityList = mustGet("provider-capacity-list");
+const promptCacheWarnings = mustGet("prompt-cache-warnings");
+const promptCacheWarningList = mustGet("prompt-cache-warning-list");
+const promptCacheWarningOverflow = mustGet("prompt-cache-warning-overflow");
 const geminiQuotaCard = mustGet("gemini-quota-card");
 const geminiQuotaBadge = mustGet("gemini-quota-badge");
 const geminiQuotaDetails = mustGet("gemini-quota-details");
@@ -3532,6 +3536,26 @@ const renderProviderCapacityLedger = (snapshot) => {
   else delete providerCapacityLedger.dataset.tone;
 };
 
+const renderPromptCacheWarnings = (snapshot) => {
+  const warnings = Array.isArray(snapshot?.warnings) ? snapshot.warnings : [];
+  promptCacheWarningList.replaceChildren();
+  promptCacheWarnings.hidden = warnings.length === 0;
+  for (const warning of warnings) {
+    const item = document.createElement("li");
+    const title = document.createElement("strong");
+    title.textContent = `${warning.model} · ${warning.provider}`;
+    const details = document.createElement("span");
+    details.textContent = `${warning.zero_cache_requests.toLocaleString()} misses · ${warning.cached_input_tokens.toLocaleString()} tokens read · ${warning.cache_write_input_tokens?.toLocaleString() ?? "—"} tokens written`;
+    const session = document.createElement("span");
+    session.textContent = `Session ${warning.session_ref} · Last miss ${formatDate(warning.last_miss_at_ms)}`;
+    item.append(title, details, session);
+    promptCacheWarningList.append(item);
+  }
+  const additional = Number.isSafeInteger(snapshot?.active_count) ? snapshot.active_count - warnings.length : 0;
+  promptCacheWarningOverflow.hidden = additional <= 0;
+  promptCacheWarningOverflow.textContent = additional > 0 ? `${additional.toLocaleString()} more active warnings` : "";
+};
+
 const renderProviderCapacity = (snapshot, fiveXxBuckets = []) => {
   const rawSources = Array.isArray(snapshot?.sources) ? snapshot.sources : [];
   const sources = codexCapacitySourcesForDisplay(rawSources);
@@ -3577,6 +3601,7 @@ const loadProviderCapacity = async () => {
   // The capacity list renders on Analytics too: make sure the per-subscription
   // settings (banked resets, overage) are loaded for that view as well.
   if (!codexProviderSettingsLoadedAt || codexResetSettingsToken !== token) void loadProviders();
+  const requestEpoch = adminCacheEpoch;
   providerCapacityLoading = true;
   setBadge(providerCapacityBadge, "unknown", providerCapacityLoadedAt ? "Cached · refreshing" : "Loading capacity");
   try {
@@ -3599,6 +3624,8 @@ const loadProviderCapacity = async () => {
       providerCapacityUpdated.textContent = "Snapshot unavailable";
       return false;
     }
+    if (!adminAccessState.isAdmin || requestEpoch !== adminCacheEpoch || token !== getAdminToken()) return false;
+    renderPromptCacheWarnings(payload.prompt_cache_warnings);
     renderProviderCapacity(
       payload,
       errorsResponse.ok && Array.isArray(errorsPayload?.five_xx_buckets) ? errorsPayload.five_xx_buckets : []
@@ -9094,6 +9121,7 @@ const setAdminAccessState = (next) => {
     isSuperAdmin: next?.isSuperAdmin === true,
   };
   if (!adminAccessState.isAdmin) {
+    renderPromptCacheWarnings();
     clearGeminiQuota();
     subscriptionsController?.abort();
     subscriptionsController = null;
@@ -11975,6 +12003,7 @@ tokenInput.addEventListener("input", () => {
   latestProviderCapacityChartState = null;
   latestProviderHealth = null;
   providerCapacityChart.replaceChildren();
+  renderPromptCacheWarnings();
   providerCapacityLedger.textContent = "";
   delete providerCapacityLedger.dataset.tone;
   clearApiKeyRequestLogCaches();
@@ -12194,6 +12223,7 @@ baseSelect.addEventListener("change", () => {
   latestProviderCapacityChartState = null;
   latestProviderHealth = null;
   providerCapacityChart.replaceChildren();
+  renderPromptCacheWarnings();
   providerCapacityLedger.textContent = "";
   delete providerCapacityLedger.dataset.tone;
   resetAdminPrefetchState(hasAdminCredential() ? "Checking admin session..." : "Sign in to prepare the admin views.");

@@ -1,5 +1,6 @@
 // Port of src/chat/envelope.ts.
 #include "uos/chat/envelope.hpp"
+#include "uos/cache/prompt_cache_warning.hpp"
 #include "uos/chat/completions.hpp"
 #include "uos/chat/stream_translation.hpp"
 #include "uos/deepseek/handlers.hpp"
@@ -322,6 +323,7 @@ namespace {
   rt::Task<rt::Response> handleInternal(rt::Request req, std::optional<tel::UsageContext> usageContext) {
     const tel::UsageContext* context = usageContext ? &*usageContext : nullptr;
     rt::Promise<Step<Envelope>> envelopePending(parseChatCompletionsEnvelope(req)); auto envelopeResult = co_await envelopePending.wait(); if (const auto* error = std::get_if<NotOk>(&envelopeResult)) co_return error->response; auto& envelope = std::get<Envelope>(envelopeResult);
+    cache::prompt_cache_warning::bindSession(req, envelope.rawRecord);
     auto modelTask = resolveChatCompletionsModel(envelope.rawRecord, context); rt::Promise<Step<Model>> modelPending(std::move(modelTask)); const auto modelResult = co_await modelPending.wait(); if (const auto* error = std::get_if<NotOk>(&modelResult)) co_return error->response; auto model = std::get<Model>(modelResult);
     const bool familyAlias = models::family_latest::isAlias(model.model);
     std::optional<models::family_latest::AliasDefinition> aliasDefinition;

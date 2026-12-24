@@ -1,5 +1,11 @@
 # Gateway decisions
 
+## 2026-12-23 — Warn when the same gateway session repeatedly misses the prompt cache
+
+The Mac owner's gateway counts distinct successful, delivered Responses and Chat Completions requests per authenticated principal and session when usage explicitly reports zero cached input tokens and positive input. The Codex turn metadata session ID takes precedence over explicit session headers and the UUID prompt cache key fallback. A hit before the second miss leaves the first miss counted. A hit after a warning clears the episode so two new misses can raise it again. Unknown or invalid usage does not contribute.
+
+Provider analytics exposes active warnings with an opaque process-local session reference, the serving provider and model, the miss count, cache tokens and time. The gateway retains the 4,096 most recently missed sessions in memory and shows up to 32 active warnings. Restarting the Mac service clears the retained sessions and their warnings. A bounded optional queue sends only a generic high-priority notification on the warning transition when the owner has configured a private ntfy.sh topic.
+
 ## 2026-12-23 — Direct Claude cache placement follows the Messages contract
 
 For every Claude model dispatched through the direct Messages adapter, leading instructions stay in the leading system prefix and later reminders stay in the conversation. Native system messages follow complete user turns, including complete parallel tool-result batches. The Anthropic catalog contract available to the adapter exposes thinking, effort, image and PDF capabilities and has no system-role capability. The gateway tries native placement and remembers a specific pre-output HTTP 400 system-role rejection per exact model in bounded process memory. The single retry puts the original role and text in labelled user context and preserves marker ownership and TTL. That representation also covers a reminder that has no legal native position. Tool results stay together at the start of their user turn. If the required tool order or explicit TTL order cannot be represented, the adapter returns a translation error.
