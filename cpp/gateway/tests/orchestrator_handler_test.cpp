@@ -1287,7 +1287,7 @@ ASYNC_TEST("orchestrator handler: a late developer reminder preserves the Claude
       EXPECT_EQ(rt::getString(markers[0], "path"), "tools[0]");
       EXPECT_EQ(rt::getString(markers[1], "path"), "system[1]");
       EXPECT_EQ(rt::getString(markers[2], "path"), first ? "messages[0].content[0]" : "messages[3].content[0]");
-      for (const auto& marker : markers) EXPECT_EQ(rt::getString(marker, "ttl"), "5m");
+      for (const auto& marker : markers) EXPECT_EQ(rt::getString(marker, "ttl"), "1h");
     }
     EXPECT_EQ(count, 1u);
   }
