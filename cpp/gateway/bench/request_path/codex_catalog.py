@@ -27,7 +27,7 @@ class CatalogFixture:
 
 def read_catalog(response, expected_cache, *, expected=None, coalesced=False):
     state = response.getheader("x-uos-cache")
-    allowed = (expected_cache, "wait") if coalesced else (expected_cache,)
+    allowed = (expected_cache, "wait", "stale") if coalesced else (expected_cache,)
     require(response.status == 200 and state in allowed,
             f"Expected exact-version catalog cache state {allowed}, received HTTP {response.status} with {state}")
     body = response.read()

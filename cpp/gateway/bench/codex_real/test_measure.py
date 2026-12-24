@@ -106,7 +106,9 @@ class CatalogTests(unittest.TestCase):
                         getheader=lambda name: {"x-uos-cache": state, "etag": etag}[name])
 
         _, identity = read_catalog(response("revalidated"), "revalidated")
-        read_catalog(response("wait"), "revalidated", expected=identity, coalesced=True)
+        for state in ("wait", "stale"):
+            with self.subTest(state=state):
+                read_catalog(response(state), "revalidated", expected=identity, coalesced=True)
         for state in ("hit", "stale", "miss", "wait"):
             with self.subTest(state=state), self.assertRaisesRegex(RuntimeError, "cache state"):
                 read_catalog(response(state), "revalidated", expected=identity)
