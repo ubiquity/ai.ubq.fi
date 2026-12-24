@@ -1,5 +1,15 @@
 # Gateway decisions
 
+## 2026-12-24 — Select worker routes from delivery evidence
+
+`ubiquity/worker` serves Responses and Chat Completions through eligible Codex and Claude Code subscription routes and the authorized DeepSeek Flash waterfall. Live catalogs and account state determine available models and efforts. The synthetic route honors provider selection, the caller's key and request limits, Claude OAuth subscription scope, and paid continuation and exact per-key provider/model grants. It uses Artificial Analysis intelligence and throughput as cold-start proxies. It keeps unknown scores eligible and retains below-floor candidates as fallback.
+
+Comparable recent delivery observations take precedence over cold estimates. Billed costs count only in complete, same-unit comparisons of metered routes. Subscription use consumes capacity and time, which remain opportunity costs with no billed-token estimate. A delivered request or grouped Codex turn is a proxy for useful completion. The gateway does not measure task correctness or assign a monetary value to subscription quota. Terminal telemetry records the evidence, decision, and verified serving route without raw prompts or grouping identifiers.
+
+## 2026-12-24 — Mac upgrades retain the supervisor's listener
+
+The existing Mac LaunchAgent runs one supervisor that keeps port 7999 bound across compatible worker upgrades. The current worker drains active requests and closes durable state before the candidate can acquire the writer lock. A busy worker keeps serving, and a failed candidate restores the previous release on the retained socket. The first installation over a legacy process still requires a restart. The Mac procedure records when a deployment can use the listener handoff. [Runtime](cpp/gateway/docs/RUNTIME.md#mac-listener-handoff)
+
 ## 2026-12-24 — Official DeepSeek leads the Flash waterfall
 
 The owner asked to use official DeepSeek while Lithos had no credit. `ubiquity/deepseek-flash` now tries official DeepSeek first, then Lithos, OpenRouter, Surplus and OpenLux. Lithos stays enabled as the first fallback.
