@@ -1,10 +1,13 @@
 // Links the sources of tests/openrouter_serving_test.cpp.
+#include "uos/catalog/index.hpp"
 #include "uos/catalog/models.hpp"
+#include "uos/catalog/store.hpp"
 #include "uos/codex/account_routing.hpp"
 #include "uos/codex/auth.hpp"
 #include "uos/config.hpp"
 #include "uos/handler/terminal_log.hpp"
 #include "uos/kv.hpp"
+#include "uos/models/catalog.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/models/codex_models_whitelist.hpp"
 #include "uos/openai_telemetry.hpp"
@@ -3907,4 +3910,120 @@ ASYNC_TEST("direct Claude Chat rejects an explicitly requested unsupported none 
   EXPECT_EQ(claudeDispatches, 0);
   EXPECT(upstream.models.empty());
   EXPECT(upstream.paid.empty());
+}
+
+
+ASYNC_TEST("orchestrator catalog: live pool window and visibility agree across exact, public, capabilities and admin shapes") {
+  Fixture fixture;
+  co_await fixture.seed({"gpt-6-luna"});
+  FakeUpstream upstream([](const std::string& model, const json::object&) { return servedSse(model); });
+  const rt::GlobalFetchOverride fetch(upstream.fetch);
+  const rt::Request catalog_request("https://ai.ubq.fi/v1/models?client_version=0.170.0");
+  const auto generation = co_await uos::catalog::store::getAuthGeneration(*fixture.store);
+
+  const auto setWindow = [](json::array& models, double window) {
+    for (auto& row : models) {
+      if (!row.is_object()) continue;
+      auto& record = row.as_object();
+      if (rt::getString(record, "slug") != std::optional<std::string_view>("gpt-6-luna")) continue;
+      record["context_window"] = window;
+      record["max_context_window"] = window;
+    }
+  };
+  const auto storeExactCatalog = [&](double window) -> rt::Task<void> {
+    const json::array models{json::object{
+      {"slug", "gpt-6-luna"}, {"display_name", "gpt-6-luna"}, {"owned_by", "openai"},
+      {"created", 1'735'689'600.0}, {"context_window", window}, {"max_context_window", window},
+      {"default_reasoning_level", "medium"},
+      {"supported_reasoning_levels", json::array{"low", "medium", "high", "xhigh", "max"}}}};
+    const std::string body = rt::jsonStringify(json::object{{"client_version", "0.170.0"}, {"models", models}});
+    const bool stored = co_await uos::catalog::store::storeCodexCatalog(*fixture.store,
+      {.clientVersion = "0.170.0", .authGeneration = generation, .body = body, .fetchedAtMs = rt::dateNow()});
+    EXPECT(stored);
+    uos::catalog::store::resetCodexCatalogMemoForTest();
+  };
+  const auto findRow = [](const json::value& payload, std::string_view field, std::string_view key, std::string_view id) -> const json::object* {
+    const auto* rows = rt::getArray(payload, field);
+    if (!rows) return nullptr;
+    for (const auto& row : *rows) {
+      if (rt::getString(row, key) == std::optional<std::string_view>(id)) return row.if_object();
+    }
+    return nullptr;
+  };
+  const auto checkAdvertised = [&](double window, double compact) -> rt::Task<void> {
+    auto exactResponse = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+    EXPECT_EQ(exactResponse.status(), 200);
+    const auto exactPayload = co_await exactResponse.json();
+    const auto* exactRow = findRow(exactPayload, "models", "slug", orchestrator::MODEL_ID);
+    ASSERT(exactRow);
+    EXPECT_EQ(rt::getNumber(*exactRow, "context_window"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*exactRow, "max_context_window"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*exactRow, "auto_compact_token_limit"), std::optional<double>(compact));
+
+    auto publicResponse = co_await uos::models::catalog::handlePublicModelCatalog();
+    EXPECT_EQ(publicResponse.status(), 200);
+    const auto publicPayload = co_await publicResponse.json();
+    const auto* publicRow = findRow(publicPayload, "data", "id", orchestrator::MODEL_ID);
+    ASSERT(publicRow);
+    EXPECT_EQ(rt::getNumber(*publicRow, "context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*publicRow, "max_context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*publicRow, "auto_compact_token_limit_tokens"), std::optional<double>(compact));
+
+    auto capabilitiesResponse = co_await uos::models::catalog::handleModelCapabilities();
+    EXPECT_EQ(capabilitiesResponse.status(), 200);
+    const auto capabilitiesPayload = co_await capabilitiesResponse.json();
+    const auto* capabilitiesRow = findRow(capabilitiesPayload, "data", "id", orchestrator::MODEL_ID);
+    ASSERT(capabilitiesRow);
+    EXPECT_EQ(rt::getNumber(*capabilitiesRow, "context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*capabilitiesRow, "max_context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*capabilitiesRow, "auto_compact_token_limit_tokens"), std::optional<double>(compact));
+
+    const auto snapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+    const auto snapshotPayload = json::value_from(snapshot);
+    const auto* adminRow = findRow(snapshotPayload, "models", "id", orchestrator::MODEL_ID);
+    ASSERT(adminRow);
+    EXPECT_EQ(rt::getNumber(*adminRow, "context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*adminRow, "max_context_window_tokens"), std::optional<double>(window));
+    EXPECT_EQ(rt::getNumber(*adminRow, "auto_compact_token_limit_tokens"), std::optional<double>(compact));
+  };
+  const auto checkHidden = [&]() -> rt::Task<void> {
+    auto exactResponse = co_await uos::catalog::index::handleCodexCatalogModels(catalog_request, "0.170.0");
+    EXPECT_EQ(exactResponse.status(), 200);
+    const auto exactPayload = co_await exactResponse.json();
+    EXPECT(!findRow(exactPayload, "models", "slug", orchestrator::MODEL_ID));
+
+    auto publicResponse = co_await uos::models::catalog::handlePublicModelCatalog();
+    EXPECT_EQ(publicResponse.status(), 200);
+    const auto publicPayload = co_await publicResponse.json();
+    EXPECT(!findRow(publicPayload, "data", "id", orchestrator::MODEL_ID));
+
+    auto capabilitiesResponse = co_await uos::models::catalog::handleModelCapabilities();
+    EXPECT_EQ(capabilitiesResponse.status(), 200);
+    const auto capabilitiesPayload = co_await capabilitiesResponse.json();
+    EXPECT(!findRow(capabilitiesPayload, "data", "id", orchestrator::MODEL_ID));
+
+    // The admin configuration snapshot keeps the configured route even when the
+    // saved provider selection cannot serve it.
+    const auto snapshot = co_await uos::models::catalog::buildModelCatalogSnapshot();
+    const auto snapshotPayload = json::value_from(snapshot);
+    EXPECT(findRow(snapshotPayload, "models", "id", orchestrator::MODEL_ID));
+  };
+
+  co_await rewriteCodexSnapshot(fixture, [&](json::array& models) { setWindow(models, 900'000.0); });
+  co_await storeExactCatalog(900'000.0);
+  orchestrator::resetRankingForTest();
+  co_await checkAdvertised(900'000.0, 810'000.0);
+
+  co_await rewriteCodexSnapshot(fixture, [&](json::array& models) { setWindow(models, 1'050'000.0); });
+  co_await storeExactCatalog(1'050'000.0);
+  orchestrator::resetRankingForTest();
+  co_await checkAdvertised(1'000'000.0, 900'000.0);
+
+  using SelectionIds = std::vector<std::string>;
+  for (const SelectionIds& providers : {SelectionIds{"ubiquity", "openlux"}, SelectionIds{"ubiquity", "gemini"}, SelectionIds{"codex"}}) {
+    (void)co_await selection::storeProviderSelection(fixture.store, providers);
+    selection::resetProviderSelectionCacheForTest();
+    orchestrator::resetRankingForTest();
+    co_await checkHidden();
+  }
 }
