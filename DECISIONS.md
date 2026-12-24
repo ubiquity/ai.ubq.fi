@@ -4,6 +4,8 @@
 
 The owner asked to use official DeepSeek while Lithos had no credit. `ubiquity/deepseek-flash` now tries official DeepSeek first, then Lithos, OpenRouter, Surplus and OpenLux. Lithos stays enabled as the first fallback.
 
+The gateway attempts each exact provider and model pair at most once per request, after checking authorization for the caller's API key. Before semantic output, authentication failures, quota or capacity refusals, and transient serving failures can advance between the direct providers. Entering the paid tiers requires authoritative unavailability for every attempted direct route. Surplus can advance to OpenLux only on a classified quota or capacity refusal, and each paid route requires its own authorization. The successful provider owns the terminal response and usage. The gateway retains the names of attempted providers and the first fallback reason without exposing the abandoned provider's response body.
+
 ## 2026-12-24 — Codex stream headers commit at first dispatch
 
 Native Codex streams for direct Claude and `ubiquity/orchestrator` commit SSE headers when the first provider is dispatched. Codex cannot deliver a user message sent mid-turn until headers arrive, and the earlier exceptions held messages for up to 29 seconds. Candidate output stays gated, so fallback is unchanged. A final provider failure is encoded as `response.failed`, so Codex no longer receives the exact HTTP status or `Retry-After`; the owner accepted that trade.
