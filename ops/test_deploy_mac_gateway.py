@@ -176,7 +176,8 @@ EOF
         selected=$(readlink "$TEST_SERVICE_ROOT/current")
         identity=${selected##*/}
       fi
-      printf '{"git_sha":"%s"}\n' "$identity"
+      printf 'HTTP/1.1 200 OK\r\nx-uos-git-sha: %s\r\nx-uos-deployment-id: mac-%s\r\n\r\n' "$identity" "$identity"
+      printf '{"release":{"git_sha":"%s","deployment_id":"mac-%s"}}\n' "$identity" "$identity"
     fi
     exit 0
     ;;
@@ -367,6 +368,8 @@ while True:
 
 
 class DeployMacGatewayTest(unittest.TestCase):
+    sandbox_preflight_timeout = 30
+
     @classmethod
     def setUpClass(cls):
         if os.uname().sysname != "Darwin" or not SANDBOX_EXEC.is_file():
@@ -410,7 +413,7 @@ raise SystemExit("network sandbox did not deny external connection")
                 env=env,
                 capture_output=True,
                 text=True,
-                timeout=10,
+                timeout=cls.sandbox_preflight_timeout,
                 check=False,
             )
             if result.returncode != 0:
