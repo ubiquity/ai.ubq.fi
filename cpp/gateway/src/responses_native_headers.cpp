@@ -8,6 +8,8 @@
 #include "uos/request_policy.hpp"
 #include "uos/utils.hpp"
 #include "uos/bounded_response_body.hpp"
+#include "uos/lib/jev_compaction/codex_items.hpp"
+#include "uos/rt/console.hpp"
 #include "uos/sentinel/upstream_capture.hpp"
 #include "uos/rt/crypto.hpp"
 #include "uos/rt/date.hpp"
@@ -20,6 +22,17 @@
 namespace uos::responses_native_headers {
 namespace {
   rt::WeakMap<rt::Request, NativeHttpFailure> originalFailures;
+  // Joins a gateway request to the Codex thread and turn whose queued messages wait for these headers.
+  void logEarlyHeaders(const rt::Request& req, const std::optional<openai_telemetry::UsageContext>& context, const std::string& provider, bool committed) {
+    const auto metadata = lib::jev_compaction::codex_items::parseTurnMetadata(req.headers().get("x-codex-turn-metadata"));
+    json::object event{{"at", rt::Date(rt::dateNow()).toISOString()}, {"provider", provider}, {"committed", committed}};
+    if (context && context->requestId) event["request_id"] = *context->requestId;
+    if (context && context->startedAtMonotonicMs) event["elapsed_ms"] = rt::makeNumber(rt::Math::round(rt::performanceNow() - *context->startedAtMonotonicMs));
+    if (metadata)
+      for (const auto key : {"thread_id", "turn_id"})
+        if (const auto value = rt::getString(*metadata, key)) event[key] = std::string(*value);
+    rt::console::info("[ai.ubq.fi] early_headers", rt::jsonStringify(event));
+  }
   rt::Task<std::optional<api_key_policy::ApiKeyProviderDispatch>> beforeNativeDispatch(rt::Request req,
     rt::Headers knownHeaders, std::optional<openai_telemetry::UsageContext> context,
     api_key_policy::ApiKeyUsageReservation::BeforeProviderDispatch beforeDispatch, std::string provider) {
@@ -27,7 +40,10 @@ namespace {
     if (beforeDispatch) { auto task = beforeDispatch(provider); rt::Promise<std::optional<api_key_policy::ApiKeyProviderDispatch>> pending(std::move(task)); receipt = co_await pending.wait(); }
     else co_await rt::microtask();
     if (!openai::downstreamSignalFor(req, context ? &*context : nullptr).aborted()) {
-      const runtime::http_early_sse::EarlySseHeaders value{knownHeaders}; (void)runtime::http_early_sse::tryCommitEarlySseHeaders(req, value);
+      const runtime::http_early_sse::EarlySseHeaders value{knownHeaders};
+      const bool already = runtime::http_early_sse::earlySseHeadersCommitted(req);
+      const bool committed = runtime::http_early_sse::tryCommitEarlySseHeaders(req, value);
+      if (!already) logEarlyHeaders(req, context, provider, committed);
     }
     co_return receipt;
   }
@@ -47,10 +63,9 @@ std::optional<NativeHttpFailure> originalNativeHttpFailure(std::optional<rt::Req
 std::optional<openai_telemetry::UsageContext> nativeHeaderUsageContext(rt::Request req, const json::object& raw, const openai_telemetry::UsageContext* context) {
   const auto model = rt::trim(rt::getString(raw, "model").value_or(""));
   if (!context) return std::nullopt;
-  // Claude needs to send its provider's HTTP status and Retry-After before committing an SSE response.
   if (rt::getBool(raw, "stream") != true || !deepseek::context_admission_failure::isCodexNativeRequest(req) ||
-      request_policy::isBareClaudeModel(model) || provider::cerebras::cerebrasUpstreamModelFor(model)) return *context;
-  // The orchestrator commits headers at its first dispatch: Codex cannot deliver a mid-turn user message until headers arrive.
+      provider::cerebras::cerebrasUpstreamModelFor(model)) return *context;
+  // Claude and the orchestrator also commit headers at first dispatch: Codex cannot deliver a mid-turn user message until headers arrive.
   // Candidate output stays gated, so fallback is unaffected; a final failure is encoded as response.failed.
   rt::Headers headers{{"content-type", "text/event-stream"}, {"cache-control", "no-store"}};
   if (context->requestId && !context->requestId->empty()) headers.set("x-uos-request-id", *context->requestId);

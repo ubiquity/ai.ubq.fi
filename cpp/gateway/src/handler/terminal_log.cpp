@@ -1,5 +1,6 @@
 // Terminal request logging and delivery decoration, split out of src/handler.ts.
 #include "uos/rt/memory.hpp"
+#include "uos/rt/date.hpp"
 #include "uos/handler/terminal_log.hpp"
 
 #include "uos/cache/prompt_analytics_queue.hpp"
@@ -121,6 +122,7 @@ namespace uos::handler::terminal_log {
           if (telemetry) putOptional(key, (*telemetry).*member);
           else terminal.emplace(key, nullptr);
         };
+        terminal.emplace("at", rt::Date(rt::dateNow()).toISOString());
         terminal.emplace("request_id", input.requestId);
         if (nativeHttpFailure) terminal.emplace("native_http_failure", json::value_from(*nativeHttpFailure, &storage));
         terminal.emplace("route", input.route);

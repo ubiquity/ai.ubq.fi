@@ -1,4 +1,5 @@
 #include "uos/handler/terminal_route.hpp"
+#include "uos/rt/date.hpp"
 #include "uos/handler/admission.hpp"
 #include "uos/handler/terminal_log.hpp"
 #include "uos/api_key_policy.hpp"
@@ -613,7 +614,7 @@ namespace uos::handler::terminal_route {
       if (state->usageReservation) state->usageContext.beforeProviderDispatch = state->usageReservation->beforeProviderDispatch;
       state->usageContext.sentinelUpstreamRecorder = state->sentinelUpstreamRecorder;
       if (terminalRoute) {
-        json::object event{{"request_id", requestId}, {"route", *terminalRoute}, {"queue_wait_ms", state->admissionWaitMs.value_or(0)},
+        json::object event{{"at", rt::Date(rt::dateNow()).toISOString()}, {"request_id", requestId}, {"route", *terminalRoute}, {"queue_wait_ms", state->admissionWaitMs.value_or(0)},
           {"git_sha", config::runtimeGitSha()}, {"deno_revision", config::runtimeDeploymentId()}};
         rt::console::info("[ai.ubq.fi] request_accepted", rt::jsonStringify(event));
       }

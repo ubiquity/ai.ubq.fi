@@ -361,14 +361,14 @@ ASYNC_TEST("direct Claude distinguishes denied keys, disabled providers, and an 
   EXPECT(fixture.paidCalls.empty());
 }
 
-ASYNC_TEST("a native streaming Claude request keeps the HTTP 429 and Retry-After") {
+ASYNC_TEST("a native streaming Claude request commits headers early and reports a limit as response.failed") {
   Fixture fixture;
   fixture.claudeReply = [] { return claudeLimited(true); };
   const auto response = co_await request(ENDPOINTS[0], "native-stream", MODEL, KEY, true, true);
-  EXPECT_EQ(response.status(), 429);
-  EXPECT_EQ(response.headers().get("Retry-After"), "120");
-  expectTelemetry(response, "claude_code", {"claude_code"});
-  co_await response.text();
+  EXPECT_EQ(response.status(), 200);
+  const auto text = co_await response.text();
+  EXPECT(text.find("response.failed") != std::string::npos);
+  EXPECT(text.find("Claude fixture quota limited") != std::string::npos);
   EXPECT_EQ(fixture.claudeCalls.size(), 1u);
   EXPECT_EQ(fixture.codexCalls, 0u);
   EXPECT(fixture.paidCalls.empty());
