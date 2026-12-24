@@ -6,7 +6,6 @@
 #include "uos/openai.hpp"
 #include "uos/provider/cerebras.hpp"
 #include "uos/request_policy.hpp"
-#include "uos/synthetic/orchestrator.hpp"
 #include "uos/utils.hpp"
 #include "uos/bounded_response_body.hpp"
 #include "uos/sentinel/upstream_capture.hpp"
@@ -50,8 +49,9 @@ std::optional<openai_telemetry::UsageContext> nativeHeaderUsageContext(rt::Reque
   if (!context) return std::nullopt;
   // Claude needs to send its provider's HTTP status and Retry-After before committing an SSE response.
   if (rt::getBool(raw, "stream") != true || !deepseek::context_admission_failure::isCodexNativeRequest(req) ||
-      request_policy::isBareClaudeModel(model) || provider::cerebras::cerebrasUpstreamModelFor(model) ||
-      synthetic::orchestrator::isOrchestratorModel(model)) return *context;
+      request_policy::isBareClaudeModel(model) || provider::cerebras::cerebrasUpstreamModelFor(model)) return *context;
+  // The orchestrator commits headers at its first dispatch: Codex cannot deliver a mid-turn user message until headers arrive.
+  // Candidate output stays gated, so fallback is unaffected; a final failure is encoded as response.failed.
   rt::Headers headers{{"content-type", "text/event-stream"}, {"cache-control", "no-store"}};
   if (context->requestId && !context->requestId->empty()) headers.set("x-uos-request-id", *context->requestId);
   const auto knownHeaders = http::withCors(rt::Response(nullptr, {.headers = headers}), req).headers();
