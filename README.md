@@ -7,6 +7,7 @@ The native C++20 gateway lives on `development` and `main`. It serves OpenAI-com
 - [Runtime and operator guide](cpp/gateway/docs/RUNTIME.md)
 - [Arch Linux ARM cutover checklist](cpp/gateway/docs/CUTOVER.md)
 - [Paired conformance](cpp/gateway/docs/CONFORMANCE.md)
+- [Antigravity CLI and MCP clients](clients/antigravity/README.md)
 
 The final TypeScript gateway snapshots are available at [`typescript-final-development`](https://github.com/ubiquity/ai.ubq.fi/tree/typescript-final-development) and [`typescript-final-main`](https://github.com/ubiquity/ai.ubq.fi/tree/typescript-final-main).
 
