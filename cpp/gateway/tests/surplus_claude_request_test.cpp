@@ -228,6 +228,20 @@ TEST("Surplus Claude preserves late developer messages in the native system chan
   EXPECT_JSON(member(result->body, "messages"), R"([{ "role": "user", "content": [{ "type": "text", "text": "question", "cache_control": { "type": "ephemeral" } }] }])");
 }
 
+TEST("Metered Claude keeps its implicit five-minute tail breakpoint") {
+  const auto body = withBase(R"({
+    "instructions": "rules",
+    "tools": [{ "type": "function", "name": "lookup" }],
+    "input": "question"
+  })");
+  const auto result = buildSurplusClaudeRequest(body, std::nullopt, SurplusClaudeRequestOptions{.provider = "metered"});
+  ASSERT(result);
+  EXPECT_EQ(result->promptCacheMode, "implicit");
+  EXPECT(!rt::get(result->body.at("tools").at(0), "cache_control"));
+  EXPECT(!rt::get(result->body.at("system").at(0), "cache_control"));
+  EXPECT_JSON(result->body.at("messages").at(0).at("content").at(0).at("cache_control"), R"({"type":"ephemeral"})");
+}
+
 TEST("Direct Claude appending a reminder preserves the leading system bytes") {
   auto body = withBase(R"({
     "model": "claude-opus-5-6",
@@ -268,7 +282,10 @@ TEST("Direct Claude tool-heavy replay preserves prefixes and breakpoints across 
         std::vector<std::string> paths;
         const auto visit = [&](const json::array& blocks, const std::string& path) {
           for (std::size_t index = 0; index < blocks.size(); ++index)
-            if (rt::get(blocks[index], "cache_control")) paths.push_back(path + ":" + std::to_string(index));
+            if (const auto* control = rt::get(blocks[index], "cache_control")) {
+              EXPECT_JSON(*control, R"({"type":"ephemeral","ttl":"1h"})");
+              paths.push_back(path + ":" + std::to_string(index));
+            }
         };
         visit(wire.at("tools").as_array(), "tools");
         visit(wire.at("system").as_array(), "system");
@@ -291,7 +308,7 @@ TEST("Direct Claude tool-heavy replay preserves prefixes and breakpoints across 
         extended.resize(earlier.size());
         EXPECT_EQ(rt::jsonStringify(earlier), rt::jsonStringify(extended));
       };
-      const SurplusClaudeRequestOptions options{.provider = "claude_code", .useNativeSystemMessages = useNative};
+      const SurplusClaudeRequestOptions options{.provider = "claude_code", .useNativeSystemMessages = useNative, .implicitCacheTtl = "1h"};
       appendBatch("short", 2);
       const auto first = buildSurplusClaudeRequest(body, std::nullopt, options);
       ASSERT(first);

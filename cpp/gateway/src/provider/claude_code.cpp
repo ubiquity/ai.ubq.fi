@@ -898,6 +898,7 @@ namespace uos::provider::claude_code {
     if (rt::get(body, "max_output_tokens") == nullptr) maxOutputTokens = options.maxOutputTokens.value_or(CLAUDE_CODE_DEFAULT_MAX_OUTPUT_TOKENS);
     surplus_claude_request::SurplusClaudeRequestOptions builderOptions;
     builderOptions.provider = "claude_code";
+    builderOptions.implicitCacheTtl = "1h";
     builderOptions.reasoningReplayScope = options.reasoningReplayScope;
     // The direct Messages route carries the documented adaptive-thinking wire
     // the shared builder already emits.

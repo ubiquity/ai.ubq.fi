@@ -627,6 +627,22 @@ TEST("Claude anchors keep the requested TTL, tool order and authoritative post-r
   EXPECT_EQ(rt::jsonStringify(other->body.at("messages")), rt::jsonStringify(messages));
 }
 
+TEST("Claude honors caller cache_control with a short or omitted TTL") {
+  auto request = requestBody(R"({
+    "model":"claude-unknown","instructions":"rules",
+    "tools":[{"type":"function","name":"lookup"}],"input":"question"
+  })");
+  for (const auto* controlJson : {R"({"type":"ephemeral","ttl":"5m"})", R"({"type":"ephemeral"})"}) {
+    const auto control = rt::jsonParse(controlJson);
+    request["cache_control"] = control;
+    const auto built = cc::buildClaudeCodeRequest(request);
+    ASSERT(built);
+    EXPECT(rt::deepEqual(built->body.at("tools").at(0).at("cache_control"), control));
+    EXPECT(rt::deepEqual(built->body.at("system").at(0).at("cache_control"), control));
+    EXPECT(rt::deepEqual(built->body.at("messages").at(0).at("content").at(0).at("cache_control"), control));
+  }
+}
+
 TEST("Claude never supplements explicit policy or exceeds four markers across native sections") {
   auto request = requestBody(R"({
     "model":"claude-fable-5-2","prompt_cache_options":{"mode":"explicit"},
@@ -643,7 +659,8 @@ TEST("Claude never supplements explicit policy or exceeds four markers across na
   EXPECT_EQ(built->explicitBreakpointCount, 4);
   const auto& messages = built->body.at("messages").as_array();
   EXPECT_EQ(rt::getString(messages.at(1), "role"), "system");
-  EXPECT_EQ(rt::getString(messages.at(1).at("content").at(0).at("cache_control"), "ttl"), "5m");
+  EXPECT(rt::deepEqual(messages.at(0).at("content").at(0).at("cache_control"), rt::jsonParse(R"({"type":"ephemeral"})")));
+  EXPECT(rt::deepEqual(messages.at(1).at("content").at(0).at("cache_control"), rt::jsonParse(R"({"type":"ephemeral","ttl":"5m"})")));
   EXPECT(!rt::get(messages.back().at("content").at(0), "cache_control"));
   request.at("input").as_array().back().as_object()["content"] = rt::jsonParse(
     R"([{"type":"input_text","text":"extra","cache_control":{"type":"ephemeral"}}])");

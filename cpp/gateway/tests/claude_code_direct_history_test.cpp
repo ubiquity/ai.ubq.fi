@@ -175,7 +175,7 @@ namespace {
     EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
     const json::value expectedTools = json::array{json::object{
       {"name", "clock_curr_time"},
-      {"cache_control", json::object{{"type", "ephemeral"}}},
+      {"cache_control", json::object{{"type", "ephemeral"}, {"ttl", "1h"}}},
       {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
     EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
 
@@ -227,7 +227,7 @@ namespace {
     EXPECT(rt::deepEqual(*rt::get(native, "output_config"), json::object{{"effort", "max"}}));
     const json::value expectedTools = json::array{json::object{
       {"name", "clock_curr_time"},
-      {"cache_control", json::object{{"type", "ephemeral"}}},
+      {"cache_control", json::object{{"type", "ephemeral"}, {"ttl", "1h"}}},
       {"input_schema", json::object{{"type", "object"}, {"properties", json::object{}}, {"additionalProperties", false}}}}};
     EXPECT(rt::deepEqual(*rt::get(native, "tools"), expectedTools));
     const std::string toolsJson = rt::jsonStringify(*rt::get(native, "tools"));
