@@ -117,3 +117,14 @@ A successful install leaves one enabled `kv` account. The legacy `cli-shared` ac
 ```sh
 ./ops/gemini-antigravity-auth.sh remove cli-shared
 ```
+
+## Gateway subscription alerts
+
+The Mac gateway sends a private ntfy push to the `UOS_GATEWAY_CACHE_NTFY_TOPIC` topic when the GPT or Claude subscription breaks. The gateway admin page cannot sign in to either provider.
+
+- "ChatGPT sign-in required": run `codex login` on the Mac. If the gateway account was uploaded to admin rather than bound to the Codex CLI, upload the new `auth.json` there too.
+- "Claude sign-in required": save a new token (from `claude setup-token`) or API key as the Claude credential in gateway admin. The gateway does not refresh Claude credentials.
+- "requests are failing": five or more failures over at least two minutes with no success.
+- "is working again": sent once after the first successful request.
+
+A continuing outage reminds at most once per 24 hours. With a Codex CLI owned login, the ChatGPT sign-in push needs two failed refreshes: the second must come at least 1 minute and at most 30 minutes after the first. A later one starts the window again. A login that expires while no request arrives is noticed at the next request or credential refresh, because no timer or probe is installed. The exact rules are in [DECISIONS.md](../DECISIONS.md).

@@ -3,6 +3,7 @@
 
 #include "uos/kv.hpp"
 #include "uos/provider/claude_code.hpp"
+#include "uos/provider/alerts.hpp"
 #include "uos/provider/surplus_claude_request.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/date.hpp"
@@ -202,6 +203,8 @@ namespace uos::provider::claude_code_models {
       std::string identity;
       double generation;
       std::string cacheKey;
+      // The same account identity as request health, for outage alerts.
+      std::string alertAccount;
     };
 
     rt::Task<std::optional<Binding>> binding(std::shared_ptr<rt::Kv> kv, claude_code::ClaudeCodeEnvLookup env, std::optional<ClaudeCodeAccountBinding> expectedAccount) {
@@ -251,6 +254,7 @@ namespace uos::provider::claude_code_models {
         .identity = identity,
         .generation = generation,
         .cacheKey = account ? account->account_id : std::string("environment"),
+        .alertAccount = account ? account->account_cohort_id : std::string("default"),
       };
     }
 
@@ -280,8 +284,14 @@ namespace uos::provider::claude_code_models {
           discoverClaudeCodeModels(claude_code::ClaudeCodeAuthHeaders{.kind = current.credential.kind, .secret = current.credential.secret}, current.workspaceId,
                                    std::move(discovery)));
         snapshot = co_await discovering.wait();
+      } catch (const ClaudeCodeModelsError& error) {
+        failed = true;
+        // A status-less error is a response that could not be read as a catalog.
+        provider::alerts::observeHealth("claude_code", current.alertAccount, "upstream_error", error.status);
       } catch (...) {
         failed = true;
+        provider::alerts::noteTransportFailure(std::current_exception());
+        (void)provider::alerts::record("claude_code", provider::alerts::Kind::transient);
       }
       if (failed) {
         if (state->snapshot) {

@@ -3,7 +3,9 @@
 #include "uos/chat/envelope.hpp"
 #include "uos/config.hpp"
 #include "uos/defaults.hpp"
+#include "uos/handler/terminal_log.hpp"
 #include "uos/models/codex_models_availability.hpp"
+#include "uos/provider/alerts.hpp"
 #include "uos/provider/claude_code_accounts.hpp"
 #include "uos/provider/claude_code_models.hpp"
 #include "uos/provider/claude_code_quota.hpp"
@@ -12,9 +14,12 @@
 #include "uos/provider/surplus.hpp"
 #include "uos/responses_handler.hpp"
 #include "uos/runtime/http_early_sse.hpp"
+#include "uos/rt/crypto.hpp"
+#include "uos/rt/kv_sqlite.hpp"
 #include "uos/rt/test_async.hpp"
 
 #include <array>
+#include <filesystem>
 
 namespace {
   namespace rt = uos::rt;
@@ -372,6 +377,77 @@ ASYNC_TEST("a native streaming Claude request commits headers early and reports 
   EXPECT_EQ(fixture.claudeCalls.size(), 1u);
   EXPECT_EQ(fixture.codexCalls, 0u);
   EXPECT(fixture.paidCalls.empty());
+}
+
+// A usage or rate limit inside a committed 200 stream is not a provider outage.
+ASYNC_TEST("a Claude rate limit inside a stream never pushes an outage alert") {
+  for (const auto& [errorType, expected] : std::vector<std::pair<std::string, std::size_t>>{{"rate_limit_error", 0}, {"overloaded_error", 1}}) {
+    Fixture fixture;
+    fixture.claudeReply = [errorType] {
+      return rt::Response(
+        "event: message_start\ndata: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_test\",\"type\":\"message\",\"role\":\"assistant\",\"model\":\"claude-opus-5-5\",\"content\":[],\"usage\":{\"input_tokens\":5,\"output_tokens\":1}}}\n\n"
+        "event: content_block_start\ndata: {\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"text\",\"text\":\"\"}}\n\n"
+        "event: content_block_delta\ndata: {\"type\":\"content_block_delta\",\"index\":0,\"delta\":{\"type\":\"text_delta\",\"text\":\"partial\"}}\n\n"
+        "event: error\ndata: {\"type\":\"error\",\"error\":{\"type\":\"" + errorType + "\",\"message\":\"fixture\"}}\n\n",
+        {.headers = rt::Headers{{"content-type", "text/event-stream"}}});
+    };
+    const auto directory = std::filesystem::temp_directory_path() / ("claude-alerts-" + rt::crypto::randomUUID());
+    std::filesystem::create_directory(directory);
+    auto store = std::make_shared<rt::SqliteKv>((directory / "kv.sqlite").string());
+    std::vector<std::string> bodies;
+    const rt::Fetch mock([&](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+      if (init.body) if (const auto* text = std::get_if<std::string>(&*init.body)) bodies.push_back(*text);
+      return rt::Response(nullptr, {.status = 200});
+    });
+    const auto realNow = rt::globalDateNow();
+    double offset = 0;
+    rt::globalDateNow() = [&] { return realNow() + offset; };
+    co_await uos::provider::alerts::enableForTest("fixture-topic-only", mock, store);
+    for (int i = 0; i < 6; ++i) {
+      const std::string id = "stream-limit-" + errorType + std::to_string(i);
+      const auto response = co_await request(ENDPOINTS[0], id, MODEL, KEY, false, true);
+      EXPECT_EQ(response.status(), 200);
+      const auto wrapped = co_await uos::handler::terminal_log::withTerminalRequestLog(
+        response, {.route = ENDPOINTS[0], .startedAtMonotonicMs = rt::performanceNow(), .requestId = id}).wait();
+      const auto text = co_await wrapped.text();
+      EXPECT(text.find("fixture") != std::string::npos);
+      co_await rt::sleep(20);
+      offset += 31'000;
+    }
+    co_await uos::provider::alerts::closeNotifications().wait();
+    uos::provider::alerts::resetForTest();
+    rt::globalDateNow() = realNow;
+    store->close();
+    std::filesystem::remove_all(directory);
+    EXPECT_EQ(bodies.size(), expected);
+  }
+}
+
+ASYNC_TEST("a repeated Claude catalog sign-in failure pushes once while another account serves") {
+  Fixture fixture;
+  const auto directory = std::filesystem::temp_directory_path() / ("claude-catalog-alerts-" + rt::crypto::randomUUID());
+  std::filesystem::create_directory(directory);
+  auto store = std::make_shared<rt::SqliteKv>((directory / "kv.sqlite").string());
+  std::vector<std::string> bodies;
+  const rt::Fetch mock([&](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+    if (init.body) if (const auto* text = std::get_if<std::string>(&*init.body)) bodies.push_back(*text);
+    return rt::Response(nullptr, {.status = 200});
+  });
+  co_await uos::provider::alerts::enableForTest("fixture-topic-only", mock, store);
+  catalog::CatalogOptions options;
+  options.fetcher = [](rt::RequestInfo, rt::RequestInit) { return rt::fulfilledTask(rt::Response(nullptr, {.status = 401})); };
+  for (int i = 0; i < 2; ++i) {
+    catalog::resetClaudeCodeModelsCacheForTest();
+    co_await catalog::fetchClaudeCodeModels(options);
+    co_await rt::sleep(20);
+    co_await uos::provider::alerts::record("claude_code", uos::provider::alerts::Kind::success, "another-cohort").wait();
+    co_await rt::sleep(20);
+  }
+  co_await uos::provider::alerts::closeNotifications().wait();
+  uos::provider::alerts::resetForTest();
+  store->close();
+  std::filesystem::remove_all(directory);
+  EXPECT_EQ(bodies, (std::vector<std::string>{"Claude sign-in required. Save a new Claude token or API key in gateway admin.", "Claude is working again."}));
 }
 
 ASYNC_TEST("direct Claude rotates after an authoritative limit with paid fallback disabled") {

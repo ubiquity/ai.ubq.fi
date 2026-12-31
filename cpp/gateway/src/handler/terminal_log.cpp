@@ -3,6 +3,7 @@
 #include "uos/rt/date.hpp"
 #include "uos/handler/terminal_log.hpp"
 #include "uos/cache/prompt_cache_warning.hpp"
+#include "uos/provider/alerts.hpp"
 
 #include "uos/cache/prompt_analytics_queue.hpp"
 #include "uos/config.hpp"
@@ -278,6 +279,27 @@ namespace uos::handler::terminal_log {
             accountCohortId ? std::string_view(*accountCohortId) : std::string_view{},
           });
         }
+      }
+      // Streams that fail after a 2xx are invisible to the provider-health record. Delivery never waits.
+      {
+        bool callerError = false;
+        if (telemetry) for (const auto& event : telemetry->upstreamFailureEvents) {
+          const auto type = rt::getString(event, "error_type"), code = rt::getString(event, "code");
+          callerError = callerError || type == "invalid_request_error" || type == "rate_limit_error" ||
+            code == "context_length_exceeded" || code == "invalid_request_error" || code == "rate_limit_exceeded" ||
+            code == "rate_limit_error" ||
+            type == "usage_limit_reached" || code == "usage_limit_reached";
+        }
+        const auto kind = provider::alerts::classifyStreamOutcome({
+          .provider = provider, .status = static_cast<double>(data.response.status()),
+          .terminalType = terminalType ? std::string_view(*terminalType) : std::string_view{},
+          .failureKind = failureKind ? std::string_view(*failureKind) : std::string_view{},
+          .errorCode = telemetry && telemetry->errorCode ? std::string_view(*telemetry->errorCode) : std::string_view{},
+          .callerError = callerError, .interrupted = deliveryInterrupted,
+          .deliveredSuccess = completed && data.deliveryOutcome == "delivered",
+        });
+        if (kind != provider::alerts::Kind::ignored)
+          (void)provider::alerts::record(provider, kind, accountCohortId ? std::string_view(*accountCohortId) : std::string_view{});
       }
       if (input.authenticatedRequest == false) {
         co_await cacheWarningWrite.wait();

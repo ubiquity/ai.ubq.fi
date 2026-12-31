@@ -3,6 +3,7 @@
 
 #include "uos/bounded_response_body.hpp"
 #include "uos/codex/native_auth.hpp"
+#include "uos/provider/alerts.hpp"
 #include "uos/provider/health.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/crypto.hpp"
@@ -204,6 +205,31 @@ namespace uos::codex::auth_refresh {
       return rt::truthy(parsed) ? utils::getString(rt::get(parsed, key)) : std::nullopt;
     }
 
+    std::string errorChainText(const rt::Reason& error) {
+      std::string text;
+      rt::Reason current = error;
+      for (int depth = 0; depth < 8 && current; ++depth) {
+        if (const std::optional<std::string> message = rt::errorMessage(current)) {
+          text.append(*message);
+          text.push_back(' ');
+        }
+        const std::optional<rt::Reason> cause = rt::errorCause(current);
+        if (!cause || !*cause) break;
+        current = *cause;
+      }
+      return text;
+    }
+
+    // A refresh failure is authoritative credential evidence. Sending never blocks the refresh.
+    void observeRefreshFailure(const rt::Reason& failure, const std::string& accountId) {
+      const CodexError* codexError = auth::codexErrorOf(failure);
+      const std::string text = errorChainText(failure);
+      const auto kind = provider::alerts::classifyCodexRefreshFailure(
+        codexError != nullptr ? std::string_view(codexError->code) : std::string_view{},
+        codexError != nullptr ? codexError->status : 0.0, rt::errorMessage(failure).value_or(""), text);
+      if (kind != provider::alerts::Kind::ignored) (void)provider::alerts::record("chatgpt_codex", kind, accountId);
+    }
+
     rt::Task<CodexAuthState> refreshAuth(auth::CodexAuthAccountEntry current) {
       auth::requireCodexAuthRefreshAllowed();
       const double generationAtStart = auth::authCacheGeneration;
@@ -276,6 +302,7 @@ namespace uos::codex::auth_refresh {
       const CodexError* codexError = auth::codexErrorOf(failure);
       const std::optional<double> status = codexError != nullptr ? std::optional<double>(codexError->status) : std::nullopt;
       (void)provider::health::recordCodexProviderHealth(current.auth.account_id, "refresh_failed", status);
+      observeRefreshFailure(failure, current.auth.account_id);
       std::rethrow_exception(failure);
     }
 
@@ -466,7 +493,14 @@ namespace uos::codex::auth_refresh {
     }
     auth::requireCodexAuthRefreshAllowed();
     rt::Promise<std::optional<CodexAuthState>> nativeRefresh(native_auth::refreshNativeCodexAuthIfOwned(input.auth));
-    const std::optional<CodexAuthState> native = co_await nativeRefresh.wait();
+    std::optional<CodexAuthState> native;
+    try {
+      native = co_await nativeRefresh.wait();
+    } catch (...) {
+      // Native ownership refreshes through the Codex CLI and never reaches refreshAuthWithHealth.
+      observeRefreshFailure(std::current_exception(), input.auth.account_id);
+      throw;
+    }
     if (native) co_return *native;
     auth::CodexAuthAccountEntry current = input;
     try {

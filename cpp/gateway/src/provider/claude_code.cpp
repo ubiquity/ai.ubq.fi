@@ -1,4 +1,5 @@
 #include "uos/provider/claude_code.hpp"
+#include "uos/provider/alerts.hpp"
 
 #include "uos/inference_deadline.hpp"
 #include "uos/provider/anthropic_responses.hpp"
@@ -826,6 +827,11 @@ namespace uos::provider::claude_code {
       }
       if (failure) {
         if (upstreamAttempt && upstreamAttempt->recordFetchError) upstreamAttempt->recordFetchError();
+        if (!(options.signal && options.signal->aborted())) {
+          provider::alerts::noteTransportFailure(failure);
+          // The route's health record covers "unreachable"; a header timeout bypasses it.
+          if (headersDeadline.signal().aborted()) (void)provider::alerts::record("claude_code", provider::alerts::Kind::transient);
+        }
         const rt::Reason thrown = claudeCodeTransportFailure(failure, options.signal, headersDeadline);
         rt::clearTimeout(headersTimer);
         std::rethrow_exception(thrown);

@@ -613,6 +613,8 @@ namespace uos::openai_telemetry {
       telemetry.upstreamEventKinds.push_back(eventKind);
     }
     if (event.type == "response.created") telemetry.responseCreatedObserved = true;
+    // The Codex route records failure payloads in its own reader; the Claude route has none.
+    if (telemetry.provider == "claude_code") recordUpstreamResponsesFailure(telemetry, event);
     if (event.type == "response.incomplete") {
       std::optional<std::string> failureKind = responseIncompleteFailureKind(event);
       if (failureKind) telemetry.failureKind = std::move(failureKind);

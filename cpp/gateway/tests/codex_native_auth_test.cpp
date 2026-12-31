@@ -23,9 +23,14 @@
 #include "uos/codex/auth_refresh.hpp"
 #include "uos/codex/native_auth.hpp"
 #include "uos/codex/routing_evaluation.hpp"
+#include "uos/provider/alerts.hpp"
+#include "uos/provider/health.hpp"
+#include "uos/rt/crypto.hpp"
+#include "uos/rt/kv_sqlite.hpp"
 #include "uos/rt/date.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/test_async.hpp"
+#include <filesystem>
 
 namespace {
   namespace rt = uos::rt;
@@ -252,6 +257,128 @@ ASYNC_TEST("an unusable native owner result is not adopted or retried") {
   na::setNativeCodexAuthHooksForTest(hooks);
   REJECTS_CONTAINING(ar::refreshAuthCoordinated(accountEntry(entry, entry.pool.accounts[0])), "did not advance");
   EXPECT_EQ(ownerRequests, 1); EXPECT_EQ(state.directOauthCalls, 0); EXPECT_EQ(state.kv->auth, snapshot);
+}
+namespace {
+  // A native refresh that leaves the credential file unchanged, which is all the gateway sees both
+  // when the login has expired and when the Mac cannot reach the auth server.
+  struct StuckNativeRefresh {
+    Fixture state;
+    std::filesystem::path directory = std::filesystem::temp_directory_path() / ("native-alerts-" + rt::crypto::randomUUID());
+    std::shared_ptr<rt::SqliteKv> store;
+    std::vector<std::string> bodies;
+    bool offline = false;
+    double now = rt::dateNow();
+    std::function<double()> previousNow = rt::globalDateNow();
+    std::optional<ca::CodexAuthPoolEntry> bound;
+    ~StuckNativeRefresh() {
+      uos::provider::alerts::resetForTest();
+      rt::globalDateNow() = previousNow;
+      if (store) store->close();
+      std::error_code ignored;
+      std::filesystem::remove_all(directory, ignored);
+    }
+    rt::Task<void> refresh() {
+      REJECTS_CONTAINING(ar::refreshAuthCoordinated(accountEntry(*bound, bound->pool.accounts[0])), "did not advance");
+    }
+    rt::Task<void> start() {
+      const auto seconds = rt::Math::floor(now / 1000);
+      auto previous = state.first;
+      previous.access_token = jwt(json::object{{"exp", seconds - 60}, {"generation", 1}});
+      state.kv->auth.accounts = {previous, state.sibling};
+      state.setDocument(document(previous, rt::Date(now - 7'200'000).toISOString()));
+      // Bind the account before the owner's file turns into the generation that cannot advance.
+      AWAIT(entry, ca::getAuthPoolEntry(true));
+      bound = entry;
+      auto expired = previous;
+      expired.access_token = jwt(json::object{{"exp", seconds - 60}, {"generation", 2}});
+      expired.refresh_token = "synthetic-expired-newer-generation";
+      const auto expiredDocument = document(expired, rt::Date(now - 3'600'000).toISOString());
+      auto hooks = nativeHooks();
+      hooks.readAuth = [expiredDocument] { return rt::Promise<json::value>::resolve(expiredDocument).wait(); };
+      hooks.refresh = [](std::string, std::string, std::optional<std::string>) { return rt::Promise<void>::resolve().wait(); };
+      na::setNativeCodexAuthHooksForTest(hooks);
+      rt::globalDateNow() = [this] { return now; };
+      std::filesystem::create_directory(directory);
+      store = std::make_shared<rt::SqliteKv>((directory / "kv.sqlite").string());
+      const rt::Fetch mock([this](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+        if (offline) throw rt::JsError("getaddrinfo ENOTFOUND ntfy.sh");
+        if (init.body) if (const auto* text = std::get_if<std::string>(&*init.body)) bodies.push_back(*text);
+        return rt::Response(nullptr, {.status = 200});
+      });
+      co_await uos::provider::alerts::enableForTest("fixture-topic-only", mock, store);
+    }
+
+    // Lets the queued bookkeeping and delivery of a refresh failure finish.
+    rt::Task<void> flush() {
+      co_await rt::sleep(20);
+      co_await uos::provider::alerts::flushNotificationsForTest().wait();
+    }
+  };
+}
+
+ASYNC_TEST("an offline Mac whose native refresh changes nothing never pushes a sign-in alert") {
+  StuckNativeRefresh mac;
+  co_await mac.start();
+  mac.offline = true;
+  for (int i = 0; i < 8; ++i) {
+    mac.now += 61'000;
+    co_await mac.refresh();
+    co_await mac.flush();
+  }
+  EXPECT(mac.bodies.empty());
+  // Back online with a working login: the success clears the state and nothing is ever sent.
+  mac.offline = false;
+  co_await uos::provider::alerts::record("chatgpt_codex", uos::provider::alerts::Kind::success, mac.state.first.account_id).wait();
+  co_await mac.flush();
+  EXPECT(mac.bodies.empty());
+}
+
+ASYNC_TEST("an expired native login pushes one sign-in alert on the next failure a minute later") {
+  StuckNativeRefresh expired;
+  co_await expired.start();
+  co_await expired.refresh();
+  expired.now += 59'000;
+  co_await expired.refresh();
+  co_await expired.flush();
+  EXPECT(expired.bodies.empty());
+  // Another account serving does not clear the pending suspicion.
+  co_await uos::provider::alerts::record("chatgpt_codex", uos::provider::alerts::Kind::success, "unrelated-account").wait();
+  for (int i = 0; i < 3; ++i) {
+    expired.now += 1'000;
+    co_await expired.refresh();
+    co_await expired.flush();
+  }
+  EXPECT_EQ(expired.bodies, (std::vector<std::string>{"ChatGPT sign-in required. Run codex login on your Mac."}));
+}
+
+ASYNC_TEST("two native refresh failures far apart are not a confirmation") {
+  StuckNativeRefresh sparse;
+  co_await sparse.start();
+  for (int i = 0; i < 3; ++i) {
+    co_await sparse.refresh();
+    co_await sparse.flush();
+    sparse.now += 31 * 60'000.0;
+  }
+  EXPECT(sparse.bodies.empty());
+}
+
+ASYNC_TEST("the provider health record is the observation point for alerts") {
+  Fixture state;
+  const auto directory = std::filesystem::temp_directory_path() / ("health-alerts-" + rt::crypto::randomUUID());
+  std::filesystem::create_directory(directory);
+  auto store = std::make_shared<rt::SqliteKv>((directory / "kv.sqlite").string());
+  std::vector<std::string> bodies;
+  const rt::Fetch mock([&](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+    if (init.body) if (const auto* text = std::get_if<std::string>(&*init.body)) bodies.push_back(*text);
+    return rt::Response(nullptr, {.status = 200});
+  });
+  co_await uos::provider::alerts::enableForTest("fixture-topic-only", mock, store);
+  co_await uos::provider::health::recordClaudeCodeProviderHealth("auth_invalid", 401).wait();
+  co_await uos::provider::alerts::closeNotifications().wait();
+  uos::provider::alerts::resetForTest();
+  store->close();
+  std::filesystem::remove_all(directory);
+  EXPECT_EQ(bodies, (std::vector<std::string>{"Claude sign-in required. Save a new Claude token or API key in gateway admin."}));
 }
 ASYNC_TEST("native repair requires order proof when stored access expiry is unknown: older") { WAIT(unknownExpiryOrderCase(true)); }
 ASYNC_TEST("native repair requires order proof when stored access expiry is unknown: missing") { WAIT(unknownExpiryOrderCase(false)); }
