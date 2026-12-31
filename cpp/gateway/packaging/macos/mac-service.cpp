@@ -12,6 +12,7 @@
 #include "uos/auth/local_admin.hpp"
 #include "uos/auth/local_development_key.hpp"
 #include "uos/cache/prompt_cache_warning.hpp"
+#include "uos/provider/alerts.hpp"
 #include "uos/kv.hpp"
 #include "uos/rt/async.hpp"
 #include "uos/rt/clock.hpp"
@@ -168,6 +169,9 @@ namespace {
       auto enablingCacheWarnings = uos::cache::prompt_cache_warning::enableForMacService(
         uos::rt::env::get("UOS_GATEWAY_CACHE_NTFY_TOPIC"), store);
       co_await std::move(enablingCacheWarnings);
+      auto enablingProviderAlerts = uos::provider::alerts::enableForMacService(
+        uos::rt::env::get("UOS_GATEWAY_CACHE_NTFY_TOPIC"), store);
+      co_await std::move(enablingProviderAlerts);
 
       http::ServeHttpOptions options;
       options.hostname = std::string(port == handoff::servicePort ? "0.0.0.0" : "127.0.0.1");
@@ -253,6 +257,9 @@ namespace {
     }
     try {
       co_await uos::cache::prompt_cache_warning::closeNotifications().wait();
+    } catch (...) {}
+    try {
+      co_await uos::provider::alerts::closeNotifications().wait();
     } catch (...) {}
     try {
       store->close();

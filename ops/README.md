@@ -117,3 +117,7 @@ A successful install leaves one enabled `kv` account. The legacy `cli-shared` ac
 ```sh
 ./ops/gemini-antigravity-auth.sh remove cli-shared
 ```
+
+## Gateway subscription alerts
+
+The Mac gateway sends a private ntfy push to the `UOS_GATEWAY_CACHE_NTFY_TOPIC` topic when the GPT or Claude subscription breaks. "ChatGPT sign-in required" or "Claude sign-in required" means sign in again in the gateway admin. "requests are failing" means five or more failures over at least two minutes with no success. One "is working again" push follows the first successful request, and a continuing outage reminds at most once per 24 hours. A login that expires while no request arrives is noticed at the next request or credential refresh, because no timer or probe is installed. The exact rules are in [DECISIONS.md](../DECISIONS.md).

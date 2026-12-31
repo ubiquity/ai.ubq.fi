@@ -23,9 +23,14 @@
 #include "uos/codex/auth_refresh.hpp"
 #include "uos/codex/native_auth.hpp"
 #include "uos/codex/routing_evaluation.hpp"
+#include "uos/provider/alerts.hpp"
+#include "uos/provider/health.hpp"
+#include "uos/rt/crypto.hpp"
+#include "uos/rt/kv_sqlite.hpp"
 #include "uos/rt/date.hpp"
 #include "uos/rt/string.hpp"
 #include "uos/rt/test_async.hpp"
+#include <filesystem>
 
 namespace {
   namespace rt = uos::rt;
@@ -252,6 +257,50 @@ ASYNC_TEST("an unusable native owner result is not adopted or retried") {
   na::setNativeCodexAuthHooksForTest(hooks);
   REJECTS_CONTAINING(ar::refreshAuthCoordinated(accountEntry(entry, entry.pool.accounts[0])), "did not advance");
   EXPECT_EQ(ownerRequests, 1); EXPECT_EQ(state.directOauthCalls, 0); EXPECT_EQ(state.kv->auth, snapshot);
+}
+ASYNC_TEST("a native refresh that cannot advance pushes one sign-in alert") {
+  Fixture state; const auto now = rt::Math::floor(rt::dateNow() / 1000); auto previous = state.first;
+  previous.access_token = jwt(json::object{{"exp", now - 60}, {"generation", 1}}); state.kv->auth.accounts = {previous, state.sibling};
+  state.setDocument(document(previous, rt::Date(rt::dateNow() - 7'200'000).toISOString())); AWAIT(entry, ca::getAuthPoolEntry(true));
+  auto expired = previous; expired.access_token = jwt(json::object{{"exp", now - 60}, {"generation", 2}}); expired.refresh_token = "synthetic-expired-newer-generation";
+  const auto expiredDocument = document(expired, rt::Date(rt::dateNow() - 3'600'000).toISOString());
+  auto hooks = nativeHooks(); hooks.readAuth = [expiredDocument] { return rt::Promise<json::value>::resolve(expiredDocument).wait(); };
+  hooks.refresh = [](std::string, std::string, std::optional<std::string>) { return rt::Promise<void>::resolve().wait(); };
+  na::setNativeCodexAuthHooksForTest(hooks);
+  const auto directory = std::filesystem::temp_directory_path() / ("native-alerts-" + rt::crypto::randomUUID());
+  std::filesystem::create_directory(directory);
+  auto store = std::make_shared<rt::SqliteKv>((directory / "kv.sqlite").string());
+  std::vector<std::string> bodies;
+  const rt::Fetch mock([&](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+    if (init.body) if (const auto* text = std::get_if<std::string>(&*init.body)) bodies.push_back(*text);
+    return rt::Response(nullptr, {.status = 200});
+  });
+  co_await uos::provider::alerts::enableForTest("fixture-topic-only", mock, store);
+  for (int i = 0; i < 2; ++i)
+    REJECTS_CONTAINING(ar::refreshAuthCoordinated(accountEntry(entry, entry.pool.accounts[0])), "did not advance");
+  co_await uos::provider::alerts::closeNotifications().wait();
+  uos::provider::alerts::resetForTest();
+  store->close();
+  std::filesystem::remove_all(directory);
+  EXPECT_EQ(bodies, (std::vector<std::string>{"ChatGPT sign-in required. Sign in again in the gateway admin."}));
+}
+ASYNC_TEST("the provider health record is the observation point for alerts") {
+  Fixture state;
+  const auto directory = std::filesystem::temp_directory_path() / ("health-alerts-" + rt::crypto::randomUUID());
+  std::filesystem::create_directory(directory);
+  auto store = std::make_shared<rt::SqliteKv>((directory / "kv.sqlite").string());
+  std::vector<std::string> bodies;
+  const rt::Fetch mock([&](rt::RequestInfo, rt::RequestInit init) -> rt::Response {
+    if (init.body) if (const auto* text = std::get_if<std::string>(&*init.body)) bodies.push_back(*text);
+    return rt::Response(nullptr, {.status = 200});
+  });
+  co_await uos::provider::alerts::enableForTest("fixture-topic-only", mock, store);
+  co_await uos::provider::health::recordClaudeCodeProviderHealth("auth_invalid", 401).wait();
+  co_await uos::provider::alerts::closeNotifications().wait();
+  uos::provider::alerts::resetForTest();
+  store->close();
+  std::filesystem::remove_all(directory);
+  EXPECT_EQ(bodies, (std::vector<std::string>{"Claude sign-in required. Sign in again in the gateway admin."}));
 }
 ASYNC_TEST("native repair requires order proof when stored access expiry is unknown: older") { WAIT(unknownExpiryOrderCase(true)); }
 ASYNC_TEST("native repair requires order proof when stored access expiry is unknown: missing") { WAIT(unknownExpiryOrderCase(false)); }

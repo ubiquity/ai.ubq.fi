@@ -9,6 +9,7 @@
 #include "uos/kv.hpp"
 #include "uos/models/codex_models_availability.hpp"
 #include "uos/provider/capacity_events.hpp"
+#include "uos/provider/alerts.hpp"
 #include "uos/provider/health.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/console.hpp"
@@ -115,6 +116,9 @@ namespace uos::codex::dispatch {
     } catch (...) {
       failure = std::current_exception();
     }
+    provider::alerts::noteTransportFailure(failure);
+    if (!(signal && signal->aborted() && !errorNamed(signal->reason(), "TimeoutError")))
+      (void)provider::alerts::record("chatgpt_codex", provider::alerts::Kind::transient);
     throw CodexError("Codex upstream request failed: upstream unreachable.", "codex_upstream_unreachable", 502, failure);
   }
 
@@ -263,15 +267,18 @@ namespace uos::codex::dispatch {
     }
     if (reasonIs<::uos::api_key_policy::ApiKeyQuotaDispatchError>(failure)) std::rethrow_exception(failure);
     if (reasonIs<CodexBankedResetRetryFenceError>(failure) || reasonIs<CodexActiveAccountFenceError>(failure)) std::rethrow_exception(failure);
+    provider::alerts::noteTransportFailure(failure);
     const bool timedOut = deadline.signal().aborted() || errorNamed(failure, "TimeoutError") ||
                           (signal.has_value() && signal->aborted() && errorNamed(signal->reason(), "TimeoutError"));
     if (timedOut) {
+      (void)provider::alerts::record("chatgpt_codex", provider::alerts::Kind::transient);
       throw CodexError("Codex upstream exceeded the gateway deadline before response headers were received.", "gateway_timeout", 504, failure);
     }
     if (signal.has_value() && signal->aborted()) {
       if (isNullishReason(signal->reason())) std::rethrow_exception(failure);
       rt::rethrow(signal->reason());
     }
+    (void)provider::alerts::record("chatgpt_codex", provider::alerts::Kind::transient);
     throw CodexError("Codex upstream request failed: upstream unreachable.", "codex_upstream_unreachable", 502, failure);
   }
 
@@ -668,6 +675,7 @@ namespace uos::codex::dispatch {
   namespace {
     /** The standard re-authentication response for a pool whose credentials all failed. */
     rt::Response allCodexCredentialsInvalidResponse() {
+      (void)provider::alerts::record("chatgpt_codex", provider::alerts::Kind::auth);
       return auth::withCodexAuthWarning(
         routingErrorResponse(401, std::string(auth::CODEX_AUTH_REAUTH_MESSAGE) + " All configured Codex credentials are invalid.", "codex_auth_invalid"),
         std::string(auth::CODEX_AUTH_REAUTH_WARNING));

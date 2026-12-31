@@ -1,5 +1,13 @@
 {
   "modules": {
+    "cpp/gateway/src/provider/alerts.cpp": {
+      "deps": [],
+      "header": "cpp/gateway/include/uos/provider/alerts.hpp",
+      "impl": "cpp/gateway/src/provider/alerts.cpp",
+      "loc": 0,
+      "ported": true,
+      "tests": ["tests/provider_alerts_test.cpp", "tests/codex_native_auth_test.cpp"]
+    },
     "cpp/gateway/src/cache/prompt_cache_warning.cpp": {
       "deps": [],
       "header": "cpp/gateway/include/uos/cache/prompt_cache_warning.hpp",
@@ -5805,8 +5813,8 @@
   },
   "summary": {
     "loc": 112949,
-    "modules": 336,
+    "modules": 337,
     "ported_loc": 112949,
-    "ported_modules": 336
+    "ported_modules": 337
   }
 }

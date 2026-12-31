@@ -36,7 +36,9 @@ src/models/catalog.cpp: src/provider/venice.cpp
 src/models/family_latest.cpp: src/kv.cpp src/models/codex_models_fetch.cpp src/models/codex_models_whitelist.cpp src/provider/claude_code_models.cpp src/provider/selection.cpp
 src/responses_handler.cpp: src/catalog/index.cpp src/provider/venice_handlers.cpp src/provider/metered_access.cpp src/models/codex_models_whitelist.cpp src/models/family_latest.cpp src/cache/prompt_cache_warning.cpp
 src/cache/prompt_cache_warning.cpp: src/optional_telemetry_queue.cpp src/utils.cpp
-src/handler/terminal_log.cpp: src/cache/prompt_cache_warning.cpp
+src/provider/alerts.cpp: src/optional_telemetry_queue.cpp
+src/handler/terminal_log.cpp: src/cache/prompt_cache_warning.cpp src/provider/alerts.cpp
+src/provider/health.cpp: src/provider/alerts.cpp
 src/handler/terminal_route.cpp: src/cache/prompt_cache_warning.cpp
 src/provider/capacity.cpp: src/cache/prompt_cache_warning.cpp
 src/provider/metered_access.cpp: src/api_keys.cpp src/kv.cpp src/utils.cpp
@@ -52,6 +54,10 @@ src/provider/venice_handlers.cpp: src/provider/venice.cpp src/chat/stream_transl
     src/request_policy.cpp src/responses_failover_stream.cpp src/responses_stream.cpp src/sentinel/upstream_capture.cpp src/upstream_wire.cpp
 
 # New subscription implementation consumers introduced with the unified subscription pool.
+src/provider/claude_code_models.cpp: src/provider/alerts.cpp
+src/provider/claude_code.cpp: src/provider/alerts.cpp
+src/codex/dispatch.cpp: src/provider/alerts.cpp
+src/codex/auth_refresh.cpp: src/provider/alerts.cpp
 src/admin/claude_code.cpp: src/health.cpp src/provider/claude_code.cpp src/provider/claude_code_access.cpp src/provider/claude_code_accounts.cpp src/provider/claude_code_credentials.cpp src/provider/claude_code_models.cpp src/provider/claude_code_quota.cpp src/request.cpp
 src/admin/codex.cpp: src/admin/subscriptions.cpp
 src/admin/subscriptions.cpp: src/admin/claude_code.cpp src/admin/codex.cpp src/codex/auth_refresh.cpp src/codex/routing_state.cpp src/provider/claude_code_accounts.cpp src/provider/gemini.cpp src/provider/selection.cpp src/subscription/codex.cpp src/subscription/claude_code.cpp src/subscription/gemini.cpp src/http.cpp src/kv.cpp src/request.cpp src/utils.cpp

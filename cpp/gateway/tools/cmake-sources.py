@@ -18,6 +18,7 @@ CUSTOM_MODULE_KEYS = {
     "cpp/gateway/src/provider/metered_access.cpp",
     "cpp/gateway/src/provider/venice.cpp",
     "cpp/gateway/src/provider/venice_handlers.cpp",
+    "cpp/gateway/src/provider/alerts.cpp",
     "cpp/gateway/src/subscription/codex.cpp",
     "cpp/gateway/src/subscription/claude_code.cpp",
     "cpp/gateway/src/subscription/lease.cpp",

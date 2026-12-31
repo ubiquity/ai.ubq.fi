@@ -3,6 +3,7 @@
 
 #include "uos/kv.hpp"
 #include "uos/provider/claude_code.hpp"
+#include "uos/provider/alerts.hpp"
 #include "uos/provider/surplus_claude_request.hpp"
 #include "uos/rt/clock.hpp"
 #include "uos/rt/date.hpp"
@@ -280,8 +281,14 @@ namespace uos::provider::claude_code_models {
           discoverClaudeCodeModels(claude_code::ClaudeCodeAuthHeaders{.kind = current.credential.kind, .secret = current.credential.secret}, current.workspaceId,
                                    std::move(discovery)));
         snapshot = co_await discovering.wait();
+      } catch (const ClaudeCodeModelsError& error) {
+        failed = true;
+        // A status-less error is a response that could not be read as a catalog.
+        provider::alerts::observeHealth("claude_code", {}, "upstream_error", error.status);
       } catch (...) {
         failed = true;
+        provider::alerts::noteTransportFailure(std::current_exception());
+        (void)provider::alerts::record("claude_code", provider::alerts::Kind::transient);
       }
       if (failed) {
         if (state->snapshot) {

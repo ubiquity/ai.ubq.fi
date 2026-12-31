@@ -1,4 +1,5 @@
 #include "uos/provider/health.hpp"
+#include "uos/provider/alerts.hpp"
 #include "uos/rt/memory.hpp"
 
 #include "uos/kv.hpp"
@@ -168,6 +169,7 @@ namespace uos::provider::health {
     rt::Promise<void> recordProviderHealth(const RecordProvider& provider, const std::string& identity, const ProviderHealthEvent& event,
                                            const std::optional<double>& status, const std::function<double()>& now,
                                            const std::optional<std::string>& providerRequestId, const std::optional<ClaudeCodeAccountBinding>& binding) {
+      alerts::observeHealth(provider, identity, event, status);
       const std::string queueKey = provider + ":" + identity;
       const std::optional<std::string> normalizedRequestId = normalizedProviderRequestId(providerRequestId);
       auto& queues = providerTransitionQueues();
