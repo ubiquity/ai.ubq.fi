@@ -287,6 +287,7 @@ namespace uos::handler::terminal_log {
           const auto type = rt::getString(event, "error_type"), code = rt::getString(event, "code");
           callerError = callerError || type == "invalid_request_error" || type == "rate_limit_error" ||
             code == "context_length_exceeded" || code == "invalid_request_error" || code == "rate_limit_exceeded" ||
+            code == "rate_limit_error" ||
             type == "usage_limit_reached" || code == "usage_limit_reached";
         }
         const auto kind = provider::alerts::classifyStreamOutcome({
@@ -297,7 +298,8 @@ namespace uos::handler::terminal_log {
           .callerError = callerError, .interrupted = deliveryInterrupted,
           .deliveredSuccess = completed && data.deliveryOutcome == "delivered",
         });
-        if (kind != provider::alerts::Kind::ignored) (void)provider::alerts::record(provider, kind);
+        if (kind != provider::alerts::Kind::ignored)
+          (void)provider::alerts::record(provider, kind, accountCohortId ? std::string_view(*accountCohortId) : std::string_view{});
       }
       if (input.authenticatedRequest == false) {
         co_await cacheWarningWrite.wait();

@@ -155,6 +155,9 @@ ASYNC_TEST("provider alerts isolate each provider, reset streaks on success and 
   EXPECT(kindOf("claude_code", "upstream_error", 429) == Kind::ignored);
   EXPECT(kindOf("claude_code", "upstream_error", 400) == Kind::ignored);
   EXPECT(kindOf("codex", "reachable", 400) == Kind::ignored);
+  // An upstream request timeout is a failure even when the route counts as reachable.
+  EXPECT(kindOf("codex", "reachable", 408) == Kind::transient);
+  EXPECT(kindOf("deepseek", "reachable", 408) == Kind::ignored);
   EXPECT(kindOf("codex", "auth_invalid", 401) == Kind::ignored);
   EXPECT(kindOf("codex", "refresh_failed", 503) == Kind::ignored);
   EXPECT(kindOf("codex", "upstream_error", std::nullopt) == Kind::ignored);
@@ -245,8 +248,7 @@ ASYNC_TEST("provider alerts keep a broken Claude account remembered while anothe
   co_await fixture.start();
   for (int i = 0; i < 3; ++i) {
     co_await alerts::record("claude_code", alerts::Kind::auth, "broken").wait();
-    alerts::observeHealth("claude_code", "sibling", "success", 200);
-    co_await alerts::record("claude_code", alerts::Kind::success).wait();
+    co_await alerts::record("claude_code", alerts::Kind::success, "sibling").wait();
   }
   co_await alerts::flushNotificationsForTest().wait();
   EXPECT_EQ(fixture.posts(), 2U);
@@ -264,4 +266,72 @@ ASYNC_TEST("provider alerts stay quiet after an undelivered alert recovers") {
   co_await alerts::record("claude_code", alerts::Kind::success).wait();
   co_await alerts::flushNotificationsForTest().wait();
   EXPECT_EQ(fixture.posts(), 1U);
+}
+
+// Health identities carry account, cohort and generation; the request log carries the cohort.
+ASYNC_TEST("provider alerts match a Claude health identity to the account of its own request") {
+  Fixture fixture;
+  co_await fixture.start();
+  for (int i = 0; i < 2; ++i) {
+    alerts::observeHealth("claude_code", "account-a:cohort-a:generation-1", "auth_invalid", 401);
+    co_await alerts::record("claude_code", alerts::Kind::ignored).wait();
+    co_await alerts::record("claude_code", alerts::Kind::success, "cohort-b").wait();
+  }
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 2U);
+  co_await alerts::record("claude_code", alerts::Kind::auth, "cohort-a").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 2U);
+}
+
+ASYNC_TEST("provider alerts keep an undelivered alert eligible and send no recovery for it") {
+  Fixture fixture;
+  fixture.failPublish = true;
+  co_await fixture.start();
+  for (int i = 0; i < 5; ++i) {
+    co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+    fixture.now += 31'000;
+  }
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 1U);
+  co_await fixture.restart();
+  fixture.failPublish = false;
+  fixture.now += 60'000;
+  co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 2U);
+  co_await alerts::record("chatgpt_codex", alerts::Kind::success).wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 3U);
+  EXPECT_EQ(fixture.bodies.back(), "ChatGPT is working again.");
+}
+
+ASYNC_TEST("provider alerts send recovery after the alert when a success overtakes its delivery") {
+  Fixture fixture;
+  co_await fixture.start();
+  // Not awaited in between: the success lands while the first push is still being delivered.
+  auto failing = alerts::record("claude_code", alerts::Kind::auth, "cohort-a");
+  auto succeeding = alerts::record("claude_code", alerts::Kind::success, "cohort-a");
+  co_await failing.wait();
+  co_await succeeding.wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.bodies, (std::vector<std::string>{"Claude sign-in required. Sign in again in the gateway admin.", "Claude is working again."}));
+}
+
+ASYNC_TEST("provider alerts never send an undelivered sign-in push on unrelated evidence") {
+  Fixture fixture;
+  fixture.failPublish = true;
+  co_await fixture.start();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "account").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  fixture.failPublish = false;
+  for (int i = 0; i < 3; ++i) {
+    fixture.now += 61'000;
+    co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+  }
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 1U);
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "account").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 2U);
 }

@@ -34,6 +34,11 @@ namespace uos::provider::alerts {
     constexpr double OFFLINE_HOLD_MS = 5 * 60'000;
     // A push that could not be delivered is retried by the next failure after this gap.
     constexpr double SEND_RETRY_MS = 60'000;
+    // An unconfirmed login failure is confirmed by another one at least CONFIRM_SPAN_MS later, which
+    // is longer than one native refresh call. A push can only be delivered from an online Mac, and
+    // an undelivered one changes nothing, so an offline Mac cannot raise the alert.
+    constexpr double CONFIRM_SPAN_MS = 60'000;
+    constexpr double SUSPECT_TTL_MS = 30 * 60'000;
     constexpr int MAX_CONFLICT_ATTEMPTS = 8;
     constexpr double NOTIFICATION_TIMEOUT_MS = 3000;
     const rt::KvKey STATE_PREFIX{"uos_ai", "provider_alerts", "v1"};
@@ -47,6 +52,8 @@ namespace uos::provider::alerts {
       double firstFailureAtMs = 0;
       // The account behind a sign-in alert, kept after a sibling account serves so it is not re-announced.
       std::string account{};
+      // The first unconfirmed login failure of the current run.
+      double suspectedAtMs = 0;
     };
 
     struct Push {
@@ -62,8 +69,6 @@ namespace uos::provider::alerts {
       std::array<std::optional<rt::Promise<void>>, PROVIDER_COUNT> tails{};
       std::optional<optional_telemetry_queue::OptionalTelemetryQueue<Push>> notifications{};
       bool accepting = true;
-      // The last Claude account that served; the request log reports success without naming one.
-      std::string claudeServed{};
       bool offline = false;
       double offlineAtMs = 0;
     };
@@ -101,6 +106,7 @@ namespace uos::provider::alerts {
       if (account.isString() && account.asString().size() <= 256) row.account = account.asString();
       row.alertedAtMs = alerted;
       row.lastSentAtMs = lastSent;
+      row.suspectedAtMs = std::max(0.0, countOr(value["suspected_at_ms"]));
       if (outage.isBool() && outage.asBool()) {
         row.outage = true;
         row.auth = auth.isBool() && auth.asBool();
@@ -120,6 +126,7 @@ namespace uos::provider::alerts {
         {"failures", row.failures},
         {"first_failure_at_ms", row.firstFailureAtMs},
         {"account", row.account},
+        {"suspected_at_ms", row.suspectedAtMs},
       });
     }
 
@@ -131,40 +138,68 @@ namespace uos::provider::alerts {
       PushKind push = PushKind::none;
     };
 
+    // `alertedAtMs` is set only by a delivered push, so zero on an outage means it still has to be sent.
     Transition decide(const Row& current, Kind kind, const std::string& account, double now) {
       Transition out{.row = current};
       if (kind == Kind::success) {
-        // A sibling account serving keeps the broken account remembered.
+        // A sibling account serving keeps the broken account remembered and under suspicion.
         const bool sibling = !current.account.empty() && !account.empty() && current.account != account;
         const bool forget = !current.account.empty() && !sibling;
-        if (!current.outage && current.failures == 0 && !forget) return out;
+        if (!current.outage && current.failures == 0 && current.suspectedAtMs == 0 && !forget) return out;
         out.row = Row{};
+        // An undelivered push may still be in flight; keeping its time lets delivery see this success.
+        if (current.alertedAtMs <= 0) out.row.lastSentAtMs = current.lastSentAtMs;
         if (sibling) {
-          out.row.account = current.account;
           out.row.lastSentAtMs = current.lastSentAtMs;
+          out.row.account = current.account;
+          out.row.alertedAtMs = current.alertedAtMs;
+          out.row.suspectedAtMs = current.suspectedAtMs;
         }
         out.write = true;
         // No working-again push for an outage the owner was never told about.
         if (current.outage && current.alertedAtMs > 0) out.push = PushKind::recovery;
         return out;
       }
-      const bool action = kind == Kind::auth;
+      bool action = kind == Kind::auth;
+      bool suspicion = false;
+      if (kind == Kind::unconfirmed) {
+        const double since = current.suspectedAtMs;
+        const bool live = since > 0 && now - since <= SUSPECT_TTL_MS;
+        action = live && now - since >= CONFIRM_SPAN_MS;
+        if (!live) {
+          out.row.suspectedAtMs = now;
+          if (current.account.empty()) out.row.account = account;
+          suspicion = true;
+        }
+      }
+      // Unproven evidence never sends or repeats a sign-in push that has not been delivered.
+      const bool unproven = kind == Kind::unconfirmed && !action;
       if (current.outage) {
-        // A transient outage escalates at once when it turns out to need the user.
         const bool escalate = action && !current.auth;
-        if (escalate || now - current.lastSentAtMs >= REMINDER_INTERVAL_MS) {
+        const double wait = current.alertedAtMs > 0 ? REMINDER_INTERVAL_MS : SEND_RETRY_MS;
+        // Only fresh sign-in evidence may send a sign-in push that was never delivered.
+        const bool held = !action && current.auth && current.alertedAtMs <= 0;
+        if (!held && (escalate || now - current.lastSentAtMs >= wait)) {
           out.row.auth = current.auth || action;
           if (escalate) out.row.account = account;
           out.row.lastSentAtMs = now;
-          if (out.row.alertedAtMs <= 0) out.row.alertedAtMs = now;
           out.write = true;
           out.push = out.row.auth ? PushKind::action : PushKind::transient;
         }
+        out.write = out.write || suspicion;
+        return out;
+      }
+      // A single unchanged refresh is neither a sign-in alert nor a sustained failure.
+      if (unproven) {
+        out.write = suspicion;
         return out;
       }
       if (action) {
-        if (!account.empty() && current.account == account && now - current.lastSentAtMs < REMINDER_INTERVAL_MS) return out;
-        out.row = Row{.outage = true, .auth = true, .alertedAtMs = now, .lastSentAtMs = now, .account = account};
+        // The same account already had a delivered sign-in push within the reminder interval.
+        if (!account.empty() && current.account == account && current.alertedAtMs > 0 &&
+            now - current.lastSentAtMs < REMINDER_INTERVAL_MS)
+          return out;
+        out.row = Row{.outage = true, .auth = true, .lastSentAtMs = now, .account = account, .suspectedAtMs = current.suspectedAtMs};
         out.write = true;
         out.push = PushKind::action;
         return out;
@@ -173,7 +208,7 @@ namespace uos::provider::alerts {
       const double failures = first ? 1 : std::min(current.failures + 1, MIN_SUSTAINED_FAILURES);
       const double since = first ? now : current.firstFailureAtMs;
       if (failures >= MIN_SUSTAINED_FAILURES && now - since >= MIN_OUTAGE_SPAN_MS) {
-        out.row = Row{.outage = true, .alertedAtMs = now, .lastSentAtMs = now};
+        out.row = Row{.outage = true, .lastSentAtMs = now, .suspectedAtMs = out.row.suspectedAtMs};
         out.write = true;
         out.push = PushKind::transient;
         return out;
@@ -210,30 +245,46 @@ namespace uos::provider::alerts {
       co_return false;
     }
 
-    // Sends one push. An undelivered alert is re-armed so a later failure sends it again.
+    // Sends one push. Only a delivered one marks the outage as alerted.
     rt::Task<bool> deliver(std::string url, rt::Fetch fetch, std::shared_ptr<rt::Kv> kv, Push push) {
-      const bool sent = co_await publish(std::move(url), std::move(fetch), std::move(push.title), std::move(push.body));
-      if (sent || push.sentAtMs <= 0) co_return sent;
+      const bool sent = co_await publish(url, fetch, std::move(push.title), std::move(push.body));
+      if (push.sentAtMs <= 0) co_return sent;
+      bool overtaken = false;
       try {
         const rt::KvKey key = stateKey(push.index);
-        const auto entry = co_await kv->get(key);
-        Row row = readRow(entry.value);
-        if (row.outage && row.lastSentAtMs == push.sentAtMs) {
-          row.lastSentAtMs = push.sentAtMs - REMINDER_INTERVAL_MS + SEND_RETRY_MS;
-          if (row.alertedAtMs == push.sentAtMs) row.alertedAtMs = 0;
+        for (int attempt = 0; attempt < MAX_CONFLICT_ATTEMPTS; ++attempt) {
+          const auto entry = co_await kv->get(key);
+          Row row = readRow(entry.value);
+          if (row.lastSentAtMs != push.sentAtMs) break;
+          if (sent) {
+            overtaken = !row.outage && row.alertedAtMs <= 0;
+            // A success during delivery cleared the outage; only a sibling's memory needs the mark.
+            if (overtaken && row.account.empty()) break;
+            row.alertedAtMs = push.sentAtMs;
+          } else if (row.outage && row.alertedAtMs > 0) {
+            // A reminder or escalation of a delivered outage is retried by a later failure.
+            row.lastSentAtMs = push.sentAtMs - REMINDER_INTERVAL_MS + SEND_RETRY_MS;
+          } else {
+            break;
+          }
           auto atomic = kv->atomic();
           atomic->check(entry).set(key, writeRow(row));
-          (void)co_await atomic->commit();
+          if ((co_await atomic->commit()).ok) break;
         }
       } catch (...) {}
-      co_return false;
+      if (overtaken) {
+        Push recovery = makePush(push.index, PushKind::recovery, 0);
+        (void)co_await publish(url, fetch, std::move(recovery.title), std::move(recovery.body));
+      }
+      co_return sent;
     }
 
     rt::Task<void> apply(std::shared_ptr<State> owner, std::size_t index, Kind kind, std::string account) {
       try {
         const double now = rt::Math::trunc(rt::dateNow());
         if (!(now > 0)) co_return;
-        if (kind == Kind::transient && owner->offline && now - owner->offlineAtMs <= OFFLINE_HOLD_MS) co_return;
+        const bool needsNetwork = kind == Kind::transient || kind == Kind::unconfirmed;
+        if (needsNetwork && owner->offline && now - owner->offlineAtMs <= OFFLINE_HOLD_MS) co_return;
         const rt::KvKey key = stateKey(index);
         for (int attempt = 0; attempt < MAX_CONFLICT_ATTEMPTS; ++attempt) {
           const auto entry = co_await owner->kv->get(key);
@@ -295,6 +346,8 @@ namespace uos::provider::alerts {
     if (!claude && provider != "codex") return Kind::ignored;
     // Claude records success when headers arrive, so its success comes from the completed request instead.
     if (event == "success") return claude ? Kind::ignored : Kind::success;
+    // An upstream request timeout can arrive as a merely "reachable" route.
+    if (status == 408) return Kind::transient;
     // A first Codex 401 is repaired by a token refresh, so only the refresh outcome confirms it.
     if (status == 401) return claude ? Kind::auth : Kind::ignored;
     if (event != "upstream_error") return Kind::ignored;
@@ -302,7 +355,7 @@ namespace uos::provider::alerts {
     if (!status) return claude ? Kind::transient : Kind::ignored;
     if (claude && status == 403) return Kind::transient;
     // A 2xx here is a stream that failed after its headers; only the request log knows why.
-    if (*status >= 500 || *status == 408) return Kind::transient;
+    if (*status >= 500) return Kind::transient;
     return Kind::ignored;
   }
 
@@ -325,14 +378,19 @@ namespace uos::provider::alerts {
     const auto owner = state;
     // A refresh event's status is synthesized by the gateway, so it says nothing about the network.
     if (!owner || event == "refresh_success" || event == "refresh_failed") return;
-    const Kind kind = classifyHealthEvent(provider, event, status);
     // An HTTP response from a watched provider proves the host is online.
     if (status && (provider == "codex" || provider == "claude_code")) {
       owner->offline = false;
       owner->offlineAtMs = 0;
     }
-    if (provider == "claude_code" && event == "success") owner->claudeServed = account;
+    const Kind kind = classifyHealthEvent(provider, event, status);
     if (kind == Kind::ignored) return;
+    // A Claude health identity is account:cohort:generation; alerts and the request log share the cohort.
+    if (provider == "claude_code") {
+      const auto last = account.rfind(':');
+      const auto middle = last == std::string_view::npos || last == 0 ? std::string_view::npos : account.rfind(':', last - 1);
+      if (middle != std::string_view::npos) account = account.substr(middle + 1, last - middle - 1);
+    }
     (void)record(provider == "codex" ? std::string_view("chatgpt_codex") : provider, kind, account);
   }
 
@@ -347,6 +405,10 @@ namespace uos::provider::alerts {
         errorCode == "codex_auth_missing")
       return Kind::auth;
     if (errorCode == "codex_auth_refresh_failed") {
+      // The native Codex owner reports only that nothing changed, whether it was refused or never connected.
+      if (rt::includes(rt::toLowerCase(message), "did not advance") ||
+          rt::includes(rt::toLowerCase(message), "did not persist a new credential generation"))
+        return Kind::unconfirmed;
       const std::string lower = rt::toLowerCase(message);
       // The auth server answered with something other than a refused grant (for example a 5xx).
       if (rt::includes(lower, "refresh failed (status ")) return Kind::transient;
@@ -407,7 +469,6 @@ namespace uos::provider::alerts {
       return rt::Promise<void>::resolve();
     }
     if (kind == Kind::ignored) return rt::Promise<void>::resolve();
-    if (kind == Kind::success && provider == "claude_code" && account.empty()) account = owner->claudeServed;
     if (kind == Kind::success) {
       owner->offline = false;
       owner->offlineAtMs = 0;

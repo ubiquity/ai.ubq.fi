@@ -203,6 +203,8 @@ namespace uos::provider::claude_code_models {
       std::string identity;
       double generation;
       std::string cacheKey;
+      // The same account identity as request health, for outage alerts.
+      std::string alertAccount;
     };
 
     rt::Task<std::optional<Binding>> binding(std::shared_ptr<rt::Kv> kv, claude_code::ClaudeCodeEnvLookup env, std::optional<ClaudeCodeAccountBinding> expectedAccount) {
@@ -252,6 +254,7 @@ namespace uos::provider::claude_code_models {
         .identity = identity,
         .generation = generation,
         .cacheKey = account ? account->account_id : std::string("environment"),
+        .alertAccount = account ? account->account_cohort_id : std::string("default"),
       };
     }
 
@@ -284,7 +287,7 @@ namespace uos::provider::claude_code_models {
       } catch (const ClaudeCodeModelsError& error) {
         failed = true;
         // A status-less error is a response that could not be read as a catalog.
-        provider::alerts::observeHealth("claude_code", {}, "upstream_error", error.status);
+        provider::alerts::observeHealth("claude_code", current.alertAccount, "upstream_error", error.status);
       } catch (...) {
         failed = true;
         provider::alerts::noteTransportFailure(std::current_exception());

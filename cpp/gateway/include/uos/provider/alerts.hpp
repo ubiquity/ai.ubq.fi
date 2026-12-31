@@ -10,8 +10,9 @@
 #include <string_view>
 
 namespace uos::provider::alerts {
-  // `auth` needs the user and alerts at once; `transient` must be sustained.
-  enum class Kind { success, auth, transient, offline, ignored };
+  // `auth` needs the user and alerts at once; `transient` must be sustained. `unconfirmed` is a
+  // native refresh that changed nothing, which an offline Mac and an expired login both produce.
+  enum class Kind { success, auth, transient, offline, ignored, unconfirmed };
 
   // Classifies one provider-health event of a real upstream request. `provider` is the health id.
   Kind classifyHealthEvent(std::string_view provider, std::string_view event, std::optional<double> status);
