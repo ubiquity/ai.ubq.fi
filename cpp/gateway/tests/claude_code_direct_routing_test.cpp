@@ -447,7 +447,7 @@ ASYNC_TEST("a repeated Claude catalog sign-in failure pushes once while another 
   uos::provider::alerts::resetForTest();
   store->close();
   std::filesystem::remove_all(directory);
-  EXPECT_EQ(bodies, (std::vector<std::string>{"Claude sign-in required. Sign in again in the gateway admin.", "Claude is working again."}));
+  EXPECT_EQ(bodies, (std::vector<std::string>{"Claude sign-in required. Save a new Claude token or API key in gateway admin.", "Claude is working again."}));
 }
 
 ASYNC_TEST("direct Claude rotates after an authoritative limit with paid fallback disabled") {

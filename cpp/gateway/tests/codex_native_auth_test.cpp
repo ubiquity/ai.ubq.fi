@@ -348,7 +348,7 @@ ASYNC_TEST("an expired native login pushes one sign-in alert on the next failure
     co_await expired.refresh();
     co_await expired.flush();
   }
-  EXPECT_EQ(expired.bodies, (std::vector<std::string>{"ChatGPT sign-in required. Sign in again in the gateway admin."}));
+  EXPECT_EQ(expired.bodies, (std::vector<std::string>{"ChatGPT sign-in required. Run codex login on your Mac."}));
 }
 
 ASYNC_TEST("two native refresh failures far apart are not a confirmation") {
@@ -378,7 +378,7 @@ ASYNC_TEST("the provider health record is the observation point for alerts") {
   uos::provider::alerts::resetForTest();
   store->close();
   std::filesystem::remove_all(directory);
-  EXPECT_EQ(bodies, (std::vector<std::string>{"Claude sign-in required. Sign in again in the gateway admin."}));
+  EXPECT_EQ(bodies, (std::vector<std::string>{"Claude sign-in required. Save a new Claude token or API key in gateway admin."}));
 }
 ASYNC_TEST("native repair requires order proof when stored access expiry is unknown: older") { WAIT(unknownExpiryOrderCase(true)); }
 ASYNC_TEST("native repair requires order proof when stored access expiry is unknown: missing") { WAIT(unknownExpiryOrderCase(false)); }

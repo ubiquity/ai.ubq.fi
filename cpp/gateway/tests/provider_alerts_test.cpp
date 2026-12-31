@@ -75,7 +75,7 @@ ASYNC_TEST("provider alerts send one sign-in push on the first credential failur
   co_await alerts::flushNotificationsForTest().wait();
   EXPECT_EQ(fixture.posts(), 1U);
   EXPECT_EQ(fixture.titles.back(), "Gateway provider alert");
-  EXPECT_EQ(fixture.bodies.back(), "ChatGPT sign-in required. Sign in again in the gateway admin.");
+  EXPECT_EQ(fixture.bodies.back(), "ChatGPT sign-in required. Run codex login on your Mac.");
   EXPECT_EQ(fixture.urls.back().rfind("https://ntfy.sh/", 0), 0U);
 
   co_await alerts::record("chatgpt_codex", alerts::Kind::auth).wait();
@@ -95,7 +95,7 @@ ASYNC_TEST("provider alerts send one sign-in push on the first credential failur
   co_await alerts::record("chatgpt_codex", alerts::Kind::auth).wait();
   co_await alerts::flushNotificationsForTest().wait();
   EXPECT_EQ(fixture.posts(), 2U);
-  EXPECT_EQ(fixture.bodies.back(), "ChatGPT sign-in required. Sign in again in the gateway admin.");
+  EXPECT_EQ(fixture.bodies.back(), "ChatGPT sign-in required. Run codex login on your Mac.");
 }
 
 ASYNC_TEST("provider alerts wait for five failed requests spanning two minutes and remember the outage") {
@@ -315,7 +315,7 @@ ASYNC_TEST("provider alerts send recovery after the alert when a success overtak
   co_await failing.wait();
   co_await succeeding.wait();
   co_await alerts::flushNotificationsForTest().wait();
-  EXPECT_EQ(fixture.bodies, (std::vector<std::string>{"Claude sign-in required. Sign in again in the gateway admin.", "Claude is working again."}));
+  EXPECT_EQ(fixture.bodies, (std::vector<std::string>{"Claude sign-in required. Save a new Claude token or API key in gateway admin.", "Claude is working again."}));
 }
 
 ASYNC_TEST("provider alerts never send an undelivered sign-in push on unrelated evidence") {
@@ -334,4 +334,83 @@ ASYNC_TEST("provider alerts never send an undelivered sign-in push on unrelated 
   co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "account").wait();
   co_await alerts::flushNotificationsForTest().wait();
   EXPECT_EQ(fixture.posts(), 2U);
+}
+
+ASYNC_TEST("provider alerts skip the write when a sibling success changes nothing") {
+  Fixture fixture;
+  co_await fixture.start();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::unconfirmed, "broken").wait();
+  const auto before = (co_await fixture.kv->get(codexRow)).versionstamp;
+  co_await alerts::record("chatgpt_codex", alerts::Kind::success, "sibling").wait();
+  EXPECT((co_await fixture.kv->get(codexRow)).versionstamp == before);
+}
+
+ASYNC_TEST("provider alerts do not send an undelivered sign-in push after a delivered transient alert") {
+  Fixture fixture;
+  co_await fixture.start();
+  for (int i = 0; i < 5; ++i) {
+    fixture.now += 31'000;
+    co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+  }
+  co_await alerts::flushNotificationsForTest().wait();
+  fixture.failPublish = true;
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "account").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 2U);
+  fixture.failPublish = false;
+  fixture.now += 61'000;
+  co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 2U);
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "account").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 3U);
+  EXPECT_EQ(fixture.bodies.back(), "ChatGPT sign-in required. Run codex login on your Mac.");
+}
+
+ASYNC_TEST("provider alerts keep an account's sign-in interval across a transient outage") {
+  Fixture fixture;
+  co_await fixture.start();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "broken").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::success, "sibling").wait();
+  for (int i = 0; i < 5; ++i) {
+    fixture.now += 31'000;
+    co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+  }
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 3U);
+  // The same account fails again during the transient outage and after it.
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "broken").wait();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::success, "sibling").wait();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "broken").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 4U);
+  EXPECT_EQ(fixture.bodies.back(), "ChatGPT is working again.");
+  fixture.now += 24 * 60 * 60 * 1000.0;
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "broken").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), 5U);
+}
+
+ASYNC_TEST("provider alerts do not let another account's earlier sign-in push release an undelivered one") {
+  Fixture fixture;
+  co_await fixture.start();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "first").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  co_await alerts::record("chatgpt_codex", alerts::Kind::success, "sibling").wait();
+  for (int i = 0; i < 5; ++i) {
+    fixture.now += 31'000;
+    co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+  }
+  co_await alerts::flushNotificationsForTest().wait();
+  fixture.failPublish = true;
+  co_await alerts::record("chatgpt_codex", alerts::Kind::auth, "second").wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  const auto sent = fixture.posts();
+  fixture.failPublish = false;
+  fixture.now += 61'000;
+  co_await alerts::record("chatgpt_codex", alerts::Kind::transient).wait();
+  co_await alerts::flushNotificationsForTest().wait();
+  EXPECT_EQ(fixture.posts(), sent);
 }

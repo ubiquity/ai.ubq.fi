@@ -54,6 +54,9 @@ namespace uos::provider::alerts {
       std::string account{};
       // The first unconfirmed login failure of the current run.
       double suspectedAtMs = 0;
+      // The last delivered sign-in push for `account`; other alerts never move it.
+      double signInAtMs = 0;
+      friend bool operator==(const Row&, const Row&) = default;
     };
 
     struct Push {
@@ -62,6 +65,7 @@ namespace uos::provider::alerts {
       std::size_t index = 0;
       // Zero for a recovery push, which is not retried.
       double sentAtMs = 0;
+      bool signIn = false;
     };
 
     struct State {
@@ -107,6 +111,7 @@ namespace uos::provider::alerts {
       row.alertedAtMs = alerted;
       row.lastSentAtMs = lastSent;
       row.suspectedAtMs = std::max(0.0, countOr(value["suspected_at_ms"]));
+      row.signInAtMs = std::max(0.0, countOr(value["sign_in_at_ms"]));
       if (outage.isBool() && outage.asBool()) {
         row.outage = true;
         row.auth = auth.isBool() && auth.asBool();
@@ -127,6 +132,7 @@ namespace uos::provider::alerts {
         {"first_failure_at_ms", row.firstFailureAtMs},
         {"account", row.account},
         {"suspected_at_ms", row.suspectedAtMs},
+        {"sign_in_at_ms", row.signInAtMs},
       });
     }
 
@@ -154,8 +160,9 @@ namespace uos::provider::alerts {
           out.row.account = current.account;
           out.row.alertedAtMs = current.alertedAtMs;
           out.row.suspectedAtMs = current.suspectedAtMs;
+          out.row.signInAtMs = current.signInAtMs;
         }
-        out.write = true;
+        out.write = !(out.row == current);
         // No working-again push for an outage the owner was never told about.
         if (current.outage && current.alertedAtMs > 0) out.push = PushKind::recovery;
         return out;
@@ -174,14 +181,22 @@ namespace uos::provider::alerts {
       }
       // Unproven evidence never sends or repeats a sign-in push that has not been delivered.
       const bool unproven = kind == Kind::unconfirmed && !action;
+      // The same account already had a delivered sign-in push within the reminder interval.
+      const bool cooling = !account.empty() && current.account == account && current.signInAtMs > 0 &&
+                           now - current.signInAtMs < REMINDER_INTERVAL_MS;
+      const bool signIn = action && !cooling;
       if (current.outage) {
-        const bool escalate = action && !current.auth;
-        const double wait = current.alertedAtMs > 0 ? REMINDER_INTERVAL_MS : SEND_RETRY_MS;
+        const bool escalate = signIn && !current.auth;
+        const double delivered = current.auth ? current.signInAtMs : current.alertedAtMs;
+        const double wait = delivered > 0 ? REMINDER_INTERVAL_MS : SEND_RETRY_MS;
         // Only fresh sign-in evidence may send a sign-in push that was never delivered.
-        const bool held = !action && current.auth && current.alertedAtMs <= 0;
+        const bool held = !signIn && current.auth && current.signInAtMs <= 0;
         if (!held && (escalate || now - current.lastSentAtMs >= wait)) {
-          out.row.auth = current.auth || action;
-          if (escalate) out.row.account = account;
+          out.row.auth = current.auth || signIn;
+          if (escalate) {
+            out.row.account = account;
+            out.row.signInAtMs = 0;
+          }
           out.row.lastSentAtMs = now;
           out.write = true;
           out.push = out.row.auth ? PushKind::action : PushKind::transient;
@@ -195,10 +210,7 @@ namespace uos::provider::alerts {
         return out;
       }
       if (action) {
-        // The same account already had a delivered sign-in push within the reminder interval.
-        if (!account.empty() && current.account == account && current.alertedAtMs > 0 &&
-            now - current.lastSentAtMs < REMINDER_INTERVAL_MS)
-          return out;
+        if (cooling) return out;
         out.row = Row{.outage = true, .auth = true, .lastSentAtMs = now, .account = account, .suspectedAtMs = current.suspectedAtMs};
         out.write = true;
         out.push = PushKind::action;
@@ -208,7 +220,8 @@ namespace uos::provider::alerts {
       const double failures = first ? 1 : std::min(current.failures + 1, MIN_SUSTAINED_FAILURES);
       const double since = first ? now : current.firstFailureAtMs;
       if (failures >= MIN_SUSTAINED_FAILURES && now - since >= MIN_OUTAGE_SPAN_MS) {
-        out.row = Row{.outage = true, .lastSentAtMs = now, .suspectedAtMs = out.row.suspectedAtMs};
+        out.row = Row{.outage = true, .lastSentAtMs = now, .account = current.account, .suspectedAtMs = out.row.suspectedAtMs,
+                      .signInAtMs = current.signInAtMs};
         out.write = true;
         out.push = PushKind::transient;
         return out;
@@ -224,7 +237,9 @@ namespace uos::provider::alerts {
       const std::string name(NAMES[index]);
       if (kind == PushKind::recovery) return Push{"Gateway provider recovery", name + " is working again.", index, 0};
       if (kind == PushKind::transient) return Push{"Gateway provider alert", name + " requests are failing. Check the gateway admin.", index, now};
-      return Push{"Gateway provider alert", name + " sign-in required. Sign in again in the gateway admin.", index, now};
+      // Name what actually renews each credential: the gateway admin cannot sign in to either provider.
+      const std::string_view renew = index == 0 ? "Run codex login on your Mac." : "Save a new Claude token or API key in gateway admin.";
+      return Push{"Gateway provider alert", name + " sign-in required. " + std::string(renew), index, now, true};
     }
 
     // One high-priority push. Never throws, and a failure never logs the topic or payload.
@@ -261,6 +276,7 @@ namespace uos::provider::alerts {
             // A success during delivery cleared the outage; only a sibling's memory needs the mark.
             if (overtaken && row.account.empty()) break;
             row.alertedAtMs = push.sentAtMs;
+            if (push.signIn) row.signInAtMs = push.sentAtMs;
           } else if (row.outage && row.alertedAtMs > 0) {
             // A reminder or escalation of a delivered outage is retried by a later failure.
             row.lastSentAtMs = push.sentAtMs - REMINDER_INTERVAL_MS + SEND_RETRY_MS;
